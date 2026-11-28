@@ -40,3 +40,8 @@ origin: alt.lang.asm
 source: http://geocities.com/SiliconValley/heights/7052/opcode.txt
 ---
 ```
+
+## Import threads
+
+There are a few scripts in `./scripts/` to import threads from different
+providers.
