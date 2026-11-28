@@ -27,5 +27,5 @@ serve-static:
 dev: index serve
 
 deploy: build
-	$(WRANGLER_ENV) wrangler d1 execute $(DB_NAME) --remote --file=search/seed.sql
+	$(WRANGLER_ENV) wrangler d1 execute $(DB_NAME) --remote --file=search/seed.sql -y
 	$(WRANGLER_ENV) wrangler deploy

@@ -1,7 +1,6 @@
 import hashlib
 import re
 import shutil
-import subprocess
 import xml.etree.ElementTree as etree
 from collections import defaultdict
 from html import escape
@@ -14,6 +13,8 @@ import markdown
 from markdown.extensions import Extension
 from markdown.inlinepatterns import InlineProcessor
 import yaml
+
+from format_email import format_email_message
 
 
 ROOT = Path(__file__).resolve().parent
@@ -248,10 +249,13 @@ def write_search_seed(output, messages):
 
 
 POST_HIGHLIGHT = """<style>
-  pre.post-msg {
-    overflow-x: auto;
+  .post-msg {
     content-visibility: auto;
     contain-intrinsic-size: auto 200px;
+  }
+  pre.post-pre {
+    overflow-x: auto;
+    white-space: pre;
   }
   @keyframes search-target-flash {
     0%, 70% { text-decoration-color: #e53935; }
@@ -274,27 +278,67 @@ POST_HIGHLIGHT = """<style>
     )];
     if (!terms.length) return;
     const root = (location.hash && document.getElementById(location.hash.slice(1)))
-      || document.querySelector("article pre, article .markdown-body");
-    if (!root) return;
-    const escaped = terms.map(t => t.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&"));
-    const re = new RegExp(`(${escaped.join("|")})`, "i");
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      const match = re.exec(node.nodeValue);
-      if (!match) continue;
-      const frag = document.createDocumentFragment();
-      if (match.index > 0) frag.append(node.nodeValue.slice(0, match.index));
-      const mark = document.createElement("mark");
-      mark.className = "search-find";
-      mark.textContent = match[0];
-      frag.append(mark);
-      const after = match.index + match[0].length;
-      if (after < node.nodeValue.length) frag.append(node.nodeValue.slice(after));
-      node.parentNode.replaceChild(frag, node);
-      mark.scrollIntoView({ block: "center" });
-      break;
+      || document.querySelector("article .post-msg, article pre, article .markdown-body");
+    if (root) {
+      const escaped = terms.map(t => t.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&"));
+      const re = new RegExp(`(${escaped.join("|")})`, "i");
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const match = re.exec(node.nodeValue);
+        if (!match) continue;
+        const frag = document.createDocumentFragment();
+        if (match.index > 0) frag.append(node.nodeValue.slice(0, match.index));
+        const mark = document.createElement("mark");
+        mark.className = "search-find";
+        mark.textContent = match[0];
+        frag.append(mark);
+        const after = match.index + match[0].length;
+        if (after < node.nodeValue.length) frag.append(node.nodeValue.slice(after));
+        node.parentNode.replaceChild(frag, node);
+        mark.scrollIntoView({ block: "center" });
+        break;
+      }
     }
+  })();
+  (() => {
+    const btn = document.getElementById("view-toggle");
+    const formatted = document.getElementById("formatted-view");
+    const plain = document.getElementById("plain-view");
+    if (!btn || !formatted || !plain) return;
+    let loaded = false;
+    let showingPlain = false;
+    btn.addEventListener("click", async () => {
+      if (!loaded) {
+        btn.disabled = true;
+        try {
+          const res = await fetch(btn.dataset.raw);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          const parts = btn.dataset.raw.endsWith(".md")
+            ? [text]
+            : text.split(/^<!-- horizontal-rule -->\\s*$/m);
+          parts.forEach((part, idx) => {
+            if (idx > 0) plain.append(document.createElement("hr"));
+            const pre = document.createElement("pre");
+            pre.className = "post-msg post-pre";
+            pre.textContent = part;
+            plain.append(pre);
+          });
+          loaded = true;
+        } catch {
+          location.href = btn.dataset.raw;
+          return;
+        } finally {
+          btn.disabled = false;
+        }
+      }
+      showingPlain = !showingPlain;
+      formatted.hidden = showingPlain;
+      plain.hidden = !showingPlain;
+      btn.textContent = showingPlain ? "Formatted view" : "Plain text view";
+      btn.setAttribute("aria-pressed", String(showingPlain));
+    });
   })();
 </script>"""
 
@@ -375,7 +419,7 @@ def write_entry(output, slug, entry, transcript, is_markdown=False):
     else:
         posts = re.split(r"(?m)^<!-- horizontal-rule -->\s*$", raw_text)
         blocks = '\n<hr>\n'.join(
-            f'<pre id="msg-{i}" class="post-msg">{escape(post, quote=False)}</pre>'
+            f'<div id="msg-{i}" class="post-msg">\n{format_email_message(post)}\n</div>'
             for i, post in enumerate(posts, start=1)
         )
         raw_ext = "txt"
@@ -401,11 +445,14 @@ def write_entry(output, slug, entry, transcript, is_markdown=False):
     attribution = " · ".join(escape(entry[key]) for key in ("author", "origin", "topic") if entry[key])
     content = f"""<nav aria-label="Archive"><a href="../">Archive index</a></nav>
 <main>
-  <article data-pagefind-body>
+  <article>
     <h1>{escape(title)}</h1>
     <p>{attribution}</p>
-    <p data-pagefind-ignore><a href="{slug}.{raw_ext}">{raw_label}</a>{source_link}</p>
+    <p><button type="button" id="view-toggle" class="view-toggle" data-raw="{slug}.{raw_ext}" aria-pressed="false">Plain text view</button> · <a href="{slug}.{raw_ext}">Raw {raw_label.lower()}</a>{source_link}</p>
+    <div id="formatted-view">
     {blocks}
+    </div>
+    <div id="plain-view" hidden></div>
   </article>
 </main>
 {POST_HIGHLIGHT}"""
@@ -441,6 +488,8 @@ def build():
     with TemporaryDirectory(prefix=".archive-build-", dir=ROOT) as staging:
         output = Path(staging) / "dist"
         (output / "posts").mkdir(parents=True)
+        if (SRC / "assets").is_dir():
+            shutil.copytree(SRC / "assets", output / "posts" / "assets")
         shutil.copyfile(ROOT / "styleless.css", output / "styleless.css")
         shutil.copyfile(ROOT / "search" / "search.js", output / "search.js")
 
@@ -463,7 +512,6 @@ def build():
         index_version = hasher.hexdigest()[:12]
         write_search_seed(output, all_messages)
         write_index(output, topics, index_version)
-        subprocess.run(["pagefind", "--site", str(output)], check=True, cwd=ROOT)
 
         if DIST.exists():
             shutil.rmtree(DIST)

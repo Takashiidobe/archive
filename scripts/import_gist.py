@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import mimetypes
 import re
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 import yaml
+
+MD_IMAGE_RE = re.compile(r'(!\[[^\]]*\]\()(https?://[^\s)]+)(\))')
+HTML_IMG_RE = re.compile(r'(<img\b[^>]*?\bsrc=["\'])(https?://[^"\']+)(["\'])', re.IGNORECASE)
 
 
 def extract_gist_id(url_or_id):
@@ -33,6 +37,53 @@ def fetch_gist(gist_id):
     )
     with urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def download_images(body, output_dir, slug):
+    """Download external images referenced in Markdown/HTML and rewrite to relative assets/<slug>/ paths."""
+    assets_dir = output_dir / "assets" / slug
+    downloaded = {}
+    counter = 0
+
+    def fetch_image(url):
+        nonlocal counter
+        if url in downloaded:
+            return downloaded[url]
+        counter += 1
+        req = Request(url, headers={"User-Agent": "archive-importer/1.0"})
+        with urlopen(req, timeout=20) as resp:
+            data = resp.read()
+            content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+
+        raw_name = Path(urlparse(url).path).name
+        stem = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(raw_name).stem).strip("-") if raw_name else f"image-{counter}"
+        ext = Path(raw_name).suffix if raw_name else ""
+        if not ext and content_type:
+            ext = mimetypes.guess_extension(content_type) or ".png"
+        if not ext:
+            ext = ".png"
+
+        filename = f"{stem or f'image-{counter}'}{ext}"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        target = assets_dir / filename
+        if target.exists():
+            filename = f"{stem}-{counter}{ext}"
+            target = assets_dir / filename
+        target.write_bytes(data)
+        rel_path = f"assets/{slug}/{filename}"
+        downloaded[url] = rel_path
+        print(f"Downloaded {url} -> {target}")
+        return rel_path
+
+    def replace_md(m):
+        return f"{m.group(1)}{fetch_image(m.group(2))}{m.group(3)}"
+
+    def replace_html(m):
+        return f"{m.group(1)}{fetch_image(m.group(2))}{m.group(3)}"
+
+    body = MD_IMAGE_RE.sub(replace_md, body)
+    body = HTML_IMG_RE.sub(replace_html, body)
+    return body
 
 
 def main():
@@ -75,6 +126,9 @@ def main():
             heading = f"## {f['filename']}\n\n" if is_markdown else f"=== {f['filename']} ===\n\n"
             parts.append(heading + f["content"].rstrip())
         body = "\n\n".join(parts) + "\n"
+
+    if is_markdown:
+        body = download_images(body, args.output_dir, slug)
 
     metadata = {
         "title": title,

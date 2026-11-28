@@ -1,13 +1,12 @@
 # Archive
 
 A topic index of selected Usenet posts and mailing-list threads. The build turns
-plain-text transcripts into readable pages and indexes their full text with
-Pagefind.
+plain-text transcripts into readable pages and generates a SQLite FTS5 / D1
+search seed.
 
 ## Build and preview
 
-With Python 3.8 or later and Pagefind 1.5 or later on your `PATH`, install the
-Python dependency once and build the site:
+With Python 3.8 or later, install the Python dependency once and build the site:
 
 ```sh
 python3 -m venv .venv
