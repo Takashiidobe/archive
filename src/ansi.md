@@ -1,6 +1,6 @@
 ---
 title: ANSI Escape Codes
-topic: Uncategorized
+topic: Operating Systems
 author: fnky
 origin: GitHub Gist
 source: https://gist.github.com/fnky/458719343aabd01cfb17a3a4f7296797

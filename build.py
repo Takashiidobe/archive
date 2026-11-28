@@ -461,6 +461,78 @@ def write_entry(output, slug, entry, transcript, is_markdown=False):
     return messages
 
 
+INDEX_TOPICS_SCRIPT = """<script>
+  (() => {
+    const STORAGE_KEY = "archive-expanded-topics";
+    const groups = [...document.querySelectorAll("details.topic-group")];
+    if (!groups.length) return;
+
+    const loadExpanded = () => {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return new Set();
+        const parsed = JSON.parse(raw);
+        return new Set(Array.isArray(parsed) ? parsed : []);
+      } catch {
+        return new Set();
+      }
+    };
+
+    const saveExpanded = (expanded) => {
+      try {
+        if (expanded.size === 0) {
+          localStorage.removeItem(STORAGE_KEY);
+        } else {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify([...expanded]));
+        }
+      } catch {}
+    };
+
+    const expanded = loadExpanded();
+    for (const details of groups) {
+      if (expanded.has(details.dataset.topic)) {
+        details.open = true;
+      }
+    }
+
+    for (const details of groups) {
+      details.addEventListener("toggle", () => {
+        const topic = details.dataset.topic;
+        if (details.open === expanded.has(topic)) return;
+        if (details.open) {
+          expanded.add(topic);
+        } else {
+          expanded.delete(topic);
+        }
+        saveExpanded(expanded);
+      });
+    }
+
+    const controls = document.getElementById("topic-controls");
+    const expandAll = document.getElementById("expand-all");
+    const collapseAll = document.getElementById("collapse-all");
+    if (controls && expandAll && collapseAll) {
+      controls.hidden = false;
+      expandAll.addEventListener("click", () => {
+        expanded.clear();
+        for (const details of groups) {
+          details.open = true;
+          expanded.add(details.dataset.topic);
+        }
+        saveExpanded(expanded);
+      });
+      collapseAll.addEventListener("click", () => {
+        expanded.clear();
+        for (const details of groups) {
+          details.open = false;
+        }
+        saveExpanded(expanded);
+      });
+    }
+  })();
+</script>"""
+
+
 def write_index(output, topics, index_version):
     sections = []
     for topic, entries in sorted(topics.items(), key=lambda item: item[0].casefold()):
@@ -470,7 +542,21 @@ def write_index(output, topics, index_version):
             suffix = f" ({attribution})" if attribution else ""
             link = f'<a href="posts/{slug}.html">{escape(entry["title"])}</a>'
             items.append(f"    <li>{link}{suffix}</li>")
-        sections.append("\n".join((f"  <h2>{escape(topic)}</h2>", "  <ul>", *items, "  </ul>")))
+        sections.append("\n".join((
+            f'<details class="topic-group" data-topic="{escape(topic)}">',
+            f'  <summary><h2>{escape(topic)}</h2> <small class="topic-count">({len(entries)})</small></summary>',
+            "  <ul>",
+            *items,
+            "  </ul>",
+            "</details>",
+        )))
+
+    controls = (
+        '<div id="topic-controls" class="topic-controls" hidden>'
+        '<button type="button" id="expand-all" class="view-toggle">Expand all</button>'
+        '<button type="button" id="collapse-all" class="view-toggle">Collapse all</button>'
+        "</div>"
+    )
 
     content = "\n".join((
         "<main>",
@@ -478,7 +564,9 @@ def write_index(output, topics, index_version):
         "<p>Selected posts and threads from Usenet and mailing lists.</p>",
         render_search(index_version),
         "<hr>",
+        controls,
         *sections,
+        INDEX_TOPICS_SCRIPT,
         "</main>",
     ))
     (output / "index.html").write_text(page("Archive", content, search=True), encoding="utf-8")

@@ -82,6 +82,9 @@ async function handleSearch(request, env, ctx) {
     });
   }
 
+  const host = (request.headers.get("host") || url.hostname).split(":")[0];
+  const isLocal = host === "localhost" || host === "127.0.0.1";
+
   // Canonicalize cache key so equivalent queries share one cached entry.
   const cacheUrl = new URL(url.origin + "/api/search");
   cacheUrl.searchParams.set("q", normalizedQuery.toLowerCase());
@@ -91,16 +94,18 @@ async function handleSearch(request, env, ctx) {
   const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
 
   let cache = null;
-  try {
-    cache = caches.default;
-    const cached = await cache.match(cacheKey);
-    if (cached) {
-      const hit = new Response(cached.body, cached);
-      hit.headers.set("X-Search-Cache", "HIT");
-      return hit;
+  if (!isLocal) {
+    try {
+      cache = caches.default;
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        const hit = new Response(cached.body, cached);
+        hit.headers.set("X-Search-Cache", "HIT");
+        return hit;
+      }
+    } catch {
+      cache = null;
     }
-  } catch {
-    cache = null;
   }
 
   const ftsQuery = buildFtsQuery(normalizedQuery);
@@ -169,6 +174,7 @@ async function handleSearch(request, env, ctx) {
   }
 
   const results = Array.from(grouped.values());
+  const shouldCache = !isLocal && results.length > 0;
   const response = jsonResponse(
     {
       query: normalizedQuery,
@@ -177,13 +183,18 @@ async function handleSearch(request, env, ctx) {
       tookMs: Date.now() - startMs,
     },
     200,
-    {
-      "Cache-Control": "public, max-age=3600, s-maxage=86400",
-      "X-Search-Cache": "MISS",
-    },
+    shouldCache
+      ? {
+          "Cache-Control": "public, max-age=3600, s-maxage=86400",
+          "X-Search-Cache": "MISS",
+        }
+      : {
+          "Cache-Control": "no-store",
+          "X-Search-Cache": "BYPASS",
+        },
   );
 
-  if (cache) {
+  if (cache && shouldCache) {
     ctx.waitUntil(cache.put(cacheKey, response.clone()));
   }
   return response;

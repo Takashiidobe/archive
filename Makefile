@@ -15,6 +15,7 @@ init-db-remote:
 
 index: build init-db
 	$(WRANGLER_ENV) wrangler d1 execute $(DB_NAME) --local --file=search/seed.sql
+	rm -rf .wrangler/state/v3/cache
 
 rebuild-index: index
 

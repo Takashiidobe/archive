@@ -38,7 +38,7 @@ def remove_patch(text):
     dropping_stats = False
     for index, line in enumerate(lines):
         unquoted = line.lstrip("> ")
-        if re.match(r"diff --git ", unquoted):
+        if re.match(r"diff (?:--git |-[a-zA-Z]*u[a-zA-Z]* )", unquoted):
             dropping = True
         if dropping:
             continue
