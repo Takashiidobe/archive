@@ -1,0 +1,2982 @@
+---
+title: Implementing HTM Lock Elision with POSIX Mutex Semantics
+topic: C library
+author: 8 participants
+origin: libc-alpha
+source: https://inbox.sourceware.org/libc-alpha/1360527652.3065.11521.camel@triegel.csb/
+---
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Sun, 10 Feb 2013 20:21:00 -0000
+Message-ID: <1360527652.3065.11521.camel@triegel.csb>
+
+We're currently having quite a bit of discussion around Andi's patches
+for implementing lock elision based on Intel TSX.  I think that we need
+to document the design decisions that are guiding lock elision
+implementations in glibc, and Carlos said that he'd like to see such
+information on the wiki.  The following is an initial draft, and
+summarizes what I currently think is the current state and possible
+solutions, based on the discussions so far.  Please comment.
+
+================================================
+
+Lock elision (LE) is an optimization for critical sections (CS) that
+allows for virtually mutually exclusive execution of CS without having
+to modify the lock protecting the CS.  This can improve performance by
+avoiding cache misses on the lock itself and allowing to exploit
+parallelism between concurrent CS, but requires that concurrent CS are
+likely to not have data conflicts with each other (i.e., that they don't
+access the same memory locations concurrently, with at least one access
+being a write).  LE is typically supposed to be transparent to the
+program because it continues to synchronize using locks.  LE is
+typically implemented using Hardware Transactional Memory (HTM) or
+similar hardware support.
+
+See "Speculative Lock Elision: Enabling Highly Concurrent Multithreaded
+Execution" by Rajwar and Goodman, 2001, for more information.
+
+
+=== LE usage scenarios
+
+1) In production, no custom tuning (PNT)
+- Likely the most common case.
+- What we'd like to have in the long term (i.e., there's no need to
+tune).
+- Lock elision is transparent to the program and increases performance
+where possible.
+
+2) In production, with custom tuning (PT)
+- There's enough benefit of tuning to users to justify the effort.
+- LE is mostly transparent to the program, but there are tuning hints.
+- The tuning interfaces and parameters should probably be stable.
+
+3) Experimenting with LE (E)
+- Users that want to play around with LE, override any glibc-internal
+tuning, etc.
+- Tuning interfaces and parameters don't need to be stable.
+- LE doesn't need to be transparent to programs.
+- Might be important in the early stages of lock elision support, but
+should become less important in the long term.
+
+4) glibc-internal uses
+- LE for locks used to protect CS in glibc code (i.e., no user code is
+run during those CS).
+- Here, we can do whatever works for glibc code.
+
+
+=== LE semantics
+
+LE is a lock implementation optimization, and should be transparent to
+programs; that is, locks must provide the same semantics independently
+of whether LE is used or not.  Note that this does not require LE to be
+transparent in incorrectly synchronized programs.
+
+This is necessary to use LE as widely as possible and in (correct)
+legacy code, and to make the PNT usage scenario common.
+
+
+=== LE implementation on HTMs
+
+Some architectures provide full hardware support for LE (e.g., Intel's
+HLE), but LE can also be implemented with HTMs like Intel's RTM.  The
+main functional difference is that with the former, a thread that
+acquired a lock with elision enabled will also see a change in the
+memory used for this lock.
+
+HTMs need a different LE implementation because while the transactions
+provided by the HTM take care of the data conflict detection between CS,
+we cannot let transactions write to the lock because this would abort
+other transactions that want to elide the same lock.
+
+--- lock()
+
+When a thread does not elide the lock in question, it simply acquires
+the lock by changing its state in shared memory.  When using elision,
+threads use the HTM to monitor that the lock was never changed and was
+not acquired (by starting a transaction, reading the lock, and checking
+the value).  As a result, all lock-eliding threads use transactions to
+order their CS; once one thread acquires the lock without elision, this
+will abort all lock-eliding transactions because the nontransactional
+write to the lock during acquisition conflicts with the transactional
+reads of the lock.
+
+(Note that this discussion assumes an HTM that either aborts
+transactions eagerly on conflicts, or never lets side effects of
+uncommitted transactions become visible to other threads.)
+
+The transactional loads of the lock must have acquire memory order (as
+specified by C11), similar to the acquire memory order used in normal
+lock acquisitions.  (This is imprecise; details depend on the HTM's
+memory model.)
+
+--- unlock()
+
+A lock-eliding thread can't know whether it acquired the mutex by just
+looking at the lock, because it just monitors it but didn't modify it.
+However, if we assume that the program only releases locks it previously
+acquired, then a thread can end the current transaction when unlock() is
+called for a lock that is not acquired.  This can only happen when the
+thread used elision when acquiring this lock, and the atomicity provided
+by the transaction ensures that the lock was never acquired by another
+non-eliding thread in the meantime.
+
+--- Compability of lock()/unlock() with pthreads mutex types
+
+This scheme allows a thread to acquire a lock that it has already
+acquired, and there is no error checking when releasing a lock.  Thus,
+for which pthreads mutex types is it a suitable implementation?:
+
+PTHREAD_MUTEX_DEFAULT: Yes.  Recursive locking or releasing an unlocked
+mutex result in undefined behavior, so the implementation is free to do
+anything in such cases.
+
+PTHREAD_MUTEX_NORMAL: Strictly speaking, no.  Allows undefined behavior
+on releasing an unlocked mutex, but requires deadlock when trying to
+lock an acquired lock.  Deadlock is not the same as undefined behavior:
+even though there's no progress on deadlock, nothing bad will happen
+either.
+??? PTHREAD_MUTEX_NORMAL is the same type as PTHREAD_MUTEX_DEFAULT in
+current glibc.  This would mean that we'd have to assume the program
+wanted NORMAL, so we couldn't use elision for the default mutex type.
+However, it's probably rare for correct programs to rely on the deadlock
+guarantee in a meaningful way -- should we ignore the deadlock
+requirement?
+
+PTHREAD_MUTEX_ERRORCHECK: No, requires error checking.
+
+PTHREAD_MUTEX_RECURSIVE: No. While correctly-used recursive lock/unlock
+do work, this mutex type is specified to return an error if a thread
+unlocks a mutex that is not acquired or not acquired by this thread.
+
+--- trylock() and alternative LE implementations
+
+With the monitor-the-lock implementation scheme described previously,
+there is no way to reliably detect whether a lock has already been
+acquired by a thread.  This makes it unsuitable for most mutex types,
+and also has implications for trylock():  For recursive mutexes,
+trylock() will just acquire the lock, as expected; for nonrecursive
+mutexes, trylock() must return an error if the mutex is already
+acquired.  This doesn't work in all cases:
+- If acquired without elision, then trylock() can see this.
+- If acquired with elision by another thread, then trylock() will just
+try to acquire, which is fine. (If with elision, this is like plain
+elision; if without elision, this will abort the transaction of the
+other thread that used elision.)
+- If acquired with elision by the same thread, trylock() must return an
+error but it can't because it cannot check whether the lock has been
+acquired already.
+
+There are a few potential solutions:
+
+1) Track which mutexes have been acquired (in software)
+- Can't track this using bits in the lock itself or in shared data, or
+the write will prevent elision due to data conflicts with other
+transactions.  Could track using TLS.
+- Con: larger runtime overheads and increases the amount of data
+transactions touch (important because an HTM's access tracking capacity
+is limited).  Could still increase scalability of contended CS, but
+overheads for uncontended.
+- Pro: allows elision to be used for all mutex types.
+
+2) trylock() on non-recursive mutexes aborts transactions/elision
+- Con: bad for custom spinlocks in programs built on top of trylock()
+- Pro: Simple to implement. 
+
+3) Add a new kind of trylock() with different semantics; use option 2
+for the original trylock():
+A) possibly_recursive_trylock(): would behave like a recursive mutex if
+used with elision and like a nonrecursive mutex' trylock() if used
+without elision on a nonrecursive mutex.
+- Con: Adds a new kind of trylock().  Unclear whether it's a useful
+addition in the long term because it's just used to support a certain
+kind of HW support.
+- Con: The semantics are cumbersome.  The program can't detect whether
+elision is currently being used in a clean way, and it can't force it
+either.
+B) nonrecursive_trylock(): has undefined behavior when used to acquire a
+mutex recursively -- the program must never do that.
+- Con: Adds a new kind of trylock().
+- Con: Adds more undefined behavior.
+- Pro: Semantics are clearer, and might be practical in the context of
+typical uses of nonrecursive mutex types.
+
+4) New nonrecursive mutex types with different trylock() semantics.
+- New types would get trylock() behavior like for nonrecursive_trylock()
+in option 3B.
+- Con: Needs code review when trying to exploit this in legacy code.
+- Con: Yet another mutex type. Unclear whether it's a useful addition in
+the long term because it's just used to support a certain kind of HW
+support.
+- Con: New type might be associated with enabling LE explicitly.  Bad
+because this mixes tuning decisions with types used to distinguish
+semantics.
+
+5) Advise programmers to switch from nonrecursive to recursive mutexes
+when they want trylock() to work well with elision.
+- Con: Still need a solution to the error checking requirement of
+PTHREAD_MUTEX_RECURSIVE, which would prevent using LE for recursive
+mutexes otherwise.
+- Pro: No new mutex type.
+- Pro: Code review is straightforward for existing legacy code (e.g., if
+no trylock is used and program is deadlock-free, a nonrecursive mutex
+can be change to a recursive one).  Code review should never be more
+complex than what would be required for option 4).
+
+
+??? Which of these options do we prefer? Option 2) is a safe approach,
+might still allow using LE often in most programs (if we ignore the
+conservative deadlock requirement of default==normal mutexes), and is
+easy to do.  Option 1) has runtime overheads and currently no
+implementation, but would allow for using LE on all mutex types.  Option
+3) adds another glibc-only extension; not sure whether this is worth it.
+Option 5) might be a useful workaround, but still faces the error
+checking issue of recursive mutexes.
+
+??? Does the Austin Group have an opinion about how to solve this?
+
+--- C11/C++11 mutex semantics
+
+C++11's preconditions for mutex operations require that a thread owns a
+mutex before unlocking it and that lock()/trylock() aren't called for
+nonrecursive mutexes already owned by the calling thread.  Thus, it
+would be possible to use the HTM-based LE implementation scheme for
+them.  However, mapping C++11 recursive mutexes to
+PTHREAD_MUTEX_RECURSIVE wouldn't help because the latter has the error
+checking requirement.
+??? Is that another reason to add a new/modified recursive mutex type?
+
+C11's lock()/unlock() have similar preconditions. trylock() does not
+have the precondition that a nonrecursive mutex must not be locked by
+the same thread.  Thus, apart from trylock(), we could use LE for those
+mutexes (but the problem for C++11 recursive mutexes applies here too).
+??? Or do lock()/unlock() need to return thrd_error when the
+preconditions do not hold?
+
+
+=== LE tuning
+
+--- Tuning granularities
+
+We can make tuning decisions at different granularities.  Starting with
+the most fine-granular:
+
+1) per CS: estimate covering the properties of this CS and all
+concurrently executing CS
+2) per lock: estimate covering all CS protected by this lock
+3) process-wide: estimate covering all locks
+4) implementation defaults
+
+A CS affects whether LE can be successful because it uses the HTM/LE HW
+resources in a certain way (e.g., accesses a certain number of
+cachelines which might or might not be larger than the HTM's access
+tracking capacity).  Other CS that execute concurrently with the CS also
+affect LE success probability because they determine whether there are
+data conflicts, and whether the lock is acquired without elision or not.
+(Note that concurrent non-CS code could also cause data conflicts.)
+
+The more coarse-granular the tuning gets, the harder it becomes to make
+a good tuning decision in heterogeneous workloads.  For example, if both
+large and short CS are using a common lock to protect access to data
+(e.g., resize and query operations in a hash table), then LE might work
+for the short operations but not for the larger ones.
+
+--- Portability of tuning decisions
+
+Whether LE can be successful depends on:
+1) Properties of the HW mechanism (e.g., HTMs) used to implement LE:
+capacity, ...
+2) Properties of the program: how much data it accesses in a CS, the
+probability of data conflicts between concurrent CS, ...
+
+Both aren't strictly independent:
+- A CS could access too much data for one HTM but not for another.
+- The granularity of the HTM's data conflict detection (e.g., the cache
+line size) affects conflict probabilities.
+- Execution speeds affect contention on locks / between CS.
+- ...
+
+Note that the HW properties aren't necessarily architecture-specific but
+could also be machine-model-specific given that HTMs are a very new HW
+feature, and thus HW support could evolve over time.  Therefore,
+portability of tuning decisions across different models of an
+architecture, or across different architectures can be a problem.
+
+Tuning decisions that essentially reveal properties of the program can
+be more likely to work well across different machines because they do
+not mix in assumptions about the HW properties.  In contrast, tuning
+decisions like binary use-LE/do-not-use-LE flags might be much harder to
+maintain over a longer period of time.
+
+??? Which tuning parameters are widely useful, and/or likely to be
+meaningful for future HW too?
+
+--- Possible LE tuning road maps
+
+The LE implementation is still experimental.  We need intermediate steps
+until we can fully exploit its potential. (E, PNT, PT denote the use
+cases explained above.)  Candidates:
+
+1) Focus on experimentation (E)
+- Disable LE by default.  Provide tuning knobs that are not part of the
+ABI.
+- Assumption: Might be too early to do anything meaningful for PNT or PT
+- Pro: no harm done by experimental LE implementations
+- Con: no benefits beyond E :(
+
+2) Focus on PNT, allow E
+- Enable LE conservatively.  Provide tuning knobs that are not part of
+the ABI.
+- Pro: Hopefully little harm done by LE implementation deficiencies
+(need to be conservative with semantics, but performance tuning doesn't
+need to perfect right away).
+- Con: No stable way to tune LE until a later time.
+
+3) Expect tuning decisions right away and provide stable interfaces for
+this:
+- Focus on PT; PNT might or might not work, including having signficant
+negative effects on peformance.
+- Provide stable interface for PT tuning.  Perhaps provide new, modified
+mutex types too.
+- Assumption: LE only works on new HW, and it's okay to require tuning
+for new HW.
+- Pro: Supports PT and early adopters that want to use LE in an
+in-production setting.  Doesn't preclude E.
+- Con: Large risk of introducing stable interfaces and tuning knobs that
+might turn out to be not the right ones in the long term.  This is
+likely to be even more severe if new mutex types are added.
+
+
+??? Are there other possible approaches? Do these approaches make sense?
+
+
+=============================================
+
+I hope that this provides a better overview of the difficulties we're
+facing with LE, in particular purely HTM-based implementations of it.
+I'd really like to make use of HTMs (e.g., for LE), but the discussion
+above hopefully shows why this isn't a trivial thing to do right now.
+Especially the semantics issues need more work and thought; the tuning
+can probably take incremental steps in the near future, and I think we
+probably shouldn't provide stable tuning interfaces yet.  However, even
+if we declare some interface to not be stable and users still need it to
+make LE work, then we get the risk of ending up with de-facto stable
+interfaces: We would be allowed to just change them, but it would be bad
+for our users nonetheless.
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 13 Feb 2013 00:12:00 -0000
+Message-ID: <20130213001224.GZ20323@brightrain.aerifal.cx>
+
+On Sun, Feb 10, 2013 at 09:20:52PM +0100, Torvald Riegel wrote:
+> --- Compability of lock()/unlock() with pthreads mutex types
+> 
+> This scheme allows a thread to acquire a lock that it has already
+> acquired, and there is no error checking when releasing a lock.  Thus,
+> for which pthreads mutex types is it a suitable implementation?:
+> 
+> PTHREAD_MUTEX_DEFAULT: Yes.  Recursive locking or releasing an unlocked
+> mutex result in undefined behavior, so the implementation is free to do
+> anything in such cases.
+> 
+> PTHREAD_MUTEX_NORMAL: Strictly speaking, no.  Allows undefined behavior
+> on releasing an unlocked mutex, but requires deadlock when trying to
+> lock an acquired lock.  Deadlock is not the same as undefined behavior:
+> even though there's no progress on deadlock, nothing bad will happen
+> either.
+> ??? PTHREAD_MUTEX_NORMAL is the same type as PTHREAD_MUTEX_DEFAULT in
+> current glibc.  This would mean that we'd have to assume the program
+> wanted NORMAL, so we couldn't use elision for the default mutex type.
+> However, it's probably rare for correct programs to rely on the deadlock
+> guarantee in a meaningful way -- should we ignore the deadlock
+> requirement?
+
+No. You cannot ignore any requirements. That's why they're called
+requirements and not recommendations. If it would be beneficial to
+make DEFAULT and NORMAL different, a new constant should be added for
+DEFAULT with the relaxed semantics. Unfortunately this may require new
+symbol versions since the type is encoded statically into the mutex
+structure with the mutex initializers.
+
+> --- trylock() and alternative LE implementations
+> 
+> With the monitor-the-lock implementation scheme described previously,
+> there is no way to reliably detect whether a lock has already been
+> acquired by a thread.  This makes it unsuitable for most mutex types,
+> and also has implications for trylock():  For recursive mutexes,
+> trylock() will just acquire the lock, as expected; for nonrecursive
+> mutexes, trylock() must return an error if the mutex is already
+> acquired.  This doesn't work in all cases:
+> - If acquired without elision, then trylock() can see this.
+> - If acquired with elision by another thread, then trylock() will just
+> try to acquire, which is fine. (If with elision, this is like plain
+> elision; if without elision, this will abort the transaction of the
+> other thread that used elision.)
+> - If acquired with elision by the same thread, trylock() must return an
+> error but it can't because it cannot check whether the lock has been
+> acquired already.
+> 
+> There are a few potential solutions:
+> 
+> 1) Track which mutexes have been acquired (in software)
+> - Can't track this using bits in the lock itself or in shared data, or
+> the write will prevent elision due to data conflicts with other
+> transactions.  Could track using TLS.
+> - Con: larger runtime overheads and increases the amount of data
+> transactions touch (important because an HTM's access tracking capacity
+> is limited).  Could still increase scalability of contended CS, but
+> overheads for uncontended.
+> - Pro: allows elision to be used for all mutex types.
+
+I would track with a single TLS pointer to the mutex locked. If more
+than one mutex is being held at the same time, this is almost surely
+an indication that elision should not be used. This would make for a
+much simpler implementation than the current proposal and would be
+much more useful -- it could actually be used for all lock types,
+including the current DEFAULT which aliases NORMAL.
+
+> 2) trylock() on non-recursive mutexes aborts transactions/elision
+> - Con: bad for custom spinlocks in programs built on top of trylock()
+
+This is an idiotic idiom and not worth making design decisions based
+on it.
+
+> - Pro: Simple to implement. 
+
+I don't think it's simpler than my variant of option 1 above.
+
+> 3) Add a new kind of trylock() with different semantics; use option 2
+> for the original trylock():
+> A) possibly_recursive_trylock(): would behave like a recursive mutex if
+> used with elision and like a nonrecursive mutex' trylock() if used
+> without elision on a nonrecursive mutex.
+> - Con: Adds a new kind of trylock().  Unclear whether it's a useful
+> addition in the long term because it's just used to support a certain
+> kind of HW support.
+> - Con: The semantics are cumbersome.  The program can't detect whether
+> elision is currently being used in a clean way, and it can't force it
+> either.
+> B) nonrecursive_trylock(): has undefined behavior when used to acquire a
+> mutex recursively -- the program must never do that.
+> - Con: Adds a new kind of trylock().
+> - Con: Adds more undefined behavior.
+> - Pro: Semantics are clearer, and might be practical in the context of
+> typical uses of nonrecursive mutex types.
+
+This option is just hideous, as it's not at all transparent, but
+requires applications to use highly nonstandard interfaces designed
+around the lock-elision implementation rather than designed to be
+naturally idiomatic.
+
+> 4) New nonrecursive mutex types with different trylock() semantics.
+
+Again, same as above...
+
+> 5) Advise programmers to switch from nonrecursive to recursive mutexes
+
+Any solution that starts with "advise programmers" is outside the
+scope of a solution to this problem.
+
+> ??? Which of these options do we prefer? Option 2) is a safe approach,
+> might still allow using LE often in most programs (if we ignore the
+> conservative deadlock requirement of default==normal mutexes), and is
+> easy to do.  Option 1) has runtime overheads and currently no
+> implementation, but would allow for using LE on all mutex types.  Option
+> 3) adds another glibc-only extension; not sure whether this is worth it.
+> Option 5) might be a useful workaround, but still faces the error
+> checking issue of recursive mutexes.
+
+I think option 1 is by far the preferred option.
+
+> ??? Does the Austin Group have an opinion about how to solve this?
+
+The Austin Group's "opinion" is the text of the standard, which
+specifies certain behavior for the standard mutex types that conflicts
+with all of the options above except option 1 or putting all the
+lock-elision in new nonstandard mutex types.
+
+Rich
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 15 Feb 2013 11:46:00 -0000
+Message-ID: <1360928791.3065.18436.camel@triegel.csb>
+
+On Tue, 2013-02-12 at 19:12 -0500, Rich Felker wrote:
+> On Sun, Feb 10, 2013 at 09:20:52PM +0100, Torvald Riegel wrote:
+> > --- Compability of lock()/unlock() with pthreads mutex types
+> > 
+> > This scheme allows a thread to acquire a lock that it has already
+> > acquired, and there is no error checking when releasing a lock.  Thus,
+> > for which pthreads mutex types is it a suitable implementation?:
+> > 
+> > PTHREAD_MUTEX_DEFAULT: Yes.  Recursive locking or releasing an unlocked
+> > mutex result in undefined behavior, so the implementation is free to do
+> > anything in such cases.
+> > 
+> > PTHREAD_MUTEX_NORMAL: Strictly speaking, no.  Allows undefined behavior
+> > on releasing an unlocked mutex, but requires deadlock when trying to
+> > lock an acquired lock.  Deadlock is not the same as undefined behavior:
+> > even though there's no progress on deadlock, nothing bad will happen
+> > either.
+> > ??? PTHREAD_MUTEX_NORMAL is the same type as PTHREAD_MUTEX_DEFAULT in
+> > current glibc.  This would mean that we'd have to assume the program
+> > wanted NORMAL, so we couldn't use elision for the default mutex type.
+> > However, it's probably rare for correct programs to rely on the deadlock
+> > guarantee in a meaningful way -- should we ignore the deadlock
+> > requirement?
+> 
+> No. You cannot ignore any requirements. That's why they're called
+> requirements and not recommendations.
+
+Usually, I wouldn't reconsider any requirements.  But this case is
+special enough to warrant thinking about this.
+
+First, the real-world use cases that are enabled by guaranteeing
+deadlock instead of undefined behavior are limited:
+- The mutexes aren't required to be cancellation points.  Only rwlock
+might contain cancellation points.  Thus, AFAICT, there is no way to
+recover from a deadlock using POSIX facilities.
+- One can't just kill threads in other ways and still expect the program
+to continue to work.
+- To find out whether there was a deadlock, the program would have to
+explicitly track which mutexes were acquired and are about to be
+acquired.  POSIX doesn't let you query whether a mutex is part of a
+deadlock.  If the program is tracking this anyway, why would it not use
+lock acquisitions with timeouts to prevent any deadlocks right away?
+- If we can't recover from a deadlock, then we can't make progress after
+a deadlock.  Making no progress is a fault in the program.  Thus, the
+deadlock requirement doesn't enable us to fix a faulty program.
+
+Thus, the only benefit that the deadlock requirement provides is to give
+a program fail-stop behavior when a deadlock fault in the program
+triggers the deadlock.  It's just that: ensuring that some bugs in a
+buggy programs make it fail in a potentially safer way.  If you assume
+your program to not be prone to deadlocks, there's no change in
+behavior.
+
+Second, we have to consider all the use cases.  For example, for
+experimentation (use case E in my prior email), I think it would be fine
+to have an explicit switch (e.g., env var) that allows glibc to ignore
+the deadlock requirement.  The same could apply in the PT use case.
+
+In the PNT case where elision is enabled by default, I'm not quite sure
+whether I'd want to preserve the deadlock requirement or not.  I
+probably would.  That's why this paragraph in my write-up started with
+"???", BTW.
+
+> If it would be beneficial to
+> make DEFAULT and NORMAL different, a new constant should be added for
+> DEFAULT with the relaxed semantics. Unfortunately this may require new
+> symbol versions since the type is encoded statically into the mutex
+> structure with the mutex initializers.
+
+Right.
+
+> > --- trylock() and alternative LE implementations
+> > 
+> > With the monitor-the-lock implementation scheme described previously,
+> > there is no way to reliably detect whether a lock has already been
+> > acquired by a thread.  This makes it unsuitable for most mutex types,
+> > and also has implications for trylock():  For recursive mutexes,
+> > trylock() will just acquire the lock, as expected; for nonrecursive
+> > mutexes, trylock() must return an error if the mutex is already
+> > acquired.  This doesn't work in all cases:
+> > - If acquired without elision, then trylock() can see this.
+> > - If acquired with elision by another thread, then trylock() will just
+> > try to acquire, which is fine. (If with elision, this is like plain
+> > elision; if without elision, this will abort the transaction of the
+> > other thread that used elision.)
+> > - If acquired with elision by the same thread, trylock() must return an
+> > error but it can't because it cannot check whether the lock has been
+> > acquired already.
+> > 
+> > There are a few potential solutions:
+> > 
+> > 1) Track which mutexes have been acquired (in software)
+> > - Can't track this using bits in the lock itself or in shared data, or
+> > the write will prevent elision due to data conflicts with other
+> > transactions.  Could track using TLS.
+> > - Con: larger runtime overheads and increases the amount of data
+> > transactions touch (important because an HTM's access tracking capacity
+> > is limited).  Could still increase scalability of contended CS, but
+> > overheads for uncontended.
+> > - Pro: allows elision to be used for all mutex types.
+> 
+> I would track with a single TLS pointer to the mutex locked. If more
+> than one mutex is being held at the same time, this is almost surely
+> an indication that elision should not be used.
+
+No, I disagree, this isn't such an indication.  Why would it be?
+
+Whether elision is useful or not doesn't depend on the number of locks
+you acquire, except that you might hit limitations in the hardware
+(e.g., if considering Intel HLE, how many lock elisions an
+implementation can track).  For example, with HTM-based implementations,
+I don't see a reason why you wouldn't want to use elision for
+hand-over-hand locking with fine-granular locks (e.g., when navigating a
+linked list or similar).  Just because elision might allow for having a
+simple coarse-granular lock as fallback if elision is frequently
+successful, doesn't mean that you should use it only for that.  Elision
+both allows you to improve scalability by executing critical sections
+concurrently, as well as to reduce cache misses on locks.
+
+> This would make for a
+> much simpler implementation than the current proposal and would be
+> much more useful -- it could actually be used for all lock types,
+> including the current DEFAULT which aliases NORMAL.
+> 
+> > 2) trylock() on non-recursive mutexes aborts transactions/elision
+> > - Con: bad for custom spinlocks in programs built on top of trylock()
+> 
+> This is an idiotic idiom and not worth making design decisions based
+> on it.
+
+Sorry, but this statement is unclear.  Do you dislike trylock()-based
+spinlocks or spin-then-block locks?  Those can be useful, especially
+given that our current adaptive mutexes aren't really performing that
+well.  Second, you need trylock() to build deadlock-avoiding lock
+acquisitions schemes (e.g., see the C++11's generic locking algorithms,
+30.4.3).
+
+Or do you dislike aborting trylock()?
+
+> > - Pro: Simple to implement. 
+> 
+> I don't think it's simpler than my variant of option 1 above.
+
+I do think so, because there's no tracking of which locks have been
+elided, you just abort in the trylock if you're executing
+transactionally.  You could add some tweaks like just aborting if the
+lock is being elided, which needs some more care in the implementation.
+
+> > 3) Add a new kind of trylock() with different semantics; use option 2
+> > for the original trylock():
+> > A) possibly_recursive_trylock(): would behave like a recursive mutex if
+> > used with elision and like a nonrecursive mutex' trylock() if used
+> > without elision on a nonrecursive mutex.
+> > - Con: Adds a new kind of trylock().  Unclear whether it's a useful
+> > addition in the long term because it's just used to support a certain
+> > kind of HW support.
+> > - Con: The semantics are cumbersome.  The program can't detect whether
+> > elision is currently being used in a clean way, and it can't force it
+> > either.
+> > B) nonrecursive_trylock(): has undefined behavior when used to acquire a
+> > mutex recursively -- the program must never do that.
+> > - Con: Adds a new kind of trylock().
+> > - Con: Adds more undefined behavior.
+> > - Pro: Semantics are clearer, and might be practical in the context of
+> > typical uses of nonrecursive mutex types.
+> 
+> This option is just hideous, as it's not at all transparent, but
+> requires applications to use highly nonstandard interfaces designed
+> around the lock-elision implementation rather than designed to be
+> naturally idiomatic.
+
+I dislike option A) too, but nonetheless we need to explain why we
+didn't pick it in any design document/discussion that we expect to be
+helpful to future glibc developers.
+
+I don't really dislike option B) except that it adds nonstandard
+interfaces.  However, as I wrote, the semantics can be clearly
+explained, in particular when you show the contrast to the original
+trylock's semantics.
+
+What the original trylock's semantics allow you to do (in contrast to
+nonrecursive_trylock()) is to detect deadlock on nonrecursive mutexes
+caused by *relocking* a mutex you already have acquired.  Which natural
+idiom does this serve?  Why not use a recursive mutex right away if
+relocking is okay in your program?  If it's not okay, then we again have
+a buggy program.  So this is either for buggy programs or motivated by
+assumptions about overheads of recursive mutexes (i.e., related to mutex
+implementations).
+
+Note that I find the C++11 mutex definition to be really intuitive, yet
+it specifies different mutex operation preconditions.  I don't have data
+that many other people agree, but nor do you that people would disagree.
+Thus, it at least serves as indication that the POSIX mutex specs aren't
+the only ones that make sense.
+
+Another advantage of option B) is that something like
+nonrecursive_trylock() would satisfy the C++11 trylock requirements, so
+we would have users.  I believe that C++11 will have much more users in
+the future, and it would be bad for us too if the C++11 locks cannot be
+based on glibc mutexes because this would mean we split our users and
+development efforts.
+
+Of course, all of our discussion here kind of depends on what kind of HW
+support we get.  While the kind of this support might change, having
+just pure HTM's isn't too unlikely, I would guess.  So if this is what
+we'll likely get, so be it.  It's okay to try to push HW into a
+direction that's easier for SW, but we also have to be realistic.
+
+> > 4) New nonrecursive mutex types with different trylock() semantics.
+> 
+> Again, same as above...
+> 
+> > 5) Advise programmers to switch from nonrecursive to recursive mutexes
+> 
+> Any solution that starts with "advise programmers" is outside the
+> scope of a solution to this problem.
+
+I strongly disagree.  First, we have options that preserve semantics, so
+if we pick them, this becomes just a performance problem.  Which is part
+of the problem -- if we wouldn't want to benefit from performance gains
+due to elision, we wouldn't be having this discussion *at all*.
+
+So if performance is part of the problem, then we have to find good
+trade-offs that satisfy the performance needs of our users.  If we can't
+fit good performance into the current framework of semantics that are
+required for mutexes by POSIX, then why couldn't we instruct programmers
+to use recursive mutexes?
+
+If we wouldn't be concerned about performance, we wouldn't need nor have
+adaptive mutexes, we wouldn't need separate spinlocks, and we could use
+recursive mutexes to implement PTHREAD_MUTEX_DEFAULT.  Nonetheless,
+those different mutex types are provided.
+
+> > ??? Which of these options do we prefer? Option 2) is a safe approach,
+> > might still allow using LE often in most programs (if we ignore the
+> > conservative deadlock requirement of default==normal mutexes), and is
+> > easy to do.  Option 1) has runtime overheads and currently no
+> > implementation, but would allow for using LE on all mutex types.  Option
+> > 3) adds another glibc-only extension; not sure whether this is worth it.
+> > Option 5) might be a useful workaround, but still faces the error
+> > checking issue of recursive mutexes.
+> 
+> I think option 1 is by far the preferred option.
+
+I read this as you saying that *you* prefer option 1 strongly.
+
+I don't agree, but I haven't seen any performance data for option 1 --
+it's hard to estimate how big the overhead would be because we don't
+have any data on how likely it is that a thread has more than one mutex
+acquired at the same time, in cases where we could potentially use
+elision.  I doubt that this is unlikely.
+Second, any data we touch additionally can decrease the likelihood of
+elision being successful because it adds to the capacity required by
+transactions.
+
+Andi, have you looked at option 1?  I know you can't discuss performance
+in detail, but perhaps you can add something to this discussion.
+
+What do others think?  Are there any other issues that you'd like to be
+discussed, investigated, or better explained to have an opinion?
+
+> > ??? Does the Austin Group have an opinion about how to solve this?
+> 
+> The Austin Group's "opinion" is the text of the standard
+
+Look, the text of the standard predates the availability of any HW
+support for lock elision, and the spec was probably written when people
+weren't aware of the concept of lock elision.  Or perhaps they were
+aware, but considered it too far off in the future to be of importance
+back then.
+
+Thus, the people in the Austin Group might have a opinion about elision
+and how to marry it to the mutex semantics as they are now.  I doubt
+they're some kind of droids that just have the standard text as their
+only thought :)
+
+So, I don't know about you, but I think that it often can't hurt to ask
+others for feedback.  This includes discussing specifications after
+they've been written.
+
+> which
+> specifies certain behavior for the standard mutex types that conflicts
+> with all of the options above except option 1 or putting all the
+> lock-elision in new nonstandard mutex types.
+
+It does not conflict with option 2 at all.  Think about what happens
+when we abort a transaction -- we just don't use elision for the
+affected lock acquisitions.
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: ak@linux.intel.com (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 15 Feb 2013 17:25:00 -0000
+Message-ID: <20130215172500.GA23293@tassilo.jf.intel.com>
+
+> Andi, have you looked at option 1?  I know you can't discuss performance
+> in detail, but perhaps you can add something to this discussion.
+
+I don't consider it a realistic option for performance reasons.
+The current abort preserves all semantics.
+
+-Andi
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 15 Feb 2013 23:39:00 -0000
+Message-ID: <20130215233919.GB20323@brightrain.aerifal.cx>
+
+On Fri, Feb 15, 2013 at 12:46:31PM +0100, Torvald Riegel wrote:
+> On Tue, 2013-02-12 at 19:12 -0500, Rich Felker wrote:
+> > On Sun, Feb 10, 2013 at 09:20:52PM +0100, Torvald Riegel wrote:
+> > > --- Compability of lock()/unlock() with pthreads mutex types
+> > > 
+> > > This scheme allows a thread to acquire a lock that it has already
+> > > acquired, and there is no error checking when releasing a lock.  Thus,
+> > > for which pthreads mutex types is it a suitable implementation?:
+> > > 
+> > > PTHREAD_MUTEX_DEFAULT: Yes.  Recursive locking or releasing an unlocked
+> > > mutex result in undefined behavior, so the implementation is free to do
+> > > anything in such cases.
+> > > 
+> > > PTHREAD_MUTEX_NORMAL: Strictly speaking, no.  Allows undefined behavior
+> > > on releasing an unlocked mutex, but requires deadlock when trying to
+> > > lock an acquired lock.  Deadlock is not the same as undefined behavior:
+> > > even though there's no progress on deadlock, nothing bad will happen
+> > > either.
+> > > ??? PTHREAD_MUTEX_NORMAL is the same type as PTHREAD_MUTEX_DEFAULT in
+> > > current glibc.  This would mean that we'd have to assume the program
+> > > wanted NORMAL, so we couldn't use elision for the default mutex type.
+> > > However, it's probably rare for correct programs to rely on the deadlock
+> > > guarantee in a meaningful way -- should we ignore the deadlock
+> > > requirement?
+> > 
+> > No. You cannot ignore any requirements. That's why they're called
+> > requirements and not recommendations.
+> 
+> Usually, I wouldn't reconsider any requirements.  But this case is
+> special enough to warrant thinking about this.
+
+Everybody's pet feature is "special enough" to warrant breaking the
+requirements -- to them. The problem is that this doesn't scale. You
+end up breaking all the requirements because everybody wants to break
+a different one.
+
+> First, the real-world use cases that are enabled by guaranteeing
+> deadlock instead of undefined behavior are limited:
+> - The mutexes aren't required to be cancellation points.  Only rwlock
+> might contain cancellation points.  Thus, AFAICT, there is no way to
+> recover from a deadlock using POSIX facilities.
+> - One can't just kill threads in other ways and still expect the program
+> to continue to work.
+> - To find out whether there was a deadlock, the program would have to
+> explicitly track which mutexes were acquired and are about to be
+> acquired.  POSIX doesn't let you query whether a mutex is part of a
+> deadlock.  If the program is tracking this anyway, why would it not use
+> lock acquisitions with timeouts to prevent any deadlocks right away?
+> - If we can't recover from a deadlock, then we can't make progress after
+> a deadlock.  Making no progress is a fault in the program.  Thus, the
+> deadlock requirement doesn't enable us to fix a faulty program.
+
+Actually it's not. There's no reason to consider a deadlock to be a
+fault in a program. I'll admit it's usually a bug for a thread not to
+exit, but it's a bug with well-defined behavior; the only thing
+harmful it does is waste resources. If the number of threads that
+deadlock in a program is bounded, it's not even a resource "leak".
+This is a very different class of "bug" from what would happen if the
+thread wrongfully continued execution when it should have deadlocked!
+The latter would almost certainly lead to undefined behavior, with
+likely results including data corruption or security compromise.
+
+With that said, I can think of at least several scenarios where the
+deadlock behavior could be used constructively:
+
+1. For a permanent thread that does nothing but handle signals using
+async-signal-safe functions, pthread_mutex_lock(&m);
+pthread_mutex_lock(&m); is just as valid as for(;;)pause();
+
+2. Certain operations that initially construct data structures on a
+temporary thread's stack and then move them to allocated memory may
+need to preserve the original structures on the thread's stack in the
+even of memory exhaustion while the rest of the program shuts down
+safely. Self-deadlock would be one obvious way to make a thread
+preserve the lifetime of all its presantly extant automatic objects
+until program exit.
+
+Regardless of whether you consider these good or bad programming
+practice, they are legal practice in a conforming POSIX program and
+thus glibc has no business breaking such requirements.
+
+> > I would track with a single TLS pointer to the mutex locked. If more
+> > than one mutex is being held at the same time, this is almost surely
+> > an indication that elision should not be used.
+> 
+> No, I disagree, this isn't such an indication.  Why would it be?
+
+I'm going on the principle that elision makes sense for "light"
+locking situations, but I agree with your analysis that some
+situations (like hand over hand) that involve multiple locks would
+benefit from elision.
+
+> > > 2) trylock() on non-recursive mutexes aborts transactions/elision
+> > > - Con: bad for custom spinlocks in programs built on top of trylock()
+> > 
+> > This is an idiotic idiom and not worth making design decisions based
+> > on it.
+> 
+> Sorry, but this statement is unclear.  Do you dislike trylock()-based
+> spinlocks or spin-then-block locks?
+
+Basically, yes.
+
+> Those can be useful, especially
+> given that our current adaptive mutexes aren't really performing that
+> well.
+
+Then this is an argument that the adaptive spinning should be fixed
+rather than having applications roll their own spin hacks for
+performance.
+
+More later..
+
+Rich
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Tue, 19 Feb 2013 20:52:00 -0000
+Message-ID: <1361307148.581.215.camel@triegel.csb>
+
+On Fri, 2013-02-15 at 18:39 -0500, Rich Felker wrote:
+> On Fri, Feb 15, 2013 at 12:46:31PM +0100, Torvald Riegel wrote:
+> > On Tue, 2013-02-12 at 19:12 -0500, Rich Felker wrote:
+> > > On Sun, Feb 10, 2013 at 09:20:52PM +0100, Torvald Riegel wrote:
+> > > > --- Compability of lock()/unlock() with pthreads mutex types
+> > > > 
+> > > > This scheme allows a thread to acquire a lock that it has already
+> > > > acquired, and there is no error checking when releasing a lock.  Thus,
+> > > > for which pthreads mutex types is it a suitable implementation?:
+> > > > 
+> > > > PTHREAD_MUTEX_DEFAULT: Yes.  Recursive locking or releasing an unlocked
+> > > > mutex result in undefined behavior, so the implementation is free to do
+> > > > anything in such cases.
+> > > > 
+> > > > PTHREAD_MUTEX_NORMAL: Strictly speaking, no.  Allows undefined behavior
+> > > > on releasing an unlocked mutex, but requires deadlock when trying to
+> > > > lock an acquired lock.  Deadlock is not the same as undefined behavior:
+> > > > even though there's no progress on deadlock, nothing bad will happen
+> > > > either.
+> > > > ??? PTHREAD_MUTEX_NORMAL is the same type as PTHREAD_MUTEX_DEFAULT in
+> > > > current glibc.  This would mean that we'd have to assume the program
+> > > > wanted NORMAL, so we couldn't use elision for the default mutex type.
+> > > > However, it's probably rare for correct programs to rely on the deadlock
+> > > > guarantee in a meaningful way -- should we ignore the deadlock
+> > > > requirement?
+> > > 
+> > > No. You cannot ignore any requirements. That's why they're called
+> > > requirements and not recommendations.
+> > 
+> > Usually, I wouldn't reconsider any requirements.  But this case is
+> > special enough to warrant thinking about this.
+> 
+> Everybody's pet feature is "special enough" to warrant breaking the
+> requirements -- to them. The problem is that this doesn't scale. You
+> end up breaking all the requirements because everybody wants to break
+> a different one.
+
+Just a quick comment because this seems to be off-topic: The
+requirements themselves don't come out of thin air either;  Some
+features are considered to be more important than others when deciding
+on the requirements too.  So there is a way to scale such decisions, and
+lock elision has enough potential to be quite a bit more than a pet
+feature.
+
+> > First, the real-world use cases that are enabled by guaranteeing
+> > deadlock instead of undefined behavior are limited:
+> > - The mutexes aren't required to be cancellation points.  Only rwlock
+> > might contain cancellation points.  Thus, AFAICT, there is no way to
+> > recover from a deadlock using POSIX facilities.
+> > - One can't just kill threads in other ways and still expect the program
+> > to continue to work.
+> > - To find out whether there was a deadlock, the program would have to
+> > explicitly track which mutexes were acquired and are about to be
+> > acquired.  POSIX doesn't let you query whether a mutex is part of a
+> > deadlock.  If the program is tracking this anyway, why would it not use
+> > lock acquisitions with timeouts to prevent any deadlocks right away?
+> > - If we can't recover from a deadlock, then we can't make progress after
+> > a deadlock.  Making no progress is a fault in the program.  Thus, the
+> > deadlock requirement doesn't enable us to fix a faulty program.
+> 
+> Actually it's not. There's no reason to consider a deadlock to be a
+> fault in a program. I'll admit it's usually a bug for a thread not to
+> exit, but it's a bug with well-defined behavior; the only thing
+> harmful it does is waste resources.
+
+I'm aware of -- and agree --- that no liveness is not the same as
+validating a safety guarantee.  That's why I said that the benefits are
+limited.
+
+> If the number of threads that
+> deadlock in a program is bounded, it's not even a resource "leak".
+> This is a very different class of "bug" from what would happen if the
+> thread wrongfully continued execution when it should have deadlocked!
+> The latter would almost certainly lead to undefined behavior, with
+> likely results including data corruption or security compromise.
+> 
+> With that said, I can think of at least several scenarios where the
+> deadlock behavior could be used constructively:
+> 
+> 1. For a permanent thread that does nothing but handle signals using
+> async-signal-safe functions, pthread_mutex_lock(&m);
+> pthread_mutex_lock(&m); is just as valid as for(;;)pause();
+
+That's a good counter example -- I hadn't thought about signal handling.
+
+However, is a deadlocked thread actually *required* by POSIX to make
+progress handling signals?
+
+The same question also applies to program exit: Is a program with a
+deadlock required to exit successfully, or can it deadlock?  I'm
+wondering about this not because I would think that implementations
+should try to deadlock in this case; instead, I'm thinking about whether
+POSIX actually gives sufficient forward progress guarantees in such
+cases to allow the program to depend on them in the scenarios you
+mentioned.
+
+> 2. Certain operations that initially construct data structures on a
+> temporary thread's stack and then move them to allocated memory may
+> need to preserve the original structures on the thread's stack in the
+> even of memory exhaustion while the rest of the program shuts down
+> safely. Self-deadlock would be one obvious way to make a thread
+> preserve the lifetime of all its presantly extant automatic objects
+> until program exit.
+> 
+> Regardless of whether you consider these good or bad programming
+> practice, they are legal practice in a conforming POSIX program and
+> thus glibc has no business breaking such requirements.
+
+As I said previously, for the PNT use case I agree, and your examples
+are a further reason to preserve the deadlock requirement also in the PT
+case. 
+
+Nonetheless, for the E use case I think it could still be useful (i.e.,
+allowing users to override the deadlock requirement to get more
+elision).  But I'm not sure whether providing this is really necessary,
+as it would allow experimentation for programs that can't be recompiled.
+
+Andi: do you see any reasons why this would be really helpful for
+experimentation (i.e., helpful enough to justify carrying this "hack"
+around in glibc)?
+
+Rich: Thanks for the counter examples.  This is useful material for the
+wiki page (or whatever we use in the end) that will eventually describe
+the lock elision implementation in glibc.
+
+> > > I would track with a single TLS pointer to the mutex locked. If more
+> > > than one mutex is being held at the same time, this is almost surely
+> > > an indication that elision should not be used.
+> > 
+> > No, I disagree, this isn't such an indication.  Why would it be?
+> 
+> I'm going on the principle that elision makes sense for "light"
+> locking situations, but I agree with your analysis that some
+> situations (like hand over hand) that involve multiple locks would
+> benefit from elision.
+> 
+> > > > 2) trylock() on non-recursive mutexes aborts transactions/elision
+> > > > - Con: bad for custom spinlocks in programs built on top of trylock()
+> > > 
+> > > This is an idiotic idiom and not worth making design decisions based
+> > > on it.
+> > 
+> > Sorry, but this statement is unclear.  Do you dislike trylock()-based
+> > spinlocks or spin-then-block locks?
+> 
+> Basically, yes.
+
+Well, I still can't know what you mean: I ask about A or B, and you
+answer "yes" :)  Do you mean both, or the former, or the latter?
+
+> > Those can be useful, especially
+> > given that our current adaptive mutexes aren't really performing that
+> > well.
+> 
+> Then this is an argument that the adaptive spinning should be fixed
+> rather than having applications roll their own spin hacks for
+> performance.
+
+Yes, this motivates improving adaptive spinning, but it does not argue
+that doing so avoids the need for custom spinning.  For example, in the
+adaptive mutexes, we have to find a middle ground and something that
+works well in most cases and doesn't lead to any performance
+pathologies.  We can't reliably detect what the program will do in the
+critical sections, so adaptive mutexes will always have to make a guess.
+
+The program does know what its critical sections will do, so it can be
+better at deciding between spinning or blocking.  For example, consider
+one static critical section being used for both short and long
+operations, controlled by some flag or whatever: The program knows about
+the flag, but the adaptive mutex doesn't and thus will have to guess
+whether the concurrent critical sections will likely be short or not.
+
+So, while I agree that we want to avoid making people write their own
+lock implementations, I don't see anything wrong with them actually
+doing that in cases where it's beneficial for them and they want to do
+better than the one-size-fits-all automatic tuning.
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: andi@firstfloor.org (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Tue, 19 Feb 2013 21:11:00 -0000
+Message-ID: <20130219211101.GA2928@two.firstfloor.org>
+
+> That's a good counter example -- I hadn't thought about signal handling.
+
+Any signal will abort of course.
+
+> The same question also applies to program exit: Is a program with a
+
+Program exit will also abort.
+
+> Andi: do you see any reasons why this would be really helpful for
+> experimentation (i.e., helpful enough to justify carrying this "hack"
+> around in glibc)?
+
+Not sure what hack you mean. I don't have plans to implement deadlocks
+deliberately. Iff the standard really requires that I would consider
+it a defect in the standard.
+
+> So, while I agree that we want to avoid making people write their own
+> lock implementations, I don't see anything wrong with them actually
+> doing that in cases where it's beneficial for them and they want to do
+> better than the one-size-fits-all automatic tuning.
+
+Note that POSIX pthreads does not export enough primitives for
+efficient spinning.  However that's good for lock elision.
+
+-Andi
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 20 Feb 2013 01:23:00 -0000
+Message-ID: <20130220012321.GK20323@brightrain.aerifal.cx>
+
+On Tue, Feb 19, 2013 at 09:52:28PM +0100, Torvald Riegel wrote:
+> > > > No. You cannot ignore any requirements. That's why they're called
+> > > > requirements and not recommendations.
+> > > 
+> > > Usually, I wouldn't reconsider any requirements.  But this case is
+> > > special enough to warrant thinking about this.
+> > 
+> > Everybody's pet feature is "special enough" to warrant breaking the
+> > requirements -- to them. The problem is that this doesn't scale. You
+> > end up breaking all the requirements because everybody wants to break
+> > a different one.
+> 
+> Just a quick comment because this seems to be off-topic: The
+> requirements themselves don't come out of thin air either;  Some
+> features are considered to be more important than others when deciding
+> on the requirements too.  So there is a way to scale such decisions, and
+> lock elision has enough potential to be quite a bit more than a pet
+> feature.
+
+At present, this feature is only interesting to less than 1% of glibc
+users. I doubt that will increase significantly even if the hardware
+becomes widespread, simply because locking already costs virtually
+nothing for most normal usage cases.
+
+> > If the number of threads that
+> > deadlock in a program is bounded, it's not even a resource "leak".
+> > This is a very different class of "bug" from what would happen if the
+> > thread wrongfully continued execution when it should have deadlocked!
+> > The latter would almost certainly lead to undefined behavior, with
+> > likely results including data corruption or security compromise.
+> > 
+> > With that said, I can think of at least several scenarios where the
+> > deadlock behavior could be used constructively:
+> > 
+> > 1. For a permanent thread that does nothing but handle signals using
+> > async-signal-safe functions, pthread_mutex_lock(&m);
+> > pthread_mutex_lock(&m); is just as valid as for(;;)pause();
+> 
+> That's a good counter example -- I hadn't thought about signal handling.
+> 
+> However, is a deadlocked thread actually *required* by POSIX to make
+> progress handling signals?
+
+This is a good question -- I'll have to research it. I believe the
+general forward progress requirements cover this case: for example if
+a signal has been sent to thread A, and thread B is waiting for an
+event that would happen from the signal handler running in thread A,
+and no other threads exist, then I believe it's required that the
+signal handler run. However I can look into this in more detail.
+
+> The same question also applies to program exit: Is a program with a
+> deadlock required to exit successfully, or can it deadlock?  I'm
+
+Yes, it can and must exit successfully provided no lock prevents it
+from doing so. If _exit is called, there's no question. If exit is
+called, then unless the deadlocked thread is holding a lock on a stdio
+stream, or unless an atexit handler enters an infinite loop, exit must
+eventually terminate the program.
+
+> wondering about this not because I would think that implementations
+> should try to deadlock in this case; instead, I'm thinking about whether
+> POSIX actually gives sufficient forward progress guarantees in such
+> cases to allow the program to depend on them in the scenarios you
+> mentioned.
+
+There have actually been some recent discussions on the Austin Group
+tracker regarding conditions under which locks (especially stdio
+locks) can delay/deadlock exit(). You might want to check them. My
+feel is that if you posed a question about whether deadlocked threads
+can block exit in other cases, you'd get a clear no from the
+committee.
+
+> Nonetheless, for the E use case I think it could still be useful (i.e.,
+> allowing users to override the deadlock requirement to get more
+> elision).  But I'm not sure whether providing this is really necessary,
+> as it would allow experimentation for programs that can't be recompiled.
+
+This override would need to be lock-specific, set via an
+attribute/lock-type. Making it globally configurable via a setting
+such as an environment variable could introduce dangerous incorrect
+behavior into programs which are (rightfully) assuming POSIX
+conformance of mutexes. This could be mitigated somewhat by using
+secure_getenv but I still think it's a bad idea for environment
+variables to break things.
+
+Rich
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 20 Feb 2013 10:35:00 -0000
+Message-ID: <1361356535.581.514.camel@triegel.csb>
+
+On Tue, 2013-02-19 at 22:11 +0100, Andi Kleen wrote:
+> > That's a good counter example -- I hadn't thought about signal handling.
+> 
+> Any signal will abort of course.
+> 
+> > The same question also applies to program exit: Is a program with a
+> 
+> Program exit will also abort.
+
+I've thought about both cases before, in particular the case of HTMs
+like Intel RTM that don't let any side effects escape.  This may seem
+sufficient at first, but the problem is that we can't know whether
+continuing to execute the program when it should in fact deadlock will
+not commit the transaction.
+
+Consider this contrived example
+
+void foo(bool some_condition)
+{
+  if (some_condition)
+    {
+      pthread_mutex_lock(&m); pthread_mutex_lock(&m);
+      // Should deadlock and not continue any further
+    }
+  do_something_else();
+  // Release two other locks.
+  pthread_mutex_unlock(&m1);
+  pthread_mutex_unlock(&m2);
+  // Not in a transaction anymore...
+}
+  
+
+> > Andi: do you see any reasons why this would be really helpful for
+> > experimentation (i.e., helpful enough to justify carrying this "hack"
+> > around in glibc)?
+> 
+> Not sure what hack you mean.
+
+For a standards-conformant solution, we need to make
+PTHREAD_MUTEX_DEFAULT different from PTHREAD_MUTEX_NORMAL, which
+includes changing the default initializer.  Thus, you need to compile
+applications against a new glibc to enable default mutexes to use
+elision.  The "hack" would be a switch (e.g., an env var) that would
+ignore the deadlock requirement for NORMAL mutexes, meaning that you
+could experiment with elision in applications you haven't recompiled.
+
+But perhaps that's better served by providing a modified glibc anyway,
+at least as far as upstream glibc is concerned.
+
+> I don't have plans to implement deadlocks
+> deliberately. Iff the standard really requires that I would consider
+> it a defect in the standard.
+
+Well, it's a choice that can make sense, not necessarily a defect.  If
+you want to argue with the Austin Group about that, please do so.  Just
+have a look at the definition of NORMAL vs. DEFAULT mutexes.
+
+The problem that we face is that in the current glibc implementation
+both DEFAULT and NORMAL mutexes are treated the same, which isn't
+helpful anymore once lock elision needs to be considered.  The default
+mutex type (e.g., with default initializers) is still DEFAULT, so
+something for which we can use elision based on HTMs.  But we need to
+recompile applications with a newer glibc for that (in particular to
+have mutexes with default initializers get the new type default type
+that's different from NORMAL).
+
+> > So, while I agree that we want to avoid making people write their own
+> > lock implementations, I don't see anything wrong with them actually
+> > doing that in cases where it's beneficial for them and they want to do
+> > better than the one-size-fits-all automatic tuning.
+> 
+> Note that POSIX pthreads does not export enough primitives for
+> efficient spinning.  However that's good for lock elision.
+
+Can you elaborate?  You can both do a trylock() and block, so it seems
+most of it is there in principal.  There's no getlock() or something
+like that with which you could do test-and-test-and-set like locks, but
+OTOH perhaps you can get as similar effect with backoff.
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 20 Feb 2013 11:21:00 -0000
+Message-ID: <1361359295.581.649.camel@triegel.csb>
+
+On Tue, 2013-02-19 at 20:23 -0500, Rich Felker wrote:
+> On Tue, Feb 19, 2013 at 09:52:28PM +0100, Torvald Riegel wrote:
+> > > > > No. You cannot ignore any requirements. That's why they're called
+> > > > > requirements and not recommendations.
+> > > > 
+> > > > Usually, I wouldn't reconsider any requirements.  But this case is
+> > > > special enough to warrant thinking about this.
+> > > 
+> > > Everybody's pet feature is "special enough" to warrant breaking the
+> > > requirements -- to them. The problem is that this doesn't scale. You
+> > > end up breaking all the requirements because everybody wants to break
+> > > a different one.
+> > 
+> > Just a quick comment because this seems to be off-topic: The
+> > requirements themselves don't come out of thin air either;  Some
+> > features are considered to be more important than others when deciding
+> > on the requirements too.  So there is a way to scale such decisions, and
+> > lock elision has enough potential to be quite a bit more than a pet
+> > feature.
+> 
+> At present, this feature is only interesting to less than 1% of glibc
+> users. I doubt that will increase significantly even if the hardware
+> becomes widespread, simply because locking already costs virtually
+> nothing for most normal usage cases.
+
+While it's true that the lock acquisition latency for locks that are
+already in the cache has been substantially decreased in the past, once
+you use the same locks concurrently with other threads, you get cache
+misses, and these are costly.  Typically, when you use locks, you use
+them because you need to synchronize and there can be concurrent actions
+by other threads.  You can hope that those other threads are not too far
+away from yourself in terms of the memory hierarchy (i.e., hope for
+locality), but that's not simple.  But we won't get less concurrency.
+
+And there is the trade-off of fine-granular vs. coarse-granular locking.
+I'm not sure what you see as the normal use case for locking, but I'd
+say it rather comes with coarse-granular than fine-granular locks.  So
+if you can make the coarse-granular ones scale better with lock elision,
+that's a win to me.
+
+> > > If the number of threads that
+> > > deadlock in a program is bounded, it's not even a resource "leak".
+> > > This is a very different class of "bug" from what would happen if the
+> > > thread wrongfully continued execution when it should have deadlocked!
+> > > The latter would almost certainly lead to undefined behavior, with
+> > > likely results including data corruption or security compromise.
+> > > 
+> > > With that said, I can think of at least several scenarios where the
+> > > deadlock behavior could be used constructively:
+> > > 
+> > > 1. For a permanent thread that does nothing but handle signals using
+> > > async-signal-safe functions, pthread_mutex_lock(&m);
+> > > pthread_mutex_lock(&m); is just as valid as for(;;)pause();
+> > 
+> > That's a good counter example -- I hadn't thought about signal handling.
+> > 
+> > However, is a deadlocked thread actually *required* by POSIX to make
+> > progress handling signals?
+> 
+> This is a good question -- I'll have to research it. I believe the
+> general forward progress requirements cover this case: for example if
+> a signal has been sent to thread A, and thread B is waiting for an
+> event that would happen from the signal handler running in thread A,
+> and no other threads exist, then I believe it's required that the
+> signal handler run. However I can look into this in more detail.
+
+Thanks.
+
+Both C11 and C++11 give very limited progress guarantees, so I wouldn't
+be surprised if POSIX doesn't guarantee much either.
+
+> > The same question also applies to program exit: Is a program with a
+> > deadlock required to exit successfully, or can it deadlock?  I'm
+> 
+> Yes, it can and must exit successfully provided no lock prevents it
+> from doing so. If _exit is called, there's no question. If exit is
+> called, then unless the deadlocked thread is holding a lock on a stdio
+> stream, or unless an atexit handler enters an infinite loop, exit must
+> eventually terminate the program.
+
+Is there some wording in the standard that requires this, or specifies
+this in more detail?
+
+> > wondering about this not because I would think that implementations
+> > should try to deadlock in this case; instead, I'm thinking about whether
+> > POSIX actually gives sufficient forward progress guarantees in such
+> > cases to allow the program to depend on them in the scenarios you
+> > mentioned.
+> 
+> There have actually been some recent discussions on the Austin Group
+> tracker regarding conditions under which locks (especially stdio
+> locks) can delay/deadlock exit(). You might want to check them. My
+> feel is that if you posed a question about whether deadlocked threads
+> can block exit in other cases, you'd get a clear no from the
+> committee.
+
+I will have a look.
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 20 Feb 2013 16:58:00 -0000
+Message-ID: <20130220165841.GL20323@brightrain.aerifal.cx>
+
+On Wed, Feb 20, 2013 at 12:21:35PM +0100, Torvald Riegel wrote:
+> On Tue, 2013-02-19 at 20:23 -0500, Rich Felker wrote:
+> > On Tue, Feb 19, 2013 at 09:52:28PM +0100, Torvald Riegel wrote:
+> > > > > > No. You cannot ignore any requirements. That's why they're called
+> > > > > > requirements and not recommendations.
+> > > > > 
+> > > > > Usually, I wouldn't reconsider any requirements.  But this case is
+> > > > > special enough to warrant thinking about this.
+> > > > 
+> > > > Everybody's pet feature is "special enough" to warrant breaking the
+> > > > requirements -- to them. The problem is that this doesn't scale. You
+> > > > end up breaking all the requirements because everybody wants to break
+> > > > a different one.
+> > > 
+> > > Just a quick comment because this seems to be off-topic: The
+> > > requirements themselves don't come out of thin air either;  Some
+> > > features are considered to be more important than others when deciding
+> > > on the requirements too.  So there is a way to scale such decisions, and
+> > > lock elision has enough potential to be quite a bit more than a pet
+> > > feature.
+> > 
+> > At present, this feature is only interesting to less than 1% of glibc
+> > users. I doubt that will increase significantly even if the hardware
+> > becomes widespread, simply because locking already costs virtually
+> > nothing for most normal usage cases.
+> 
+> While it's true that the lock acquisition latency for locks that are
+> already in the cache has been substantially decreased in the past, once
+> you use the same locks concurrently with other threads, you get cache
+> misses, and these are costly.  Typically, when you use locks, you use
+> them because you need to synchronize and there can be concurrent actions
+> by other threads.  You can hope that those other threads are not too far
+> away from yourself in terms of the memory hierarchy (i.e., hope for
+> locality), but that's not simple.  But we won't get less concurrency.
+
+First of all, 99% of users of glibc are using it for LAMP stacks or
+desktop-oriented Linux distributions. High-end computational
+parallelism is in itself a 1% niche. This is the basis for my claim
+that lock elision is a "pet feature". It doesn't mean it's unimportant
+to the people who care about it, but it does mean you can't attempt to
+justify breaking other requirements for its sake. There are other
+application which are much less niche (think graphics, gaming, etc.)
+that could benefit from breaking IEEE requirements in the math
+library, but glibc is moving in the direction of better conformance,
+not more non-conforming performance hacks, because it's the right
+thing to do.
+
+> > > However, is a deadlocked thread actually *required* by POSIX to make
+> > > progress handling signals?
+> > 
+> > This is a good question -- I'll have to research it. I believe the
+> > general forward progress requirements cover this case: for example if
+> > a signal has been sent to thread A, and thread B is waiting for an
+> > event that would happen from the signal handler running in thread A,
+> > and no other threads exist, then I believe it's required that the
+> > signal handler run. However I can look into this in more detail.
+> 
+> Thanks.
+> 
+> Both C11 and C++11 give very limited progress guarantees, so I wouldn't
+> be surprised if POSIX doesn't guarantee much either.
+
+POSIX makes some forward progress guarantees, such as XSH 2.9.3:
+
+    A thread that has blocked shall not prevent any unblocked thread
+    that is eligible to use the same processing resources from
+    eventually making forward progress in its execution. Eligibility
+    for processing resources is determined by the scheduling policy.
+
+The question here is just whether it makes a guarantee of signal
+delivery at the time in question.
+
+> > > The same question also applies to program exit: Is a program with a
+> > > deadlock required to exit successfully, or can it deadlock?  I'm
+> > 
+> > Yes, it can and must exit successfully provided no lock prevents it
+> > from doing so. If _exit is called, there's no question. If exit is
+> > called, then unless the deadlocked thread is holding a lock on a stdio
+> > stream, or unless an atexit handler enters an infinite loop, exit must
+> > eventually terminate the program.
+> 
+> Is there some wording in the standard that requires this, or specifies
+> this in more detail?
+
+I suspect there's an omission in this regard, as I can find (like the
+above citation) some references to forward progress, but not a solid
+general statement about it. One result of this discussion should
+probably be filing a defect report to get this clarified in the TC or
+next issue.
+
+By the way, it should be noted that _exit is async-signal-safe.
+
+Rich
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 20 Feb 2013 20:43:00 -0000
+Message-ID: <1361392976.581.1818.camel@triegel.csb>
+
+On Wed, 2013-02-20 at 11:58 -0500, Rich Felker wrote:
+> On Wed, Feb 20, 2013 at 12:21:35PM +0100, Torvald Riegel wrote:
+> > On Tue, 2013-02-19 at 20:23 -0500, Rich Felker wrote:
+> > > On Tue, Feb 19, 2013 at 09:52:28PM +0100, Torvald Riegel wrote:
+> > > > > > > No. You cannot ignore any requirements. That's why they're called
+> > > > > > > requirements and not recommendations.
+> > > > > > 
+> > > > > > Usually, I wouldn't reconsider any requirements.  But this case is
+> > > > > > special enough to warrant thinking about this.
+> > > > > 
+> > > > > Everybody's pet feature is "special enough" to warrant breaking the
+> > > > > requirements -- to them. The problem is that this doesn't scale. You
+> > > > > end up breaking all the requirements because everybody wants to break
+> > > > > a different one.
+> > > > 
+> > > > Just a quick comment because this seems to be off-topic: The
+> > > > requirements themselves don't come out of thin air either;  Some
+> > > > features are considered to be more important than others when deciding
+> > > > on the requirements too.  So there is a way to scale such decisions, and
+> > > > lock elision has enough potential to be quite a bit more than a pet
+> > > > feature.
+> > > 
+> > > At present, this feature is only interesting to less than 1% of glibc
+> > > users. I doubt that will increase significantly even if the hardware
+> > > becomes widespread, simply because locking already costs virtually
+> > > nothing for most normal usage cases.
+> > 
+> > While it's true that the lock acquisition latency for locks that are
+> > already in the cache has been substantially decreased in the past, once
+> > you use the same locks concurrently with other threads, you get cache
+> > misses, and these are costly.  Typically, when you use locks, you use
+> > them because you need to synchronize and there can be concurrent actions
+> > by other threads.  You can hope that those other threads are not too far
+> > away from yourself in terms of the memory hierarchy (i.e., hope for
+> > locality), but that's not simple.  But we won't get less concurrency.
+> 
+> First of all, 99% of users of glibc are using it for LAMP stacks or
+> desktop-oriented Linux distributions. High-end computational
+> parallelism is in itself a 1% niche. This is the basis for my claim
+> that lock elision is a "pet feature".
+
+We'll likely get even more parallelism in hardware in the future, so
+likely also more parallelism in programs, and this usually results in
+more synchronization too.  In fact, the "high-end computational
+parallelism" programs (I assume this means well-optimized programs) will
+likely often have less synchronization than the average parallel or
+concurrent program, I believe.  So lock elision is the more important
+the less optimized the synchronization in the program is, I think.
+
+> It doesn't mean it's unimportant
+> to the people who care about it, but it does mean you can't attempt to
+> justify breaking other requirements for its sake. There are other
+> application which are much less niche (think graphics, gaming, etc.)
+> that could benefit from breaking IEEE requirements in the math
+> library, but glibc is moving in the direction of better conformance,
+> not more non-conforming performance hacks, because it's the right
+> thing to do.
+
+Whether lock elision is a "pet feature" or not is orthogonal to which
+semantics we want it to provide, and I've been arguing that it's not a
+pet feature.
+
+> > > > However, is a deadlocked thread actually *required* by POSIX to make
+> > > > progress handling signals?
+> > > 
+> > > This is a good question -- I'll have to research it. I believe the
+> > > general forward progress requirements cover this case: for example if
+> > > a signal has been sent to thread A, and thread B is waiting for an
+> > > event that would happen from the signal handler running in thread A,
+> > > and no other threads exist, then I believe it's required that the
+> > > signal handler run. However I can look into this in more detail.
+> > 
+> > Thanks.
+> > 
+> > Both C11 and C++11 give very limited progress guarantees, so I wouldn't
+> > be surprised if POSIX doesn't guarantee much either.
+> 
+> POSIX makes some forward progress guarantees, such as XSH 2.9.3:
+> 
+>     A thread that has blocked shall not prevent any unblocked thread
+>     that is eligible to use the same processing resources from
+>     eventually making forward progress in its execution. Eligibility
+>     for processing resources is determined by the scheduling policy.
+> 
+> The question here is just whether it makes a guarantee of signal
+> delivery at the time in question.
+
+And also delivering the signal "via" this OS thread (the above is about
+one block threads vs. other threads AFAIU).
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: ak@linux.intel.com (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 20 Feb 2013 22:24:00 -0000
+Message-ID: <20130220222334.GF23293@tassilo.jf.intel.com>
+
+On Wed, Feb 20, 2013 at 11:35:35AM +0100, Torvald Riegel wrote:
+> On Tue, 2013-02-19 at 22:11 +0100, Andi Kleen wrote:
+> > > That's a good counter example -- I hadn't thought about signal handling.
+> > 
+> > Any signal will abort of course.
+> > 
+> > > The same question also applies to program exit: Is a program with a
+> > 
+> > Program exit will also abort.
+> 
+> I've thought about both cases before, in particular the case of HTMs
+> like Intel RTM that don't let any side effects escape.  This may seem
+> sufficient at first, but the problem is that we can't know whether
+> continuing to execute the program when it should in fact deadlock will
+> not commit the transaction.
+
+I think that deadlock requirement is a red-hering. If that is really
+in the text should go to the Austin commitee and ask for clarification.
+I cannot imagine they really meant that.
+
+Just imagine seriously telling someone:
+"we made locking XX% slower to preserve deadlocks"
+
+>   
+> 
+> > > Andi: do you see any reasons why this would be really helpful for
+> > > experimentation (i.e., helpful enough to justify carrying this "hack"
+> > > around in glibc)?
+> > 
+> > Not sure what hack you mean.
+> 
+> For a standards-conformant solution, we need to make
+> PTHREAD_MUTEX_DEFAULT different from PTHREAD_MUTEX_NORMAL, which
+> includes changing the default initializer.  Thus, you need to compile
+
+The plan was always to work with existing binaries.
+
+> > > So, while I agree that we want to avoid making people write their own
+> > > lock implementations, I don't see anything wrong with them actually
+> > > doing that in cases where it's beneficial for them and they want to do
+> > > better than the one-size-fits-all automatic tuning.
+> > 
+> > Note that POSIX pthreads does not export enough primitives for
+> > efficient spinning.  However that's good for lock elision.
+> 
+> Can you elaborate?  You can both do a trylock() and block, so it seems
+> most of it is there in principal.  There's no getlock() or something
+> like that with which you could do test-and-test-and-set like locks, but
+> OTOH perhaps you can get as similar effect with backoff.
+
+You normally need to spin reading, to prevent a flood of unnecessary
+cache line conflicts. Even with backoffs that works much better.
+
+The only way to do that with pthread locks is to use a wrapper lock
+with own atomic and only take the mutex if that fails.
+
+RTM would need to abort for the read lock operation, so it's good
+to not have it for elision. On the other hand it encourages people to write
+their own wrapper lock which need explicit eliding, so it's also
+bad. But when a is_locked() operation is available lots of programmers
+tend to sprinkle it in asserts all over, which is bad again for elision
+(and not a good idea anyways, can be done better by static tools)
+
+-Andi
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Thu, 21 Feb 2013 03:26:00 -0000
+Message-ID: <20130221032627.GP20323@brightrain.aerifal.cx>
+
+On Wed, Feb 20, 2013 at 02:23:34PM -0800, Andi Kleen wrote:
+> On Wed, Feb 20, 2013 at 11:35:35AM +0100, Torvald Riegel wrote:
+> > On Tue, 2013-02-19 at 22:11 +0100, Andi Kleen wrote:
+> > > > That's a good counter example -- I hadn't thought about signal handling.
+> > > 
+> > > Any signal will abort of course.
+> > > 
+> > > > The same question also applies to program exit: Is a program with a
+> > > 
+> > > Program exit will also abort.
+> > 
+> > I've thought about both cases before, in particular the case of HTMs
+> > like Intel RTM that don't let any side effects escape.  This may seem
+> > sufficient at first, but the problem is that we can't know whether
+> > continuing to execute the program when it should in fact deadlock will
+> > not commit the transaction.
+> 
+> I think that deadlock requirement is a red-hering. If that is really
+> in the text should go to the Austin commitee and ask for clarification.
+> I cannot imagine they really meant that.
+
+The text is quite direct and intentional:
+
+    If the mutex type is PTHREAD_MUTEX_NORMAL, deadlock detection
+    shall not be provided. Attempting to relock the mutex causes
+    deadlock. If a thread attempts to unlock a mutex that it has not
+    locked or a mutex which is unlocked, undefined behavior results.
+
+    If the mutex type is PTHREAD_MUTEX_DEFAULT, attempting to
+    recursively lock the mutex results in undefined behavior.
+    Attempting to unlock the mutex if it was not locked by the calling
+    thread results in undefined behavior. Attempting to unlock the
+    mutex if it is not locked results in undefined behavior.
+
+You're free to think this is wrong, but I don't think that's going to
+change anything. The problem is just that glibc defined
+PTHREAD_MUTEX_NORMAL and PTHREAD_MUTEX_DEFAULT to the same value.
+Splitting them out would allow the behavior you want.
+
+> Just imagine seriously telling someone:
+> "we made locking XX% slower to preserve deadlocks"
+
+I don't think this is any more difficult than saying "we made sqrt XX%
+slower to preserve the property that the result is correctly rounded".
+A lot of people might not care that the correct behavior is preserved;
+they're free to use their own fastsqrt function (or gcc -ffast-math)
+or likewise use PTHREAD_MUTEX_DEFAULT instead of PTHREAD_MUTEX_NORMAL.
+
+> > > Note that POSIX pthreads does not export enough primitives for
+> > > efficient spinning.  However that's good for lock elision.
+> > 
+> > Can you elaborate?  You can both do a trylock() and block, so it seems
+> > most of it is there in principal.  There's no getlock() or something
+> > like that with which you could do test-and-test-and-set like locks, but
+> > OTOH perhaps you can get as similar effect with backoff.
+> 
+> You normally need to spin reading, to prevent a flood of unnecessary
+> cache line conflicts. Even with backoffs that works much better.
+
+I'm not clear on how you'd cause a flood of cache line conflicts
+accessing nothing but your own thread's stack and possibly memory in
+the immediate vicinity of the lock itself. If you're accessing more
+than that in your loop calling pthread_mutex_trylock, you're probably
+doing something wrong...
+
+Rich
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Thu, 21 Feb 2013 09:51:00 -0000
+Message-ID: <1361440254.581.1999.camel@triegel.csb>
+
+On Wed, 2013-02-20 at 22:26 -0500, Rich Felker wrote:
+> > > > Note that POSIX pthreads does not export enough primitives for
+> > > > efficient spinning.  However that's good for lock elision.
+> > > 
+> > > Can you elaborate?  You can both do a trylock() and block, so it seems
+> > > most of it is there in principal.  There's no getlock() or something
+> > > like that with which you could do test-and-test-and-set like locks, but
+> > > OTOH perhaps you can get as similar effect with backoff.
+> > 
+> > You normally need to spin reading, to prevent a flood of unnecessary
+> > cache line conflicts. Even with backoffs that works much better.
+> 
+> I'm not clear on how you'd cause a flood of cache line conflicts
+> accessing nothing but your own thread's stack and possibly memory in
+> the immediate vicinity of the lock itself. If you're accessing more
+> than that in your loop calling pthread_mutex_trylock, you're probably
+> doing something wrong...
+
+trylock() tries to grab the lock, which, depending on how the hardware
+handles this, can put the cache line that the lock resides in in a
+different state than what would happen if you just read the lock.  The
+test-and-test-and-set lock I mentioned previously would be something
+like:
+
+do {
+  while (getlock(&mutex) == ACQUIRED);
+} while (!trylock(&mutex);
+
+If you don't have the getlock(), you better do the trylock() at the
+right time with appropriate back-off, but as Andi says, this can be
+hard.
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: andi@firstfloor.org (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Thu, 21 Feb 2013 14:09:00 -0000
+Message-ID: <20130221140932.GF2928@two.firstfloor.org>
+
+> I don't think this is any more difficult than saying "we made sqrt XX%
+> slower to preserve the property that the result is correctly rounded".
+
+More like "we made sqrt XX% slower to deliberately add a bug to it".
+
+Deadlocks are bugs!
+
+> > > > Note that POSIX pthreads does not export enough primitives for
+> > > > efficient spinning.  However that's good for lock elision.
+> > > 
+> > > Can you elaborate?  You can both do a trylock() and block, so it seems
+> > > most of it is there in principal.  There's no getlock() or something
+> > > like that with which you could do test-and-test-and-set like locks, but
+> > > OTOH perhaps you can get as similar effect with backoff.
+> > 
+> > You normally need to spin reading, to prevent a flood of unnecessary
+> > cache line conflicts. Even with backoffs that works much better.
+> 
+> I'm not clear on how you'd cause a flood of cache line conflicts
+> accessing nothing but your own thread's stack and possibly memory in
+
+You're writing to the lock value itself, competing with other CPUs.
+
+-Andi
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Thu, 21 Feb 2013 15:19:00 -0000
+Message-ID: <1361459941.581.2800.camel@triegel.csb>
+
+On Thu, 2013-02-21 at 15:09 +0100, Andi Kleen wrote:
+> > I don't think this is any more difficult than saying "we made sqrt XX%
+> > slower to preserve the property that the result is correctly rounded".
+> 
+> More like "we made sqrt XX% slower to deliberately add a bug to it".
+> 
+> Deadlocks are bugs!
+
+This statement needs to be more precise to be correct: Deadlocks that
+disallow a program to make progress as intended are bugs that violate
+liveness guarantees.
+
+Rich's examples show that there can be ways in which self-deadlocks in
+particular do not lead to liveness being violated -- pending the forward
+progress guarantees he still wants to investigate.
+
+Second, a violation of liveness is not the same as a violation of
+safety.  If you want to be super conservative in your program, then the
+fail-stop behavior of a deadlock is better than undefined behavior.
+
+Personally, I think that the mutex semantics as defined by C++11 are
+sufficient, and they're more friendly towards lock elision too.  But
+POSIX chose another semantics (and I don't think it was a bad choice at
+the time when the choice was made), so we have to deal with it.  Bad
+luck...
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: carlos@redhat.com (Carlos O'Donell)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Thu, 21 Feb 2013 15:34:00 -0000
+Message-ID: <51263E52.8030902@redhat.com>
+
+On 02/21/2013 10:19 AM, Torvald Riegel wrote:
+> On Thu, 2013-02-21 at 15:09 +0100, Andi Kleen wrote:
+>>> I don't think this is any more difficult than saying "we made sqrt XX%
+>>> slower to preserve the property that the result is correctly rounded".
+>>
+>> More like "we made sqrt XX% slower to deliberately add a bug to it".
+>>
+>> Deadlocks are bugs!
+> 
+> This statement needs to be more precise to be correct: Deadlocks that
+> disallow a program to make progress as intended are bugs that violate
+> liveness guarantees.
+> 
+> Rich's examples show that there can be ways in which self-deadlocks in
+> particular do not lead to liveness being violated -- pending the forward
+> progress guarantees he still wants to investigate.
+> 
+> Second, a violation of liveness is not the same as a violation of
+> safety.  If you want to be super conservative in your program, then the
+> fail-stop behavior of a deadlock is better than undefined behavior.
+> 
+> Personally, I think that the mutex semantics as defined by C++11 are
+> sufficient, and they're more friendly towards lock elision too.  But
+> POSIX chose another semantics (and I don't think it was a bad choice at
+> the time when the choice was made), so we have to deal with it.  Bad
+> luck...
+
+Agreed. Having fail-stop behaviour removed is detrimental to writing
+robust software.
+
+For C++11 we may be able to provide some non-portable extensions that
+allow us to express what we need.
+
+Cheers,
+Carlos.
+<!-- horizontal-rule -->
+
+From: neleai@seznam.cz (Ondřej Bílka)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 22 Feb 2013 14:16:00 -0000
+Message-ID: <20130222140240.GA6205@domone>
+
+On Wed, Feb 20, 2013 at 09:42:56PM +0100, Torvald Riegel wrote:
+> On Wed, 2013-02-20 at 11:58 -0500, Rich Felker wrote:
+> > On Wed, Feb 20, 2013 at 12:21:35PM +0100, Torvald Riegel wrote:
+> > > On Tue, 2013-02-19 at 20:23 -0500, Rich Felker wrote:
+> > > > On Tue, Feb 19, 2013 at 09:52:28PM +0100, Torvald Riegel wrote:
+> > > > > > > > No. You cannot ignore any requirements. That's why they're called
+> > > > > > > > requirements and not recommendations.
+> > > > > > > 
+> > > > > > > Usually, I wouldn't reconsider any requirements.  But this case is
+> > > > > > > special enough to warrant thinking about this.
+> > > > > > 
+> > > > > > Everybody's pet feature is "special enough" to warrant breaking the
+> > > > > > requirements -- to them. The problem is that this doesn't scale. You
+> > > > > > end up breaking all the requirements because everybody wants to break
+> > > > > > a different one.
+> > > > > 
+> > > > > Just a quick comment because this seems to be off-topic: The
+> > > > > requirements themselves don't come out of thin air either;  Some
+> > > > > features are considered to be more important than others when deciding
+> > > > > on the requirements too.  So there is a way to scale such decisions, and
+> > > > > lock elision has enough potential to be quite a bit more than a pet
+> > > > > feature.
+> > > > 
+> > > > At present, this feature is only interesting to less than 1% of glibc
+> > > > users. I doubt that will increase significantly even if the hardware
+> > > > becomes widespread, simply because locking already costs virtually
+> > > > nothing for most normal usage cases.
+> > >
+This is not quite true. 
+For libraries often even for single thread apps significant time is spend 
+on locking when workload consist of many small updates.
+Take malloc for example.
+
+Of course most of time when they care about performance they simply do
+no locking and say it is user responsibility.
+
+This overhead can be perhaps decreased by teaching gcc to eliminate
+unlock(x) lock(x) pairs. I do not know how to do in way to prevent
+starvation yet.
+ 
+> > > While it's true that the lock acquisition latency for locks that are
+> > > already in the cache has been substantially decreased in the past, once
+> > > you use the same locks concurrently with other threads, you get cache
+> > > misses, and these are costly.  Typically, when you use locks, you use
+> > > them because you need to synchronize and there can be concurrent actions
+> > > by other threads.  You can hope that those other threads are not too far
+> > > away from yourself in terms of the memory hierarchy (i.e., hope for
+> > > locality), but that's not simple.  But we won't get less concurrency.
+> > 
+> > First of all, 99% of users of glibc are using it for LAMP stacks or
+> > desktop-oriented Linux distributions. High-end computational
+> > parallelism is in itself a 1% niche. This is the basis for my claim
+> > that lock elision is a "pet feature".
+> 
+> We'll likely get even more parallelism in hardware in the future, so
+> likely also more parallelism in programs, and this usually results in
+> more synchronization too.  In fact, the "high-end computational
+> parallelism" programs (I assume this means well-optimized programs) will
+> likely often have less synchronization than the average parallel or
+> concurrent program, I believe.  So lock elision is the more important
+> the less optimized the synchronization in the program is, I think.
+> 
+When you optimize programs first thing you look for is what locks can be
+eliminated by using atomic primitives. Optimized programs would benefit 
+more from better optimized compare and swap.
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 22 Feb 2013 19:12:00 -0000
+Message-ID: <20130222191141.GS20323@brightrain.aerifal.cx>
+
+On Fri, Feb 22, 2013 at 03:02:40PM +0100, Ond??ej B??lka wrote:
+> > > > > At present, this feature is only interesting to less than 1% of glibc
+> > > > > users. I doubt that will increase significantly even if the hardware
+> > > > > becomes widespread, simply because locking already costs virtually
+> > > > > nothing for most normal usage cases.
+> > > >
+> This is not quite true. 
+> For libraries often even for single thread apps significant time is spend 
+> on locking when workload consist of many small updates.
+> Take malloc for example.
+
+malloc is a very special case because the virtual memory space of the
+process is one of the few *legitimate* singletons. When applications
+introduce their own singletons of this sort, it's almost always a
+design flaw, and as you've noted, one that yields abysmal parallel
+performance.
+
+For what it's worth, I think internal elision in malloc can be judged
+differently from POSIX mutexes with respect to whether it's a pet
+feature.
+
+Rich
+<!-- horizontal-rule -->
+
+From: roland@hack.frob.com (Roland McGrath)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Mon, 25 Feb 2013 21:26:00 -0000
+Message-ID: <20130225212603.901F22C06E@topped-with-meat.com>
+
+> PTHREAD_MUTEX_RECURSIVE: No. While correctly-used recursive lock/unlock
+> do work, this mutex type is specified to return an error if a thread
+> unlocks a mutex that is not acquired or not acquired by this thread.
+
+This may merit a POSIX interpretation request.  The DESCRIPTION section for
+pthread_mutex_*lock does say, in the paragraph about
+PTHREAD_MUTEX_RECURSIVE, "If a thread attempts to unlock a mutex that it
+has not locked or a mutex which is unlocked, an error shall be returned."
+But the ERRORS section does not list any error code for this case.  If it
+were to, and it were listed as a "may fail" rather than a "shall fail",
+then there could be some flexibility here.
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Mon, 25 Feb 2013 21:54:00 -0000
+Message-ID: <20130225215444.GZ20323@brightrain.aerifal.cx>
+
+On Mon, Feb 25, 2013 at 01:26:03PM -0800, Roland McGrath wrote:
+> > PTHREAD_MUTEX_RECURSIVE: No. While correctly-used recursive lock/unlock
+> > do work, this mutex type is specified to return an error if a thread
+> > unlocks a mutex that is not acquired or not acquired by this thread.
+> 
+> This may merit a POSIX interpretation request.  The DESCRIPTION section for
+> pthread_mutex_*lock does say, in the paragraph about
+> PTHREAD_MUTEX_RECURSIVE, "If a thread attempts to unlock a mutex that it
+> has not locked or a mutex which is unlocked, an error shall be returned."
+> But the ERRORS section does not list any error code for this case.  If it
+> were to, and it were listed as a "may fail" rather than a "shall fail",
+> then there could be some flexibility here.
+
+I think the bug is simply that the following text is missing the
+recursive case:
+
+    The pthread_mutex_unlock() function shall fail if:
+
+    [EPERM]
+    The mutex type is PTHREAD_MUTEX_ERRORCHECK or the mutex is a robust
+    mutex, and the current thread does not own the mutex.
+
+In any case, the "shall fail" is pretty clear. I've send a defect
+report:
+
+http://austingroupbugs.net/view.php?id=665
+
+Rich
+<!-- horizontal-rule -->
+
+From: dalias@aerifal.cx (Rich Felker)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Tue, 26 Feb 2013 14:12:00 -0000
+Message-ID: <20130226141140.GE20323@brightrain.aerifal.cx>
+
+On Mon, Feb 25, 2013 at 04:54:44PM -0500, Rich Felker wrote:
+> On Mon, Feb 25, 2013 at 01:26:03PM -0800, Roland McGrath wrote:
+> > > PTHREAD_MUTEX_RECURSIVE: No. While correctly-used recursive lock/unlock
+> > > do work, this mutex type is specified to return an error if a thread
+> > > unlocks a mutex that is not acquired or not acquired by this thread.
+> > 
+> > This may merit a POSIX interpretation request.  The DESCRIPTION section for
+> > pthread_mutex_*lock does say, in the paragraph about
+> > PTHREAD_MUTEX_RECURSIVE, "If a thread attempts to unlock a mutex that it
+> > has not locked or a mutex which is unlocked, an error shall be returned."
+> > But the ERRORS section does not list any error code for this case.  If it
+> > were to, and it were listed as a "may fail" rather than a "shall fail",
+> > then there could be some flexibility here.
+> 
+> I think the bug is simply that the following text is missing the
+> recursive case:
+> 
+>     The pthread_mutex_unlock() function shall fail if:
+> 
+>     [EPERM]
+>     The mutex type is PTHREAD_MUTEX_ERRORCHECK or the mutex is a robust
+>     mutex, and the current thread does not own the mutex.
+> 
+> In any case, the "shall fail" is pretty clear. I've send a defect
+> report:
+> 
+> http://austingroupbugs.net/view.php?id=665
+
+And apparently this was a duplicate of an issue already fixed for the
+TC: http://austingroupbugs.net/view.php?id=121
+
+Rich
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 27 Feb 2013 14:19:00 -0000
+Message-ID: <1361974710.581.11348.camel@triegel.csb>
+
+On Fri, 2013-02-22 at 15:02 +0100, Ond??ej B??lka wrote:
+> On Wed, Feb 20, 2013 at 09:42:56PM +0100, Torvald Riegel wrote:
+> > On Wed, 2013-02-20 at 11:58 -0500, Rich Felker wrote:
+> > > On Wed, Feb 20, 2013 at 12:21:35PM +0100, Torvald Riegel wrote: 
+> > > > While it's true that the lock acquisition latency for locks that are
+> > > > already in the cache has been substantially decreased in the past, once
+> > > > you use the same locks concurrently with other threads, you get cache
+> > > > misses, and these are costly.  Typically, when you use locks, you use
+> > > > them because you need to synchronize and there can be concurrent actions
+> > > > by other threads.  You can hope that those other threads are not too far
+> > > > away from yourself in terms of the memory hierarchy (i.e., hope for
+> > > > locality), but that's not simple.  But we won't get less concurrency.
+> > > 
+> > > First of all, 99% of users of glibc are using it for LAMP stacks or
+> > > desktop-oriented Linux distributions. High-end computational
+> > > parallelism is in itself a 1% niche. This is the basis for my claim
+> > > that lock elision is a "pet feature".
+> > 
+> > We'll likely get even more parallelism in hardware in the future, so
+> > likely also more parallelism in programs, and this usually results in
+> > more synchronization too.  In fact, the "high-end computational
+> > parallelism" programs (I assume this means well-optimized programs) will
+> > likely often have less synchronization than the average parallel or
+> > concurrent program, I believe.  So lock elision is the more important
+> > the less optimized the synchronization in the program is, I think.
+> > 
+> When you optimize programs first thing you look for is what locks can be
+> eliminated by using atomic primitives.
+
+I suppose you mean the atomic operations provided by current hardware.
+But that has its limits, obviously: Either because those are
+single-location, so you can't use them widely, or because once you need
+multi-memory-location atomicity, building custom concurrent code for
+this quickly becomes much more complicated.
+
+Hence people use abstractions such as locks.  Avoiding locks, or making
+them more coarse-granular, doesn't necessarily improve performance.  In
+essence, you have to use locking properly, and you have to use the right
+kind of locks.  Same as with any other mechanism, be it single-location
+atomic ops or transactions.
+
+> Optimized programs would benefit 
+> more from better optimized compare and swap.
+
+I don't think current CAS is a problem; the best-case latency is already
+pretty low compared to past implementations (on x86 at least).  But the
+hardware implementation can't avoid the cache miss costs, so it's up to
+programmers to synchronize in an efficient way.
+
+Torvald
+<!-- horizontal-rule -->
+
+From: neleai@seznam.cz (Ondřej Bílka)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Thu, 28 Feb 2013 13:25:00 -0000
+Message-ID: <20130228132127.GA5821@domone.kolej.mff.cuni.cz>
+
+On Wed, Feb 27, 2013 at 03:18:30PM +0100, Torvald Riegel wrote:
+> On Fri, 2013-02-22 at 15:02 +0100, Ond??ej B??lka wrote:
+> > On Wed, Feb 20, 2013 at 09:42:56PM +0100, Torvald Riegel wrote:
+> > > On Wed, 2013-02-20 at 11:58 -0500, Rich Felker wrote:
+> > > > On Wed, Feb 20, 2013 at 12:21:35PM +0100, Torvald Riegel wrote: 
+> > > > > While it's true that the lock acquisition latency for locks that are
+> > > > > already in the cache has been substantially decreased in the past, once
+> > > > > you use the same locks concurrently with other threads, you get cache
+> > > > > misses, and these are costly.  Typically, when you use locks, you use
+> > > > > them because you need to synchronize and there can be concurrent actions
+> > > > > by other threads.  You can hope that those other threads are not too far
+> > > > > away from yourself in terms of the memory hierarchy (i.e., hope for
+> > > > > locality), but that's not simple.  But we won't get less concurrency.
+> > > > 
+> > > > First of all, 99% of users of glibc are using it for LAMP stacks or
+> > > > desktop-oriented Linux distributions. High-end computational
+> > > > parallelism is in itself a 1% niche. This is the basis for my claim
+> > > > that lock elision is a "pet feature".
+> > > 
+> > > We'll likely get even more parallelism in hardware in the future, so
+> > > likely also more parallelism in programs, and this usually results in
+> > > more synchronization too.  In fact, the "high-end computational
+> > > parallelism" programs (I assume this means well-optimized programs) will
+> > > likely often have less synchronization than the average parallel or
+> > > concurrent program, I believe.  So lock elision is the more important
+> > > the less optimized the synchronization in the program is, I think.
+> > > 
+> > When you optimize programs first thing you look for is what locks can be
+> > eliminated by using atomic primitives.
+> 
+> I suppose you mean the atomic operations provided by current hardware.
+> But that has its limits, obviously: Either because those are
+> single-location, so you can't use them widely,
+
+Single location is wide enough to cover most use cases where it matters.
+It is not that hard to fiddle with data layout until changes are done on
+single object. Then you need only to atomicaly change single pointer. 
+
+> or because once you need
+> multi-memory-location atomicity, building custom concurrent code for
+> this quickly becomes much more complicated.
+
+Not just custom code, building any concurent code becomes more
+complicated. Reducing number of moving parts is essential just to
+understand what goes on. 
+
+> 
+> Hence people use abstractions such as locks.  Avoiding locks, or making
+> them more coarse-granular, doesn't necessarily improve performance.  In
+> essence, you have to use locking properly, and you have to use the right
+> kind of locks.  Same as with any other mechanism, be it single-location
+> atomic ops or transactions.
+
+You did not mention how difficult is to choose mechanism and how
+difficult is to implement it correctly. If you know how optimize atomic
+give you most control and give best performance. They are more difficult
+to implement them correctly. Transactions are easy to implement
+correctly but lack performance. (Performance gap will shrink.)
+
+Locks were only tools available but as languages add transaction
+support they will be used less often. 
+> 
+> > Optimized programs would benefit 
+> > more from better optimized compare and swap.
+> 
+> I don't think current CAS is a problem; the best-case latency is already
+> pretty low compared to past implementations (on x86 at least).  But the
+> hardware implementation can't avoid the cache miss costs, so it's up to
+> programmers to synchronize in an efficient way.
+> 
+Of course hardware can avoid cache miss cost. One possible way would be
+add shared cache and keep data there while number of invalidations is
+beyond given treshold. Real question is if it pays cost of added
+wiring/circuitry. As transactional memory support does my idea could be
+profitable too.
+Andi, does intel plan something like that?
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Thu, 28 Feb 2013 19:11:00 -0000
+Message-ID: <1362078635.581.15263.camel@triegel.csb>
+
+On Thu, 2013-02-28 at 14:21 +0100, Ond??ej B??lka wrote:
+> On Wed, Feb 27, 2013 at 03:18:30PM +0100, Torvald Riegel wrote:
+> > On Fri, 2013-02-22 at 15:02 +0100, Ond??ej B??lka wrote:
+> > > On Wed, Feb 20, 2013 at 09:42:56PM +0100, Torvald Riegel wrote:
+> > > > On Wed, 2013-02-20 at 11:58 -0500, Rich Felker wrote:
+> > > > > On Wed, Feb 20, 2013 at 12:21:35PM +0100, Torvald Riegel wrote: 
+> > > > > > While it's true that the lock acquisition latency for locks that are
+> > > > > > already in the cache has been substantially decreased in the past, once
+> > > > > > you use the same locks concurrently with other threads, you get cache
+> > > > > > misses, and these are costly.  Typically, when you use locks, you use
+> > > > > > them because you need to synchronize and there can be concurrent actions
+> > > > > > by other threads.  You can hope that those other threads are not too far
+> > > > > > away from yourself in terms of the memory hierarchy (i.e., hope for
+> > > > > > locality), but that's not simple.  But we won't get less concurrency.
+> > > > > 
+> > > > > First of all, 99% of users of glibc are using it for LAMP stacks or
+> > > > > desktop-oriented Linux distributions. High-end computational
+> > > > > parallelism is in itself a 1% niche. This is the basis for my claim
+> > > > > that lock elision is a "pet feature".
+> > > > 
+> > > > We'll likely get even more parallelism in hardware in the future, so
+> > > > likely also more parallelism in programs, and this usually results in
+> > > > more synchronization too.  In fact, the "high-end computational
+> > > > parallelism" programs (I assume this means well-optimized programs) will
+> > > > likely often have less synchronization than the average parallel or
+> > > > concurrent program, I believe.  So lock elision is the more important
+> > > > the less optimized the synchronization in the program is, I think.
+> > > > 
+> > > When you optimize programs first thing you look for is what locks can be
+> > > eliminated by using atomic primitives.
+> > 
+> > I suppose you mean the atomic operations provided by current hardware.
+> > But that has its limits, obviously: Either because those are
+> > single-location, so you can't use them widely,
+> 
+> Single location is wide enough to cover most use cases where it matters.
+
+Would be interested to hear where you got that data from...  I'm sure
+this statement is based on data, isn't it?
+
+> It is not that hard to fiddle with data layout until changes are done on
+> single object. Then you need only to atomicaly change single pointer. 
+
+There's a cost to indirection, both in terms of engineering costs and
+performance costs.
+And just have a look at some concurrent data structures and think about
+whether those would have been publishable results if it were as easy as
+adding indirection...
+
+> > > Optimized programs would benefit 
+> > > more from better optimized compare and swap.
+> > 
+> > I don't think current CAS is a problem; the best-case latency is already
+> > pretty low compared to past implementations (on x86 at least).  But the
+> > hardware implementation can't avoid the cache miss costs, so it's up to
+> > programmers to synchronize in an efficient way.
+> > 
+> Of course hardware can avoid cache miss cost.
+
+The point is that whenever you communicate with another piece of
+hardware that is physically at a distance, you will have communication
+costs.  Cache miss costs are just that.
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 07 Jun 2013 15:21:00 -0000
+Message-ID: <1370618459.16968.11300.camel@triegel.csb>
+
+I've put those guidelines up as a page on the wiki:
+http://sourceware.org/glibc/wiki/LockElisionGuide
+
+I incorporated the comments that came up in the discussion, and tried to
+represent the results of this discussion.  Please speak up if there are
+points you disagree with.
+
+
+Torvald
+<!-- horizontal-rule -->
+
+From: ak@linux.jf.intel.com (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 07 Jun 2013 16:29:00 -0000
+Message-ID: <20130607162912.GD27861@tassilo.jf.intel.com>
+
+On Fri, Jun 07, 2013 at 05:20:59PM +0200, Torvald Riegel wrote:
+> I've put those guidelines up as a page on the wiki:
+> http://sourceware.org/glibc/wiki/LockElisionGuide
+> 
+> I incorporated the comments that came up in the discussion, and tried to
+> represent the results of this discussion.  Please speak up if there are
+> points you disagree with.
+
+I don't see much sense to write such a guide out of theoretical considerations.
+Any practical guide needs to be based on experience.
+Many aspects of lock elision can be non intuitive and need validation on
+real systems.
+
+Please play around with the implementation, test it with your favourite
+applications and then write something up.
+
+I only glimpsed over it, but:
+- the trylock section discusses lots of stuff that is impractical/slow and
+doesn't cover what has been actually implemented.
+- it's useless to write up a "tuning roadmap" that is not resourced.
+As this is free software only what someone works on will happen.
+
+-Andi
+<!-- horizontal-rule -->
+
+From: markus@trippelsdorf.de (Markus Trippelsdorf)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 07 Jun 2013 16:37:00 -0000
+Message-ID: <20130607163711.GC6854@x4>
+
+On 2013.06.07 at 09:29 -0700, Andi Kleen wrote:
+> On Fri, Jun 07, 2013 at 05:20:59PM +0200, Torvald Riegel wrote:
+> > I've put those guidelines up as a page on the wiki:
+> > http://sourceware.org/glibc/wiki/LockElisionGuide
+> > 
+> > I incorporated the comments that came up in the discussion, and tried to
+> > represent the results of this discussion.  Please speak up if there are
+> > points you disagree with.
+> 
+> I don't see much sense to write such a guide out of theoretical considerations.
+> Any practical guide needs to be based on experience.
+> Many aspects of lock elision can be non intuitive and need validation on
+> real systems.
+> 
+> Please play around with the implementation, test it with your favourite
+> applications and then write something up.
+
+BTW, now that Haswell is released: Could you post some performance
+numbers for your patchkit?
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Fri, 07 Jun 2013 17:55:00 -0000
+Message-ID: <1370627731.16968.11458.camel@triegel.csb>
+
+On Fri, 2013-06-07 at 09:29 -0700, Andi Kleen wrote:
+> On Fri, Jun 07, 2013 at 05:20:59PM +0200, Torvald Riegel wrote:
+> > I've put those guidelines up as a page on the wiki:
+> > http://sourceware.org/glibc/wiki/LockElisionGuide
+> > 
+> > I incorporated the comments that came up in the discussion, and tried to
+> > represent the results of this discussion.  Please speak up if there are
+> > points you disagree with.
+> 
+> I don't see much sense to write such a guide out of theoretical considerations.
+
+Most of this is obviously about what POSIX requires in terms of mutex
+semantics.  How do you propose we reason about this if not by, well,
+reasoning about the semantics?  Test it on a few example programs?
+
+> Any practical guide needs to be based on experience.
+
+Regarding performance aspects, I agree.
+Regarding semantics of existing standards, mutex types, etc.: No.
+Regarding potential future semantics, I agree that lock elision is at
+least a factor.  If you look at the document closer, you'll see that
+some of the options discussed there are actually potential workarounds
+for specific Intel HLE limitations.
+
+> Many aspects of lock elision can be non intuitive and need validation on
+> real systems.
+
+That's one more reason actually to not mess with the semantics of
+existing functionality.
+
+> Please play around with the implementation, test it with your favourite
+> applications and then write something up.
+
+That's orthogonal to what's on the wiki page.
+
+> I only glimpsed over it, but:
+> - the trylock section discusses lots of stuff that is impractical/slow and
+> doesn't cover what has been actually implemented.
+
+That is the intent.  If you'll read it, you'll see that it argues for
+what has been implemented.  This is meant to document our design, and
+the discussion that lead to the decisions that we made.  Doing so
+includes arguing why we didn't choose the other options.  That will make
+it easier for everybody looking at this later to understand why things
+are like they are.  And we don't have to argue again and again why we've
+done it in a certain way.
+
+> - it's useless to write up a "tuning roadmap" that is not resourced.
+> As this is free software only what someone works on will happen.
+
+The title is "*Possible* tuning roadmaps".  We're doing something in
+between option 1 and 2 currently (depending on whether you enable LE
+when building glibc).  Again, this documents the options.  If you want
+to clarify what among these options we're doing, please do so.
+<!-- horizontal-rule -->
+
+From: vogt@linux.vnet.ibm.com (Dominik Vogt)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Mon, 10 Jun 2013 11:43:00 -0000
+Message-ID: <20130610114346.GA1384@linux.vnet.ibm.com>
+
+> Focus on PNT, allow E
+> 
+>     Enable LE conservatively. Provide tuning knobs that are not part of the
+>     ABI.
+>     Pro: Hopefully little harm done by LE implementation deficiencies (need
+>     to be conservative with semantics, but performance tuning doesn't need to
+>     perfect right away).
+>     Con: No stable way to tune LE until a later time. 
+
+
+The attached program suffers from a massive performance loss
+caused by lock elision.  It runs two threads; the first one has a
+repeated, big workload, while the second one just increases a
+counter repeatedly.  Two mutexes are used.
+
+(The test was run on a zEC12 with the elision patches ported to z
+architecture.)
+
+thread 1:
+---------
+
+for (...)
+  lock A
+  lock B
+  increment a counter 1
+  unlock A
+  handle big workload
+  increment counter 3
+  unlock B
+
+thread 2:
+---------
+
+forever
+  lock A
+  increment a counter 2
+  lock B
+
+(For completeness, there might be a third thread that runs at very
+low frequency, and uses lock B to query counter 3.  That thread
+might not need to be very responsive.  I.e. lock B is not
+superfluous.)
+
+In a real life test, the runtime of the program with elision is
+almost identical to the runtime without elision and just locks.
+But in the same time I get 1247 million increments of counter 2
+without elision but just 660 million increments _with_ elision.
+
+The explanation for this is that because of lock collisions the
+mutex A is eventually switched to using a real lock instead of an
+elided lock.  Thread 1 then elides lock B.  From this point I'm
+not entirely sure what happens as I'm new to the nptl code.  But
+either thread 2 waits on lock A until thread 1 releases lock B, or
+as thread 2 tries to lock A, it aborts the transaction in thread
+1.
+
+The point is:  For certain program logic, lock elision can be
+very bad for performance.
+
+P.S.:  Test run with default tuning values; I think it switches
+to real locks after three failed transactions, and back to
+transactions after three real locks.  I'm quite sure that given
+_any_ set of tuning parameters, I can write you a test program
+that has similarly bad performance using elision.
+
+Ciao
+
+Dominik ^_^  ^_^
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Mon, 10 Jun 2013 18:49:00 -0000
+Message-ID: <1370890159.16968.12558.camel@triegel.csb>
+
+On Mon, 2013-06-10 at 13:43 +0200, Dominik Vogt wrote:
+> > Focus on PNT, allow E
+> > 
+> >     Enable LE conservatively. Provide tuning knobs that are not part of the
+> >     ABI.
+> >     Pro: Hopefully little harm done by LE implementation deficiencies (need
+> >     to be conservative with semantics, but performance tuning doesn't need to
+> >     perfect right away).
+> >     Con: No stable way to tune LE until a later time. 
+> 
+> 
+> The attached program suffers from a massive performance loss
+> caused by lock elision.  It runs two threads; the first one has a
+> repeated, big workload, while the second one just increases a
+> counter repeatedly.  Two mutexes are used.
+> 
+> (The test was run on a zEC12 with the elision patches ported to z
+> architecture.)
+> 
+> thread 1:
+> ---------
+> 
+> for (...)
+>   lock A
+>   lock B
+>   increment a counter 1
+>   unlock A
+>   handle big workload
+>   increment counter 3
+>   unlock B
+> 
+> thread 2:
+> ---------
+> 
+> forever
+>   lock A
+>   increment a counter 2
+>   lock B
+
+unlock A, I assume
+
+> 
+> (For completeness, there might be a third thread that runs at very
+> low frequency, and uses lock B to query counter 3.  That thread
+> might not need to be very responsive.  I.e. lock B is not
+> superfluous.)
+> 
+> In a real life test, the runtime of the program with elision is
+> almost identical to the runtime without elision and just locks.
+
+So, "big workload" executes for a long time (i.e., significantly longer
+than one would need for trying to acquire a lock for a couple of times)?
+
+> But in the same time I get 1247 million increments of counter 2
+> without elision but just 660 million increments _with_ elision.
+
+It's surprising that the difference is so large.  If "big workload" runs
+for most of the time in thread 1, A should be free most of the time.
+Does anything else in "big workload" conflict with what thread 2 does?
+
+Do you have any performance counter data for how often you can run
+transactions successfully?
+
+> The explanation for this is that because of lock collisions the
+> mutex A is eventually switched to using a real lock instead of an
+> elided lock.  Thread 1 then elides lock B.  From this point I'm
+> not entirely sure what happens as I'm new to the nptl code.
+
+If locking for A isn't elided, then thread 1 should unlock A with a
+transactional write but then see that thread 2 is waiting, and abort
+because it calls futex_wake syscall.  If thread 2 doesn't try to acquire
+the lock until after thread 1 unlocked it transactionally, thread 1 will
+also abort.
+
+> But
+> either thread 2 waits on lock A until thread 1 releases lock B
+
+I believe that this shouldn't happen, but this depends on how your HTM
+does conflict resolution, so I'm not quite sure.  The only case I can
+think of is if your HTM wouldn't make transactional writes conflict with
+concurrent nontransactional reads until commit, and lock A would use
+spinning with reads.  But normal mutexes don't do this kind of spinning
+(at least the x86 and C implementations don't, dunno about z).
+
+> , or
+> as thread 2 tries to lock A, it aborts the transaction in thread
+> 1.
+
+Which then should lead to B to switch to no elision, and because "big
+workload" is long should be similar to an execution without elision.
+
+> 
+> The point is:  For certain program logic, lock elision can be
+> very bad for performance.
+
+But if the tuning is conservative enough, it shouldn't be active
+eventually.  So the key is finding some kind of default tuning that
+makes sense.
+
+You cited the "Focus on PNT, allow E" option, but I'm not sure what kind
+of conclusions you draw from your test, and how it relates to this
+option.  Would you like to have a very conservative default tuning?  Or
+do you think that lock elision should only be enabled explicitly on z
+architecture?  Or what else?
+
+> P.S.:  Test run with default tuning values; I think it switches
+> to real locks after three failed transactions, and back to
+> transactions after three real locks.  I'm quite sure that given
+> _any_ set of tuning parameters, I can write you a test program
+> that has similarly bad performance using elision.
+
+Certainly not for _any_.  For example, if we don't use elision anymore
+at all after 10 failed attempts globally, I guess the performance
+degradation that elision would cause would be pretty limited :)
+
+Thanks for making the test, and it would be interesting if you can
+investigate this further, post more results, and perhaps experiment with
+different tuning options.  As Andi said, this data is necessary input to
+see which steps we need to take to make use of elision.
+
+Torvald
+<!-- horizontal-rule -->
+
+From: vogt@linux.vnet.ibm.com (Dominik Vogt)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Tue, 11 Jun 2013 07:51:00 -0000
+Message-ID: <20130611075118.GA3946@linux.vnet.ibm.com>
+
+On Mon, Jun 10, 2013 at 08:49:19PM +0200, Torvald Riegel wrote:
+> On Mon, 2013-06-10 at 13:43 +0200, Dominik Vogt wrote:
+> > thread 1:
+> > ---------
+> > 
+> > for (...)
+> >   lock A
+> >   lock B
+> >   increment a counter 1
+> >   unlock A
+> >   handle big workload
+> >   increment counter 3
+> >   unlock B
+> > 
+> > thread 2:
+> > ---------
+> > 
+> > forever
+> >   lock A
+> >   increment a counter 2
+> >   lock B
+> 
+> unlock A, I assume
+
+Of course.
+
+> > In a real life test, the runtime of the program with elision is
+> > almost identical to the runtime without elision and just locks.
+> 
+> So, "big workload" executes for a long time (i.e., significantly longer
+> than one would need for trying to acquire a lock for a couple of times)?
+
+The test was made with a loop that increments a volatile global
+variable 100,000 times as a workload.  (If the workload becomes
+too big, the abort ratio will increase and dilute the result.)
+
+> > But in the same time I get 1247 million increments of counter 2
+> > without elision but just 660 million increments _with_ elision.
+> 
+> It's surprising that the difference is so large.  If "big workload" runs
+> for most of the time in thread 1, A should be free most of the time.
+> Does anything else in "big workload" conflict with what thread 2 does?
+
+Some more testing:
+
+1. With all globals in the program aligned to cache lines, the
+   result is roughly the same.  So there were no hidden aborts due
+   to variables stored in the same cache lines.
+
+2. With a modified thread 1:
+
+   for (...)
+     lock A
+     increment counter 1
+     unlock A
+     lock B
+     handle big workload
+     increment counter 3
+     unlock B
+
+   Performance with lock elision does _not_ improve.  This comes
+   as a surprise to me because I specifically wrote the test
+   program to demonstrate bad performance with elision, and this
+   looks like my theory _why_ performance is bad was wrong.
+
+> Do you have any performance counter data for how often you can run
+> transactions successfully?
+
+At the moment I only have performance counters recorded with
+hardware sampling (we're working on a transaction profiling patch
+for gcc, but that will take some more weeks).  Almost all samples
+of thread 1 user code are inside transactions, and I see no aborts
+at all.  I'll dig deeper into the code and what's happening later.
+
+> > The explanation for this is that
+> > ...
+
+> If locking for A isn't elided, then thread 1 should unlock A
+> ...
+
+I'll check that in detail.
+
+> You cited the "Focus on PNT, allow E" option, but I'm not sure what kind
+> of conclusions you draw from your test, and how it relates to this
+> option.  Would you like to have a very conservative default tuning?  Or
+> do you think that lock elision should only be enabled explicitly on z
+> architecture?  Or what else?
+
+For the moment my conclusion is:  HTM is tricky.  It often sounds
+promising, but then in real code there are many little details
+that may prevent you from harvesting the benefits.
+
+> > P.S.:  Test run with default tuning values; I think it switches
+> > to real locks after three failed transactions, and back to
+> > transactions after three real locks.  I'm quite sure that given
+> > _any_ set of tuning parameters, I can write you a test program
+> > that has similarly bad performance using elision.
+> 
+> Certainly not for _any_.  For example, if we don't use elision anymore
+> at all after 10 failed attempts globally, I guess the performance
+> degradation that elision would cause would be pretty limited :)
+
+We'll see about that.  ;-)  Don't forget that even if elision is
+disabled, the mere fact that elision is compiled in and that there
+possibly is an additional function call slows down
+pthread_mutex_lock.
+
+> Thanks for making the test, and it would be interesting if you can
+> investigate this further, post more results, and perhaps experiment with
+> different tuning options.  As Andi said, this data is necessary input to
+> see which steps we need to take to make use of elision.
+
+I have done a lot of testing on zEC12 with HTM, and I'm certainly
+willing to write and run tests and provide data; but at the moment
+I have to be careful with what I post because the legal clearance
+process is slow.  :-/
+
+Anyway, if you'd like to read a bit about HTM on zEC12, there is
+some information available on the net:
+
+* A _very_ interesting article about the hardware implementation
+  details:
+
+[1] http://dl.acm.org/citation.cfm?id=2457483
+
+* Some chapters in the "principles of operation for zEC12"
+
+[2] http://publibfi.boulder.ibm.com/epubs/pdf/dz9zr009.pdf
+
+  The interesting instructions are tbegin, tbeginc, tend, tabort
+  (p. 7-328 ff), ntstg (non-transactional store, p. 7-258 f), etnd
+  (extract transaction nesting depth, p. 7-215 f) and ppa (perform
+  processor assist, p. z-293 f).  There's also a chapter about the
+  transactional execution facility (p. 5-86 ff).
+
+  Unfortunately no information on the cycle counts of the above
+  instructions is available in public (although I have internal
+  access to this information).
+
+P.S.:  Please don't cc me, I'm subscribed to the mailing list.
+
+Ciao
+
+Dominik ^_^  ^_^
+<!-- horizontal-rule -->
+
+From: triegel@redhat.com (Torvald Riegel)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Tue, 11 Jun 2013 13:05:00 -0000
+Message-ID: <1370955941.16968.13163.camel@triegel.csb>
+
+On Tue, 2013-06-11 at 09:51 +0200, Dominik Vogt wrote:
+> On Mon, Jun 10, 2013 at 08:49:19PM +0200, Torvald Riegel wrote:
+> > You cited the "Focus on PNT, allow E" option, but I'm not sure what kind
+> > of conclusions you draw from your test, and how it relates to this
+> > option.  Would you like to have a very conservative default tuning?  Or
+> > do you think that lock elision should only be enabled explicitly on z
+> > architecture?  Or what else?
+> 
+> For the moment my conclusion is:  HTM is tricky.  It often sounds
+> promising, but then in real code there are many little details
+> that may prevent you from harvesting the benefits.
+
+Yes it's not a silver bullet.  That's a motivation for enabling it
+conservatively first, so that users hopefully don't run into those
+little details too often.
+
+> > > P.S.:  Test run with default tuning values; I think it switches
+> > > to real locks after three failed transactions, and back to
+> > > transactions after three real locks.  I'm quite sure that given
+> > > _any_ set of tuning parameters, I can write you a test program
+> > > that has similarly bad performance using elision.
+> > 
+> > Certainly not for _any_.  For example, if we don't use elision anymore
+> > at all after 10 failed attempts globally, I guess the performance
+> > degradation that elision would cause would be pretty limited :)
+> 
+> We'll see about that.  ;-)  Don't forget that even if elision is
+> disabled, the mere fact that elision is compiled in and that there
+> possibly is an additional function call slows down
+> pthread_mutex_lock.
+
+Andi said that in his measurements, the overhead would be negligible.
+Could any of you share the actual numbers?
+
+> > Thanks for making the test, and it would be interesting if you can
+> > investigate this further, post more results, and perhaps experiment with
+> > different tuning options.  As Andi said, this data is necessary input to
+> > see which steps we need to take to make use of elision.
+> 
+> I have done a lot of testing on zEC12 with HTM, and I'm certainly
+> willing to write and run tests and provide data; but at the moment
+> I have to be careful with what I post because the legal clearance
+> process is slow.  :-/
+
+Understood.
+<!-- horizontal-rule -->
+
+From: andi@firstfloor.org (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Tue, 11 Jun 2013 18:00:00 -0000
+Message-ID: <877gi0mssv.fsf@tassilo.jf.intel.com>
+
+Torvald Riegel <triegel@redhat.com> writes:
+>
+> Andi said that in his measurements, the overhead would be negligible.
+> Could any of you share the actual numbers?
+
+The original version used ifunc to patch in a separate
+pthread_mutex_lock, but that caused various problems. 
+
+I measured it without it and there was no measurable difference (any
+deltas were below the measurement inaccuracy).
+
+Elision is a separate lock type.
+
+By default when you run it on a system without elision support it will
+use the standard non eliding lock type. The only extra cost here is the
+upgrade check (move from timed to elided) which was non measurable.
+
+The elided lock type has a check if elision is available and if yes an
+extra tail call (tail calls are much cheaper than normal function
+calls, but then even the later are not expensive on a modern system).
+
+For a system with elision this path (until the check) would be only
+taken if the application sets an elision lock type explicitely.
+
+-Andi
+<!-- horizontal-rule -->
+
+From: andi@firstfloor.org (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Tue, 11 Jun 2013 23:07:00 -0000
+Message-ID: <877gi06yc1.fsf@tassilo.jf.intel.com>
+
+Dominik Vogt <vogt@linux.vnet.ibm.com> writes:
+>
+> The attached program suffers from a massive performance loss
+> caused by lock elision.
+
+FWIW with TSX the difference between elision/no elision for your
+test is within the measurement inaccuracy.
+
+-Andi
+<!-- horizontal-rule -->
+
+From: vogt@linux.vnet.ibm.com (Dominik Vogt)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 12 Jun 2013 07:49:00 -0000
+Message-ID: <20130612074948.GA20256@linux.vnet.ibm.com>
+
+On Tue, Jun 11, 2013 at 04:07:26PM -0700, Andi Kleen wrote:
+> Dominik Vogt <vogt@linux.vnet.ibm.com> writes:
+> >
+> > The attached program suffers from a massive performance loss
+> > caused by lock elision.
+> 
+> FWIW with TSX the difference between elision/no elision for your
+> test is within the measurement inaccuracy.
+
+It probably depends on the hardware implementation details of the
+HTM system.  The idea of the test program was to "break" a HTM
+that aborts a transaction that writes a memory cell if that cell
+is read afterwards from another transaction or outside a
+transaction.  This is the case for the zEC12, but I don't know the
+details of TSX very well, and I only have access to a
+z/architecture machine.  Is there any document available where I
+can look up the TSX implementation details?  
+
+(And although the test program does suffer from a substantial
+slowdown on the zEC12, the explanation for that might be different
+from what I thought.)
+
+Ciao
+
+Dominik ^_^  ^_^
+<!-- horizontal-rule -->
+
+From: andi@firstfloor.org (Andi Kleen)
+Subject: [RFC] Lock elision implementation guidelines
+Date: Wed, 12 Jun 2013 22:22:00 -0000
+Message-ID: <8738sn6kcj.fsf@tassilo.jf.intel.com>
+
+Dominik Vogt <vogt@linux.vnet.ibm.com> writes:
+>
+> It probably depends on the hardware implementation details of the
+> HTM system.  The idea of the test program was to "break" a HTM
+> that aborts a transaction that writes a memory cell if that cell
+> is read afterwards from another transaction or outside a
+> transaction.
+
+The test case does not break TSX. It has a near perfect commit
+rate in fact.
+
+> This is the case for the zEC12, but I don't know the
+> details of TSX very well, and I only have access to a
+> z/architecture machine.  Is there any document available where I
+> can look up the TSX implementation details?  
+
+http://www.intel.com/software/tsx
+
+e.g. the IDF presentation and the optimization guide.
+
+-Andi
