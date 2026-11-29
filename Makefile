@@ -28,5 +28,5 @@ serve-static:
 dev: index serve
 
 deploy: build
-	$(WRANGLER_ENV) wrangler d1 execute $(DB_NAME) --remote --file=search/seed.sql -y
+	$(PYTHON) scripts/sync_d1.py --remote --db $(DB_NAME)
 	$(WRANGLER_ENV) wrangler deploy

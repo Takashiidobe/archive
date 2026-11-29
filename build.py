@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 import shutil
 import xml.etree.ElementTree as etree
@@ -200,13 +201,29 @@ def extract_message_headers(post_text, fallback_author):
 
 
 def sql_quote(value):
-    return "'" + value.replace("\x00", "").replace("'", "''") + "'"
+    escaped = value.replace("\x00", "").replace("'", "''")
+    escaped = re.sub(
+        r"\b(BEGIN|COMMIT)\b",
+        lambda m: f"{m.group(0)[:3]}' || '{m.group(0)[3:]}",
+        escaped,
+        flags=re.IGNORECASE,
+    )
+    return "'" + escaped + "'"
+
+
+def message_content_hash(msg):
+    """Return a stable content hash for diffing D1 rows across deploys."""
+    payload = json.dumps(
+        [msg[k] for k in ("title", "topic", "author", "origin", "msg_author", "msg_date", "body")],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
 def write_search_seed(output, messages):
-    """Write an idempotent SQL seed file for Cloudflare D1 / SQLite FTS5."""
+    """Write an idempotent SQL seed file and JSON manifest for Cloudflare D1."""
     lines = ["DELETE FROM messages;"]
-    cols = "(slug, msg_num, title, topic, author, origin, msg_author, msg_date, body)"
+    cols = "(slug, msg_num, title, topic, author, origin, msg_author, msg_date, body, content_hash)"
     max_stmt_bytes = 32_000
     batch = []
     batch_bytes = 0
@@ -218,7 +235,10 @@ def write_search_seed(output, messages):
         lines.append(f"INSERT INTO messages {cols} VALUES\n{values};")
         batch.clear()
 
+    manifest = []
     for msg in messages:
+        content_hash = message_content_hash(msg)
+        manifest.append({**msg, "content_hash": content_hash})
         row_sql = (
             "("
             + ", ".join((
@@ -231,6 +251,7 @@ def write_search_seed(output, messages):
                 sql_quote(msg["msg_author"]),
                 sql_quote(msg["msg_date"]),
                 sql_quote(msg["body"]),
+                sql_quote(content_hash),
             ))
             + ")"
         )
@@ -242,10 +263,13 @@ def write_search_seed(output, messages):
         batch_bytes += row_bytes
 
     flush_batch()
-    lines.append("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');")
     seed_path = ROOT / "search" / "seed.sql"
     seed_path.parent.mkdir(parents=True, exist_ok=True)
     seed_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (ROOT / "search" / "messages.json").write_text(
+        json.dumps(manifest, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
 
 
 POST_HIGHLIGHT = """<style>
