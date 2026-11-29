@@ -21,6 +21,22 @@ from format_email import format_email_message
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
+SITE_URL = "https://archive.takashiidobe.com"
+
+
+def write_sitemap(output, slugs):
+    urlset = etree.Element(
+        "urlset",
+        xmlns="http://www.sitemaps.org/schemas/sitemap/0.9",
+    )
+    for path in ["", *(f"posts/{slug}.html" for slug in slugs)]:
+        url = etree.SubElement(urlset, "url")
+        etree.SubElement(url, "loc").text = f"{SITE_URL}/{path}"
+    etree.ElementTree(urlset).write(
+        output / "sitemap.xml",
+        encoding="utf-8",
+        xml_declaration=True,
+    )
 
 def render_search(index_version):
     return f"""<style>
@@ -607,6 +623,7 @@ def build():
 
         topics = defaultdict(list)
         all_messages = []
+        slugs = []
         hasher = hashlib.sha256()
         source_files = sorted(
             (p for p in SRC.iterdir() if p.is_file() and p.suffix in {".txt", ".md"}),
@@ -619,11 +636,13 @@ def build():
             all_messages.extend(
                 write_entry(output, path.stem, entry, transcript, is_markdown=(path.suffix == ".md"))
             )
+            slugs.append(path.stem)
             topics[entry["topic"]].append((path.stem, entry))
 
         index_version = hasher.hexdigest()[:12]
         write_search_seed(output, all_messages)
         write_index(output, topics, index_version)
+        write_sitemap(output, slugs)
 
         if DIST.exists():
             shutil.rmtree(DIST)

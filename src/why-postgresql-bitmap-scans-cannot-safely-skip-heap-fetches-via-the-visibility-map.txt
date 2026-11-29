@@ -1,0 +1,947 @@
+---
+title: Why PostgreSQL Bitmap Scans Cannot Safely Skip Heap Fetches via the Visibility
+  Map
+topic: Database systems
+author: 7 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/873c33c5-ef9e-41f6-80b2-2f5e11869f1c@garret.ru/
+---
+From: Konstantin Knizhnik <knizhnik(at)garret(dot)ru>
+Subject: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 14:25:33
+Message-ID: <873c33c5-ef9e-41f6-80b2-2f5e11869f1c@garret.ru>
+
+Hi hackers,
+
+Attached script reproduces the problem with incorrect results of `select
+count(*)` (it returns larger number of records than really available in
+the table).
+It is not always reproduced, so you may need to repeat it multiple times
+- at my system it failed 3 times from 10.
+
+The problem takes place with pg16/17/18 (other versions I have not checked).
+
+The test is called `test_ios` (index-only-scan), but it is not correct.
+Index-only scan is not used in this case.
+And this is actually the first question to PG17/18: IOS is not used when
+number of records is less than 100k (for this particular table):
+
+postgres=# create table t(pk integer primary key); CREATE TABLE
+postgres=# set enable_seqscan = off; SET postgres=# set enable_indexscan
+= off; SET postgres=# insert into t values (generate_series(1,1000));
+INSERT 0 1000 postgres=# vacuum t; VACUUM postgres=# explain select
+count(*) from t; QUERY PLAN
+-------------------------------------------------------------------------------
+Aggregate (cost=43.02..43.03 rows=1 width=8) -> Bitmap Heap Scan on t
+(cost=25.52..40.52 rows=1000 width=0) -> Bitmap Index Scan on t_pkey
+(cost=0.00..25.27 rows=1000 width=0) (3 rows) postgres=# set
+enable_bitmapscan = off; SET postgres=# explain select count(*) from t;
+QUERY PLAN ------------------------------------------------------------
+Aggregate (cost=17.50..17.51 rows=1 width=8) -> Seq Scan on t
+(cost=0.00..15.00 rows=1000 width=0) Disabled: true (3 rows)
+
+So, as you can see, Postgres prefers to use disabled seqscan, but not
+IOS. It is different from pg16 where disabling bitmap scan makes
+optimizer to choose index-only scan:
+
+postgres=# explain select count(*) from t; QUERY PLAN
+----------------------------------------------------------- Aggregate
+(cost=41.88..41.88 rows=1 width=8) -> Seq Scan on t (cost=0.00..35.50
+rows=2550 width=0) (2 rows) postgres=# set enable_seqscan = off; SET
+postgres=# explain select count(*) from t; QUERY PLAN
+-------------------------------------------------------------------------------
+Aggregate (cost=75.54..75.55 rows=1 width=8) -> Bitmap Heap Scan on t
+(cost=33.67..69.17 rows=2550 width=0) -> Bitmap Index Scan on t_pkey
+(cost=0.00..33.03 rows=2550 width=0) (3 rows) postgres=# set
+enable_bitmapscan = off; SET postgres=# explain select count(*) from t;
+QUERY PLAN
+-------------------------------------------------------------------------------
+Aggregate (cost=45.77..45.78 rows=1 width=8) -> Index Only Scan using
+t_pkey on t (cost=0.28..43.27 rows=1000 width=0) (2 rows)
+
+This is strange behavior of pg17 which for some reasons rejects IOS (but
+it is used if number of records in the table is 100k or more). But the
+main problem is that used plan Bitmap Heap Scan + Bitmap Index Scan may
+return incorrect result.
+
+Replacing `select count(*)` with `select count(pk)` eliminates the
+problem, as well as disabling of autovacuum. It seems to be clear that
+the problem is with visibility map.
+
+We have the following code in heap bitmap scan: /* * We can skip
+fetching the heap page if we don't need any fields from the * heap, the
+bitmap entries don't need rechecking, and all tuples on the * page are
+visible to our transaction. */ if (!(scan->rs_flags & SO_NEED_TUPLES) &&
+!tbmres->recheck && VM_ALL_VISIBLE(scan->rs_rd, tbmres->blockno,
+&hscan->rs_vmbuffer)) { /* can't be lossy in the skip_fetch case */
+Assert(tbmres->ntuples >= 0); Assert(hscan->rs_empty_tuples_pending >=
+0); hscan->rs_empty_tuples_pending += tbmres->ntuples; return true; }
+
+So if we do not need tuples (|count(*)|case) and page is marked as
+all-visible in VM, then we just count|tbmres->ntuples|elements without
+extra checks.
+I almost not so familiar with internals of executor, but it is not clear
+to me how we avoid race condition between VM update and heap bitmap scan?
+
+Assume that bitmap scan index marks all tids available in index. Some
+elements in this bitmap can refer old (invisible) versions. Then vacuum
+comes, removes dead elements and mark page as all-visible. After it we
+start heap bitmap scan, see that page is all-visible and count all
+marked elements on this page including dead (which are not present in
+the page any more).
+Which lock or check should prevent such scenario?
+<!-- horizontal-rule -->
+From: Matthias van de Meent <boekewurm+postgres(at)gmail(dot)com>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 15:08:02
+Message-ID: <CAEze2Wg1Q4gWzm9RZ0yXydm23Mj3iScu8LA__Zz3JJEgpnoGPQ@mail.gmail.com>
+
+On Mon, 2 Dec 2024 at 15:25, Konstantin Knizhnik <knizhnik(at)garret(dot)ru> wrote:
+
+> Hi hackers,
+
+> Attached script reproduces the problem with incorrect results of `select count(*)` (it returns larger number of records than really available in the table).
+> It is not always reproduced, so you may need to repeat it multiple times - at my system it failed 3 times from 10.
+
+> The problem takes place with pg16/17/18 (other versions I have not checked).
+
+I suspect all back branches are affected. As I partially also mentioned offline:
+
+The running theory is that bitmap executor nodes incorrectly assume
+that the rows contained in the bitmap all are still present in the
+index, and thus assume they're allowed to only check the visibility
+map to see if the reference contained in the bitmap is visible.
+However, this seems incorrect: Note that index AMs must hold at least
+pins on the index pages that contain their results when those results
+are returned by amgettuple() [0], and that amgetbitmap() doesn't do
+that for all TIDs in the bitmap; thus allowing vacuum to remove TIDs
+from the index (and later, heap) that are still present in the bitmap
+used in the scan.
+
+Concurrency timeline:
+
+Session 1. amgetbitmap() gets snapshot of index contents, containing
+references to dead tuples on heap P1.
+Session 2. VACUUM runs on the heap, removes TIDs for P1 from the
+index, deletes those TIDs from the heap pages, and finally sets heap
+pages' VM bits to ALL_VISIBLE, including the now cleaned page P1
+Session 1. Executes the bitmap heap scan that uses the bitmap without
+checking tuples on P1 due to ALL_VISIBLE and a lack of output columns.
+
+I think this might be an oversight when the feature was originally
+committed in 7c70996e (PG11): we don't know when the VM bit was set,
+and the bitmap we're scanning may thus be out-of-date (and should've
+had TIDs removed it it had been an index), so I propose disabling this
+optimization for now, as attached. Patch v1 is against a recent HEAD,
+PG17 applies to the 17 branch, and PG16- should work on all (or at
+least, most) active backbranches older than PG17's.
+
+Kind regards,
+
+Matthias van de Meent
+Neon (https://neon.tech)
+
+PS.
+I don't think the optimization itself is completely impossible, and we
+can probably re-enable an optimization like that if (or when) we find
+a way to reliably keep track of when to stop using the optimization. I
+don't think that's an easy fix, though, and definitely not for
+backbranches.
+
+The solution I could think to keep most of this optimization requires
+the heap bitmap scan to notice that a concurrent process started
+removing TIDs from the heap after amgetbitmap was called; i.e.. a
+"vacuum generation counter" incremented every time heap starts the
+cleanup run. This is quite non-trivial, however, as we don't have much
+in place regarding per-relation shared structures which we could put
+such a value into, nor a good place to signal changes of the value to
+bitmap heap-scanning backends.
+<!-- horizontal-rule -->
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 16:31:48
+Message-ID: <vdoqkxlh3apghactvvfw6ftgeog4hqnc5sinudx2qj4kbxyab4@sk6nalz5xxti>
+
+Hi,
+
+On 2024-12-02 16:08:02 +0100, Matthias van de Meent wrote:
+> Concurrency timeline:
+
+> Session 1. amgetbitmap() gets snapshot of index contents, containing
+> references to dead tuples on heap P1.
+
+IIUC, an unstanted important aspect here is that these dead tuples are *not*
+visible to S1. Otherwise the VACUUM in the next step could not remove the dead
+tuples.
+
+> Session 2. VACUUM runs on the heap, removes TIDs for P1 from the
+> index, deletes those TIDs from the heap pages, and finally sets heap
+> pages' VM bits to ALL_VISIBLE, including the now cleaned page P1
+> Session 1. Executes the bitmap heap scan that uses the bitmap without
+> checking tuples on P1 due to ALL_VISIBLE and a lack of output columns.
+
+Ugh :/
+
+Pretty depressing that we've only found this now, ~6 years after it's been
+released. We're lacking some tooling to find this stuff in a more automated
+fashion.
+
+> PS.
+> I don't think the optimization itself is completely impossible, and we
+> can probably re-enable an optimization like that if (or when) we find
+> a way to reliably keep track of when to stop using the optimization. I
+> don't think that's an easy fix, though, and definitely not for
+> backbranches.
+
+One way to make the optimization safe could be to move it into the indexam. If
+an indexam would check the VM bit while blocking removal of the index entries,
+it should make it safe. Of course that has the disadvantage of needing more VM
+lookups than before, because it would not yet have been deduplicated...
+
+Another issue with bitmap index scans is that it currently can't use
+killtuples. I've seen several production outages where performance would
+degrade horribly over time whenever estimates lead to important queries to
+switch to bitmap scans, because lots of dead tuples would get accessed over
+and over.
+
+It seems pretty much impossible to fix that with the current interaction
+between nodeBitmap* and indexam. I wonder if we could, at least in some cases,
+and likely with some heuristics / limits, address this by performing some
+visibility checks during the bitmap build.  I'm bringing it up here because I
+suspect that some of the necessary changes would overlap with what's needed to
+repair bitmap index-only scans.
+
+> The solution I could think to keep most of this optimization requires
+> the heap bitmap scan to notice that a concurrent process started
+> removing TIDs from the heap after amgetbitmap was called; i.e.. a
+> "vacuum generation counter" incremented every time heap starts the
+> cleanup run.
+
+I'm not sure this is a good path. We can already clean up pages during index
+accesses and we are working on being able to set all-visible during "hot
+pruning"/page-level-vacuuming. That'd probably actually be safe (because we
+couldn't remove dead items without a real vacuum), but it's starting to get
+pretty complicated...
+
+> This is quite non-trivial, however, as we don't have much in place regarding
+> per-relation shared structures which we could put such a value into, nor a
+> good place to signal changes of the value to bitmap heap-scanning backends.
+
+It doesn't have to be driven of table state, it could be state in
+indexes. Most (all?) already have a metapage.
+
+We could also add that state to pg_class? We already update pg_class after
+most vacuums, so I don't think that'd be an issue.
+
+Thomas had a WIP patch to add a shared-memory table of all open
+relations. Which we need for quite a few features by now (e.g. more efficient
+buffer mapping table, avoiding the relation size lookup during planning /
+execution, more efficient truncation of relations, ...).
+
+> From 07739e5af83664b67ea02d3db7a461a106d74040 Mon Sep 17 00:00:00 2001
+> From: Matthias van de Meent <boekewurm+postgres(at)gmail(dot)com>
+> Date: Mon, 2 Dec 2024 15:59:35 +0100
+> Subject: [PATCH v1] Disable BitmapScan's skip_fetch optimization
+
+> The optimization doesn't take concurrent vacuum's removal of TIDs into
+> account, which can remove dead TIDs and make ALL_VISIBLE pages for which
+> we have pointers to those dead TIDs in the bitmap.
+
+> The optimization itself isn't impossible, but would require more work
+> figuring out that vacuum started removing TIDs and then stop using the
+> optimization. However, we currently don't have such a system in place,
+> making the optimization unsound to keep around.
+
+Unfortunately I don't see a better path either.
+
+I think it'd be good if we added a test that shows the failure mechanism so
+that we don't re-introduce this in the future. Evidently this failure isn't
+immediately obvious...
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 16:43:42
+Message-ID: <1643257.1733157822@sss.pgh.pa.us>
+
+Peter Geoghegan <pg(at)bowt(dot)ie> writes:
+> On Mon, Dec 2, 2024 at 10:15 AM Matthias van de Meent
+> <boekewurm+postgres(at)gmail(dot)com> wrote:
+>> The running theory is that bitmap executor nodes incorrectly assume
+>> that the rows contained in the bitmap all are still present in the
+>> index, and thus assume they're allowed to only check the visibility
+>> map to see if the reference contained in the bitmap is visible.
+>> However, this seems incorrect: Note that index AMs must hold at least
+>> pins on the index pages that contain their results when those results
+>> are returned by amgettuple() [0], and that amgetbitmap() doesn't do
+>> that for all TIDs in the bitmap; thus allowing vacuum to remove TIDs
+>> from the index (and later, heap) that are still present in the bitmap
+>> used in the scan.
+
+> This theory seems very believable.
+
+I'm not convinced.  I think there are two assumptions underlying
+bitmap scan:
+
+1. Regardless of index contents, it's not okay for vacuum to remove
+tuples that an open transaction could potentially see.  So the heap
+tuple will be there if we look, unless it was already dead (in which
+case it could have been replaced, so we have to check visibility of
+whatever we find).
+
+2. If the page's all-visible bit is set, there has been no recent
+change in its contents, so we don't have to look at the page.
+"Recent" is a bit squishily defined, but again it should surely
+cover outdating or removal of a tuple that an open transaction
+could see.
+
+If this is not working, I am suspicious that somebody made page
+freezing too aggressive somewhere along the line.
+
+Whether that's true or not, it seems like it'd be worth bisecting
+to see if we can finger a commit where the behavior changed (and
+the same goes for the question of why-isnt-it-an-IOS-scan).  However,
+the reproducer seems to have quite a low failure probability for me,
+which makes it hard to do bisection testing with much confidence.
+Can we do anything to make the test more reliable?  If I'm right
+to suspect autovacuum, maybe triggering lots of manual vacuums
+would improve the odds?
+
+			regards, tom lane
+<!-- horizontal-rule -->
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 16:52:43
+Message-ID: <fw54ktry2576xqvztx642ee6352rwc57y5hs6arcfjeowq6yon@3njdaxumsidi>
+
+Hi,
+
+On 2024-12-02 11:43:42 -0500, Tom Lane wrote:
+> Peter Geoghegan <pg(at)bowt(dot)ie> writes:
+> > This theory seems very believable.
+
+> I'm not convinced.  I think there are two assumptions underlying
+> bitmap scan:
+
+> 1. Regardless of index contents, it's not okay for vacuum to remove
+> tuples that an open transaction could potentially see.  So the heap
+> tuple will be there if we look, unless it was already dead (in which
+> case it could have been replaced, so we have to check visibility of
+> whatever we find).
+
+I think the problematic scenario involves tuples that *nobody* can see. During
+the bitmap index scan we don't know that though. Thus the tid gets inserted
+into the bitmap. Then, before we visit the heap, a concurrent vacuum removes
+the tuple from the indexes and then the heap and marks the page as
+all-visible, as the deleted row version has been removed.  Then, during the
+bitmap heap scan, we do a VM lookup and see the page being all-visible and
+thus assume there's a visible tuple pointed to by the tid.
+
+No snapshot semantics protect against this, as the tuple is *not* visible to
+anyone.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 17:02:12
+Message-ID: <CAH2-WznGntS+Q_5Eye4bupdsqO0SqU5as=1-Ku9x+vKPg9pvJw@mail.gmail.com>
+
+On Mon, Dec 2, 2024 at 11:32 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> On 2024-12-02 16:08:02 +0100, Matthias van de Meent wrote:
+> > Concurrency timeline:
+
+> > Session 1. amgetbitmap() gets snapshot of index contents, containing
+> > references to dead tuples on heap P1.
+
+> IIUC, an unstanted important aspect here is that these dead tuples are *not*
+> visible to S1. Otherwise the VACUUM in the next step could not remove the dead
+> tuples.
+
+I would state the same thing slightly differently, FWIW: I would say
+that the assumption that has been violated is that a TID is a stable
+identifier for a given index tuple/logical row/row version (stable for
+the duration of the scan).
+
+This emphasis/definition seems slightly more useful, because it makes
+it clear why this is hard to hit: you have to be fairly unlucky for a
+dead-to-everyone TID to be returned by your scan (no LP_DEAD bit can
+be set) and set in the scan's bitmap, only to later be concurrently
+set LP_UNUSED in the heap -- all without VACUUM randomly being
+prevented from setting the same page all-visible due to some unrelated
+not-all-visible heap item making it unsafe.
+
+> Ugh :/
+
+> Pretty depressing that we've only found this now, ~6 years after it's been
+> released. We're lacking some tooling to find this stuff in a more automated
+> fashion.
+
+FWIW I have suspicions about similar problems with index-only scans
+that run in hot standby, and about all GiST index-only scans:
+
+https://postgr.es/m/CAH2-Wz=PqOziyRSrnN5jAtfXWXY7-BJcHz9S355LH8Dt=5qxWQ@mail.gmail.com
+
+In general there seems to be a lack of rigor in this area. I'm hoping
+that Tomas Vondra's work can tighten things up here in passing.
+
+> It seems pretty much impossible to fix that with the current interaction
+> between nodeBitmap* and indexam. I wonder if we could, at least in some cases,
+> and likely with some heuristics / limits, address this by performing some
+> visibility checks during the bitmap build.  I'm bringing it up here because I
+> suspect that some of the necessary changes would overlap with what's needed to
+> repair bitmap index-only scans.
+
+This seems like it plays into some of the stuff I've discussed with
+Tomas, about caching visibility information in local state, as a means
+to avoiding holding onto pins in the index AM. For things like
+mark/restore support.
+
+> > This is quite non-trivial, however, as we don't have much in place regarding
+> > per-relation shared structures which we could put such a value into, nor a
+> > good place to signal changes of the value to bitmap heap-scanning backends.
+
+> It doesn't have to be driven of table state, it could be state in
+> indexes. Most (all?) already have a metapage.
+
+FWIW GiST doesn't have a metapage (a historical oversight).
+
+> Unfortunately I don't see a better path either.
+
+> I think it'd be good if we added a test that shows the failure mechanism so
+> that we don't re-introduce this in the future. Evidently this failure isn't
+> immediately obvious...
+
+Maybe a good use for injection points?
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 17:02:39
+Message-ID: <1646644.1733158959@sss.pgh.pa.us>
+
+Andres Freund <andres(at)anarazel(dot)de> writes:
+> I think the problematic scenario involves tuples that *nobody* can see. During
+> the bitmap index scan we don't know that though. Thus the tid gets inserted
+> into the bitmap. Then, before we visit the heap, a concurrent vacuum removes
+> the tuple from the indexes and then the heap and marks the page as
+> all-visible, as the deleted row version has been removed.
+
+Yup.  I am saying that that qualifies as too-aggressive setting of the
+all-visible bit.  I'm not sure what rule we should adopt instead of
+the current one, but I'd much rather slow down page freezing than
+institute new page locking rules.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 17:15:19
+Message-ID: <CAH2-Wzkaf=6WOJpQPNRbba64fKKPKbENWkv+J7aY597+ua2VaA@mail.gmail.com>
+
+On Mon, Dec 2, 2024 at 11:52 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> I think the problematic scenario involves tuples that *nobody* can see. During
+> the bitmap index scan we don't know that though.
+
+Right, exactly.
+
+FWIW, this same issue is why it is safe for nbtree to drop its pin
+early during plain index scans, but not during index-only scans -- see
+_bt_drop_lock_and_maybe_pin, and the nbtree/README section on making
+concurrent TID recycling safe. Weirdly, nbtree is specifically aware
+that it needs to *not* drop its pin in the context of index-only scans
+(to make sure that VACUUM cannot do unsafe concurrent TID recycling)
+-- even though an equivalent index scan would be able to drop its pin
+like this.
+
+The underlying reason why nbtree can discriminate like this is that it
+"knows" that plain index scans will always visit the heap proper. If a
+TID points to an LP_UNUSED item, then it is considered dead to the
+scan (even though in general the heap page itself might be marked
+all-visible). If some completely unrelated, newly inserted heap tuple
+is found instead, then it cannot be visible to the plain index scan's
+MVCC snapshot (has to be an MVCC snapshot for the leaf page pin to get
+dropped like this).
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 18:39:43
+Message-ID: <CAH2-WzmiOd9-tvqRV-8oyXNkvaiAK_=LYT-gX8GkinZqeXEneQ@mail.gmail.com>
+
+On Mon, Dec 2, 2024 at 12:11 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> > Freezing a page, and setting a page all-visible are orthogonal.
+
+> Sorry, sloppy wording on my part.
+
+Freezing doesn't affect the contents of the visibility map in any way
+that seems relevant. The executor only cares about the all-visible bit
+(and never the all-frozen bit), and the rules around when and how
+VACUUM sets the all-visible bit (and how everybody else unsets the
+all-visible bit) haven't changed in forever. So I just can't see it.
+
+I guess it's natural to suspect more recent work -- commit 7c70996e is
+about 6 years old. But I the race condition that I suspect is at play
+here is very narrow.
+
+It's pretty unlikely that there'll be a dead-to-all TID returned to a
+scan (not just dead to our MVCC snapshot, dead to everybody's) that is
+subsequently concurrently removed from the index, and then set
+LP_UNUSED in the heap. It's probably impossible if you don't have a
+small table -- VACUUM just isn't going to be fast enough to get to the
+leaf page after the bitmap index scan, but still be able to get to the
+heap before its corresponding bitmap heap scan (that uses the VM as an
+optimization) can do the relevant visibility checks (while it could
+happen with a large table and a slow bitmap scan, the chances of the
+VACUUM being precisely aligned with the bitmap scan, in just the wrong
+way, seem remote in the extreme). Finally, none of this will happen if
+some other factor hinders VACUUM from setting the relevant heap page
+all-visible.
+
+AFAICT this is only a problem because of the involvement of the VM,
+specifically -- an MVCC snapshot *is* generally sufficient to make
+bitmap index scans safe from the dangers of concurrent TID recycling,
+as explained in "62.4. Index Locking Considerations". That only ceases
+to be true when the visibility map becomes involved (the VM lacks the
+granular visibility information required to make all this safe). This
+is essentially the same VM race issue that nbtree's
+_bt_drop_lock_and_maybe_pin protects against during conventional
+index-only scans.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 19:42:58
+Message-ID: <4vhpxjxmwedmnly6tm7i3rwwvqhzax6uf5g7dxvkixj252mbth@3l2h2kpnw4p5>
+
+Hi,
+
+On 2024-12-02 11:31:48 -0500, Andres Freund wrote:
+> I think it'd be good if we added a test that shows the failure mechanism so
+> that we don't re-introduce this in the future. Evidently this failure isn't
+> immediately obvious...
+
+Attached is an isolationtest that reliably shows wrong query results.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 19:44:24
+Message-ID: <CAH2-WznZ2nq7gfin5w+x9kMg9ih_ZRXeidJNWM=UnfXokaaLPA@mail.gmail.com>
+
+On Mon, Dec 2, 2024 at 11:43 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Whether that's true or not, it seems like it'd be worth bisecting
+> to see if we can finger a commit where the behavior changed (and
+> the same goes for the question of why-isnt-it-an-IOS-scan).  However,
+> the reproducer seems to have quite a low failure probability for me,
+> which makes it hard to do bisection testing with much confidence.
+> Can we do anything to make the test more reliable?  If I'm right
+> to suspect autovacuum, maybe triggering lots of manual vacuums
+> would improve the odds?
+
+I agree that autovacuum (actually, VACUUM) is important here.
+
+I find that the test becomes much more reliable if I create the test
+table "with (autovacuum_analyze_scale_factor=0.99,
+vacuum_truncate=off)". More importantly, rather than relying on
+autovacuum, I just run VACUUM manually from psql. I find it convenient
+to use "\watch 0.01" to run VACUUM repeatedly.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-02 20:55:36
+Message-ID: <6nev7zfx57h5pkqpgdp4q37xjcj2dxqilsgbb5ac5lhub4whsb@ap7ptu6yqyj6>
+
+Hi,
+
+On 2024-12-02 13:39:43 -0500, Peter Geoghegan wrote:
+> I guess it's natural to suspect more recent work -- commit 7c70996e is
+> about 6 years old. But I the race condition that I suspect is at play
+> here is very narrow.
+
+FWIW, the test I just posted shows the issue down to 11 (although for 11 one
+has to remove the (TRUNCATE false). 10 returns correct results.
+
+I don't think the race is particularly narrow. Having a vacuum complete
+between the start of the bitmap indexscan and the end of the bitmap heapscan,
+leaves a lot of time with an expensive query.
+
+I suspect one contributor to this avoiding attention till now was that the
+optimization is fairly narrow:
+
+			/*
+			 * We can potentially skip fetching heap pages if we do not need
+			 * any columns of the table, either for checking non-indexable
+			 * quals or for returning data.  This test is a bit simplistic, as
+			 * it checks the stronger condition that there's no qual or return
+			 * tlist at all. But in most cases it's probably not worth working
+			 * harder than that.
+			 */
+			need_tuples = (node->ss.ps.plan->qual != NIL ||
+						   node->ss.ps.plan->targetlist != NIL);
+
+Even an entry in the targetlist that that does not depend on the current row
+disables the optimization.
+
+Due to not being able to return any content for those rows, it's also somewhat
+hard to actually notice that the results are wrong...
+
+> It's pretty unlikely that there'll be a dead-to-all TID returned to a
+> scan (not just dead to our MVCC snapshot, dead to everybody's) that is
+> subsequently concurrently removed from the index, and then set
+> LP_UNUSED in the heap. It's probably impossible if you don't have a
+> small table -- VACUUM just isn't going to be fast enough to get to the
+> leaf page after the bitmap index scan, but still be able to get to the
+> heap before its corresponding bitmap heap scan (that uses the VM as an
+> optimization) can do the relevant visibility checks (while it could
+> happen with a large table and a slow bitmap scan, the chances of the
+> VACUUM being precisely aligned with the bitmap scan, in just the wrong
+> way, seem remote in the extreme).
+
+A cursor, waiting for IO, waiting for other parts of the query, ... can all
+make this windows almost arbitrarily large.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+From: Matthias van de Meent <boekewurm+postgres(at)gmail(dot)com>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-04 10:39:03
+Message-ID: <CAEze2WjNUpU+QtThKWqo1nA2j4Mh3BDpaArXU4w6uH0XRry1gg@mail.gmail.com>
+
+On Mon, 2 Dec 2024 at 18:02, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+
+> Andres Freund <andres(at)anarazel(dot)de> writes:
+> > I think the problematic scenario involves tuples that *nobody* can see. During
+> > the bitmap index scan we don't know that though. Thus the tid gets inserted
+> > into the bitmap. Then, before we visit the heap, a concurrent vacuum removes
+> > the tuple from the indexes and then the heap and marks the page as
+> > all-visible, as the deleted row version has been removed.
+
+> Yup.  I am saying that that qualifies as too-aggressive setting of the
+> all-visible bit.  I'm not sure what rule we should adopt instead of
+> the current one, but I'd much rather slow down page freezing than
+> institute new page locking rules.
+
+I don't think it's new page locking rules, but rather a feature that
+forgot to apply page locking rules after bypassing MVCC's snapshot
+rules. IOS is only allowed exactly when they comply with index AM's
+locking rules "only return a TID that's on a page that can't
+concurrently be processed by vacuum" - why would this be different for
+the bitmap equivalent?
+
+By saying we're too aggressive with setting the all-visible bit you
+seem to suggest we should add rules to vacuum that to remove LP_DEAD
+items we don't just have to wait for tuples to be dead to all
+transactions, but also for all transactions that might've gotten those
+all_dead TIDs from indexes to have committed or rolled back, so that
+no references to those TIDs exist that might consider them "possibly
+visible".
+We could achieve that by adding a waitpoint to vacuum (between the
+index scan and the second heap scan for LP cleanup) which waits for
+all concurrent transactions accessing the table to commit (thus all
+bitmaps would be dropped), similar to REINDEX CONCURRENTLY's wait
+phase, but that would slow down vacuum's ability to clean up old data
+significantly, and change overall vacuum behaviour in a fundamental
+way. I'm quite opposed to such a change.
+
+Kind regards,
+
+Matthias van de Meent
+Neon (https://neon.tech)
+<!-- horizontal-rule -->
+From: Matthias van de Meent <boekewurm+postgres(at)gmail(dot)com>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2024-12-04 11:56:08
+Message-ID: <CAEze2WiHrnpXU33p7fcbrUyRByfK9jStVHqjxJNTzAhObyCooA@mail.gmail.com>
+
+On Mon, 2 Dec 2024 at 17:31, Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+> Hi,
+
+> On 2024-12-02 16:08:02 +0100, Matthias van de Meent wrote:
+> > Concurrency timeline:
+
+> > Session 1. amgetbitmap() gets snapshot of index contents, containing
+> > references to dead tuples on heap P1.
+
+> IIUC, an unstanted important aspect here is that these dead tuples are *not*
+> visible to S1. Otherwise the VACUUM in the next step could not remove the dead
+> tuples.
+
+Correct, this is about TIDs that are dead to all transactions, so
+which might already be LP_DEAD in the heap.
+
+> > PS.
+> > I don't think the optimization itself is completely impossible, and we
+> > can probably re-enable an optimization like that if (or when) we find
+> > a way to reliably keep track of when to stop using the optimization. I
+> > don't think that's an easy fix, though, and definitely not for
+> > backbranches.
+
+> One way to make the optimization safe could be to move it into the indexam. If
+> an indexam would check the VM bit while blocking removal of the index entries,
+> it should make it safe. Of course that has the disadvantage of needing more VM
+> lookups than before, because it would not yet have been deduplicated...
+
+I'm -0.5 on adding visibility checking to index AM's contract. The
+most basic contract that an index AM must implement is currently:
+
+1. Store the index tuples provided by aminsert()
+2.a With amgettuple, return at least all stored TIDs that might match
+the scankey (optionally marked with recheck when the AM isn't sure
+about the TID matching the scankeys, or when returning TIDs not
+provided by aminsert()), or
+2.b With amgetbitmap, return a bitmap containing at least the TIDs
+that match the description of 2.a (i.e. allows an index to have an
+optimized approach to adding outputs of 2.a into a bitmap)
+3. Remove all the bulkdelete-provided tids from its internal structures
+
+Note that visibility checking is absent. Any visibility or dead tuple
+hints (through e.g. kill_prior_tuple, or calling
+table_index_delete_tuples) are optimizations which are not required
+for basic index AM operations, and indeed they are frequently not
+implemented in index AMs. Adding a requirement for index AMs to do
+visibility checks would IMO significantly change the current
+API/layering contracts.
+
+> Another issue with bitmap index scans is that it currently can't use
+> killtuples. I've seen several production outages where performance would
+> degrade horribly over time whenever estimates lead to important queries to
+> switch to bitmap scans, because lots of dead tuples would get accessed over
+> and over.
+
+> It seems pretty much impossible to fix that with the current interaction
+> between nodeBitmap* and indexam. I wonder if we could, at least in some cases,
+> and likely with some heuristics / limits, address this by performing some
+> visibility checks during the bitmap build.
+
+It's an interesting approach worth exploring. I'm a bit concerned
+about the IO patterns this would create, though, especially when this
+relates to BitmapAnd nodes: This node would create VM check IOs on the
+order of O(sum_matching_tuple_pages), instead of
+O(intersect_matching_tuple_pages). Additionally, it's wasted IO if
+we're planning to go to the heap anyway, so this VM precheck would
+have to be conditional on the bitmap scan not wanting any table data
+(e.g. row_number, count()).
+
+> I'm bringing it up here because I
+> suspect that some of the necessary changes would overlap with what's needed to
+> repair bitmap index-only scans.
+
+I'd call this "bitmap-only scans" instead, as there might be multiple
+indexes involved, but indeed, this also does sound like a viable
+approach.
+
+> > The solution I could think to keep most of this optimization requires
+> > the heap bitmap scan to notice that a concurrent process started
+> > removing TIDs from the heap after amgetbitmap was called; i.e.. a
+> > "vacuum generation counter" incremented every time heap starts the
+> > cleanup run.
+
+> I'm not sure this is a good path. We can already clean up pages during index
+> accesses and we are working on being able to set all-visible during "hot
+> pruning"/page-level-vacuuming. That'd probably actually be safe (because we
+> couldn't remove dead items without a real vacuum), but it's starting to get
+> pretty complicated...
+
+I imagine this solution to happen in the executor/heapAM bitmapscan
+code, not in the index AM's amgetbitmap. It'd note down the 'vacuum
+generation counter' before extracting the index's bitmap, and then,
+after every VM lookup during the bitmap heap scan, it validates that
+the generation counter hasn't changed (and thus that we can use that
+VM bit as authorative for the visibility of the TIDs we got). I don't
+think that this interaction specifically is very complicated, but it
+would indeed add to the overall complexity of the system.
+
+Kind regards,
+
+Matthias van de Meent
+Neon (https://neon.tech)
+<!-- horizontal-rule -->
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2025-03-02 00:32:05
+Message-ID: <CAH2-Wz=Prv5buOehZnVrkk24nVn5xDQFXJ9=L8y0PhKzPCnSJg@mail.gmail.com>
+
+On Fri, Feb 28, 2025 at 12:53 PM Matthias van de Meent
+<boekewurm+postgres(at)gmail(dot)com> wrote:
+> Rebased again, now on top of head due to f7a8fc10.
+
+Is everybody in agreement about committing and back patching this fix,
+which simply disables the optimization altogether?
+
+I myself don't see a better way, but thought I'd ask before proceeding
+with review and commit.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2025-03-02 00:35:15
+Message-ID: <3091523.1740875715@sss.pgh.pa.us>
+
+Peter Geoghegan <pg(at)bowt(dot)ie> writes:
+> Is everybody in agreement about committing and back patching this fix,
+> which simply disables the optimization altogether?
+> I myself don't see a better way, but thought I'd ask before proceeding
+> with review and commit.
+
+If you don't see a clear path forward, then "disable" is the only
+reasonable choice for the back branches.  Maybe we'll find a fix
+in future, but it seems unlikely that it'd be back-patchable.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2025-04-02 17:48:48
+Message-ID: <7fpu7ykfmqhkbak44ul4mruavivuvekvzn5nqhqt2hjtkhimba@i5qeftkbap72>
+
+Hi,
+
+On 2025-04-02 18:58:11 +0200, Matthias van de Meent wrote:
+> And here it is, v6 of the patchset, rebased up to master @ 764d501d.
+
+Thanks!
+
+Does anybody have an opinion about how non-invasive to be in the
+back-branches? The minimal version is something like this diff:
+
+But it seems a bit weird to continue checking SO_NEED_TUPLES (which is what
+need_tuples ends up as) in other parts of the code. But it's less work to
+backpatch that way.  Obviously we can't remove the relevant struct fields in
+the backbranches.
+
+Other notes:
+
+- Should we commit the test showing that the naive implementation of
+  index-only-bitmap-heapscan is broken, in case somebody wants to re-introduce
+  it?
+
+  If so, I think we should not backpatch the test. If it turns out to not be
+  stable, it's a pain to fix test stability issues over multiple branches.
+
+  And the patch would need a bit of comment editing to explain that, easy
+  enough.
+
+- We have some superfluous includes in nodeBitmapHeapscan.c - but I think
+  that's not actually the fault of this patch. Seems the read-stream patch
+  should have removed the at least the includes of visibilitymap.h, bufmgr.h
+  and spccache.h?  And b09ff53667f math.h...
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2025-04-02 18:17:01
+Message-ID: <1101957.1743617821@sss.pgh.pa.us>
+
+Andres Freund <andres(at)anarazel(dot)de> writes:
+> Does anybody have an opinion about how non-invasive to be in the
+> back-branches? The minimal version is something like this diff:
+
+Minimal is good -- less chance of breaking anything.
+
+> - Should we commit the test showing that the naive implementation of
+>   index-only-bitmap-heapscan is broken, in case somebody wants to re-introduce
+>   it?
+
+Seems like a good idea.  Agreed on HEAD-only for that.
+
+> - We have some superfluous includes in nodeBitmapHeapscan.c - but I think
+>   that's not actually the fault of this patch. Seems the read-stream patch
+>   should have removed the at least the includes of visibilitymap.h, bufmgr.h
+>   and spccache.h?  And b09ff53667f math.h...
+
+Meh, let's leave that for the next round of IWYU hacking.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2025-04-02 19:36:24
+Message-ID: <33lgqu6gliespblbvofmigtfrk5qghrzefzh64jcd5irxms6bx@zrmwgsf56lg5>
+
+Hi,
+
+On 2025-04-02 14:17:01 -0400, Tom Lane wrote:
+> Andres Freund <andres(at)anarazel(dot)de> writes:
+> > Does anybody have an opinion about how non-invasive to be in the
+> > back-branches? The minimal version is something like this diff:
+
+> Minimal is good -- less chance of breaking anything.
+
+> > - Should we commit the test showing that the naive implementation of
+> >   index-only-bitmap-heapscan is broken, in case somebody wants to re-introduce
+> >   it?
+
+> Seems like a good idea.  Agreed on HEAD-only for that.
+
+Pushed that way.
+
+Thanks for the report and the fix!
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+From: Matthias van de Meent <boekewurm+postgres(at)gmail(dot)com>
+Subject: Re: Incorrect result of bitmap heap scan.
+Date: 2025-09-16 12:56:09
+Message-ID: <CAEze2WgFT2zeuAHeNQ=yrdCvgjCEo96DcJY+5UC5WqPC_Wva_A@mail.gmail.com>
+
+On Tue, 16 Sept 2025 at 13:57, Core Studios Inc.
+<corestudiosinc(at)gmail(dot)com> wrote:
+
+> Hello,
+
+> We noticed a sustained increased in IO Wait of read queries after
+> upgrading from 13.13 to 13.21. Eventually, we narrowed it down to a
+> spike in index_blocks_read of a certain table where Bitmap Heap Scans do
+> happen.
+
+> Do you think that this change (i.e. removing the optimization) could be
+> what caused this regression?
+
+I'm quite sure that the IOs for a Bitmap Heap Scan (which is the node
+that now may see increased IO) count towards the table's IO statistics
+(e.g. pg_stat_all_tables, heap_blks_read), not the index (e.g.
+pg_stat_all_indexes, idx_blcks_read). Only "Index Scan" (and Bitmap
+IS, and IOS) nodes can count their IO toward their relative indexes,
+and the executor code for those nodes was not modified in this bugfix.
+
+Note that before the removal of the VM-only option, these "bitmap
+only" nodes could return incorrect results, and thus that "bitmap-only
+scan" wasn't really a valid optimization.
+
+Also note that neither the "optimization" nor the fix modified any
+part or dependency of the planner, so any changes in plans must have
+been caused by other changes in the system as a whole (such as updated
+table statistics, and (unlikely) other backported bugfixes).
+
+Kind regards,
+
+Matthias van de Meent
+Databricks
