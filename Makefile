@@ -2,7 +2,7 @@ PYTHON := $(if $(wildcard .venv/bin/python3),.venv/bin/python3,python3)
 WRANGLER_ENV := XDG_CONFIG_HOME=$(CURDIR)/.wrangler
 DB_NAME := archive-search
 
-.PHONY: build init-db init-db-remote index rebuild-index serve serve-static dev deploy
+.PHONY: build init-db init-db-remote index rebuild-index serve serve-static dev deploy deploy-site
 
 build:
 	$(PYTHON) build.py
@@ -29,4 +29,7 @@ dev: index serve
 
 deploy: build
 	$(PYTHON) scripts/sync_d1.py --remote --db $(DB_NAME)
+	$(WRANGLER_ENV) wrangler deploy
+
+deploy-site: build
 	$(WRANGLER_ENV) wrangler deploy

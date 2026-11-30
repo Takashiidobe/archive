@@ -61,6 +61,29 @@ def fetch_remote_hashes(db_name, target_flag, env):
     return {(row["slug"], int(row["msg_num"])): row["content_hash"] for row in rows}
 
 
+def chunk_sql_text(text, max_quoted_bytes):
+    """Split text into chunks whose sql_quote() UTF-8 encoding fits within max_quoted_bytes."""
+    if max_quoted_bytes < 64:
+        raise ValueError("max_quoted_bytes too small to chunk SQL text")
+    chunks = []
+    start = 0
+    n = len(text)
+    while start < n:
+        lo = start + 1
+        hi = min(n, start + max_quoted_bytes)
+        best = lo
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if len(sql_quote(text[start:mid]).encode("utf-8")) <= max_quoted_bytes:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        chunks.append(text[start:best])
+        start = best
+    return chunks
+
+
 def build_diff_sql(to_delete, to_upsert):
     """Build batched DELETE and UPSERT SQL statements for D1."""
     lines = []
@@ -97,15 +120,8 @@ def build_diff_sql(to_delete, to_upsert):
         batch = []
         batch_bytes = 0
 
-        def flush_upserts():
-            if not batch:
-                return
-            values = ",\n".join(batch)
-            lines.append(f"INSERT INTO messages {cols} VALUES\n{values}{on_conflict};")
-            batch.clear()
-
-        for msg in to_upsert:
-            row_sql = (
+        def format_row(msg, body_text):
+            return (
                 "("
                 + ", ".join((
                     sql_quote(msg["slug"]),
@@ -116,12 +132,32 @@ def build_diff_sql(to_delete, to_upsert):
                     sql_quote(msg["origin"]),
                     sql_quote(msg["msg_author"]),
                     sql_quote(msg["msg_date"]),
-                    sql_quote(msg["body"]),
+                    sql_quote(body_text),
                     sql_quote(msg["content_hash"]),
                 ))
                 + ")"
             )
+
+        def flush_upserts():
+            if not batch:
+                return
+            values = ",\n".join(batch)
+            lines.append(f"INSERT INTO messages {cols} VALUES\n{values}{on_conflict};")
+            batch.clear()
+
+        for msg in to_upsert:
+            row_sql = format_row(msg, msg["body"])
             row_bytes = len(row_sql.encode("utf-8"))
+            if row_bytes > MAX_STMT_BYTES:
+                flush_upserts()
+                batch_bytes = 0
+                overhead = len(format_row(msg, "").encode("utf-8")) + len(on_conflict.encode("utf-8")) + 128
+                body_chunks = chunk_sql_text(msg["body"], max(1024, MAX_STMT_BYTES - overhead))
+                lines.append(f"INSERT INTO messages {cols} VALUES\n{format_row(msg, body_chunks[0])}{on_conflict};")
+                where = f"slug = {sql_quote(msg['slug'])} AND msg_num = {msg['msg_num']}"
+                for chunk in body_chunks[1:]:
+                    lines.append(f"UPDATE messages SET body = body || {sql_quote(chunk)} WHERE {where};")
+                continue
             if batch and batch_bytes + row_bytes > MAX_STMT_BYTES:
                 flush_upserts()
                 batch_bytes = 0

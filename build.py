@@ -236,6 +236,29 @@ def message_content_hash(msg):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
+def chunk_sql_text(text, max_quoted_bytes):
+    """Split text into chunks whose sql_quote() UTF-8 encoding fits within max_quoted_bytes."""
+    if max_quoted_bytes < 64:
+        raise ValueError("max_quoted_bytes too small to chunk SQL text")
+    chunks = []
+    start = 0
+    n = len(text)
+    while start < n:
+        lo = start + 1
+        hi = min(n, start + max_quoted_bytes)
+        best = lo
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if len(sql_quote(text[start:mid]).encode("utf-8")) <= max_quoted_bytes:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        chunks.append(text[start:best])
+        start = best
+    return chunks
+
+
 def write_search_seed(output, messages):
     """Write an idempotent SQL seed file and JSON manifest for Cloudflare D1."""
     lines = ["DELETE FROM messages;"]
@@ -243,6 +266,24 @@ def write_search_seed(output, messages):
     max_stmt_bytes = 32_000
     batch = []
     batch_bytes = 0
+
+    def format_row(msg, body_text):
+        return (
+            "("
+            + ", ".join((
+                sql_quote(msg["slug"]),
+                str(msg["msg_num"]),
+                sql_quote(msg["title"]),
+                sql_quote(msg["topic"]),
+                sql_quote(msg["author"]),
+                sql_quote(msg["origin"]),
+                sql_quote(msg["msg_author"]),
+                sql_quote(msg["msg_date"]),
+                sql_quote(body_text),
+                sql_quote(msg["content_hash"]),
+            ))
+            + ")"
+        )
 
     def flush_batch():
         if not batch:
@@ -254,24 +295,20 @@ def write_search_seed(output, messages):
     manifest = []
     for msg in messages:
         content_hash = message_content_hash(msg)
-        manifest.append({**msg, "content_hash": content_hash})
-        row_sql = (
-            "("
-            + ", ".join((
-                sql_quote(msg["slug"]),
-                str(msg["msg_num"]),
-                sql_quote(msg["title"]),
-                sql_quote(msg["topic"]),
-                sql_quote(msg["author"]),
-                sql_quote(msg["origin"]),
-                sql_quote(msg["msg_author"]),
-                sql_quote(msg["msg_date"]),
-                sql_quote(msg["body"]),
-                sql_quote(content_hash),
-            ))
-            + ")"
-        )
+        row_msg = {**msg, "content_hash": content_hash}
+        manifest.append(row_msg)
+        row_sql = format_row(row_msg, msg["body"])
         row_bytes = len(row_sql.encode("utf-8"))
+        if row_bytes > max_stmt_bytes:
+            flush_batch()
+            batch_bytes = 0
+            overhead = len(format_row(row_msg, "").encode("utf-8")) + 128
+            body_chunks = chunk_sql_text(msg["body"], max(1024, max_stmt_bytes - overhead))
+            lines.append(f"INSERT INTO messages {cols} VALUES\n{format_row(row_msg, body_chunks[0])};")
+            where = f"slug = {sql_quote(msg['slug'])} AND msg_num = {msg['msg_num']}"
+            for chunk in body_chunks[1:]:
+                lines.append(f"UPDATE messages SET body = body || {sql_quote(chunk)} WHERE {where};")
+            continue
         if batch and batch_bytes + row_bytes > max_stmt_bytes:
             flush_batch()
             batch_bytes = 0

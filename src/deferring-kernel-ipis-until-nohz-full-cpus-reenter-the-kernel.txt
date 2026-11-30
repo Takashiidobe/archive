@@ -1,0 +1,2713 @@
+---
+title: Deferring Kernel IPIs Until NOHZ_FULL CPUs Reenter the Kernel
+topic: Security
+author: 5 participants
+origin: linux-hardening
+---
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: [PATCH v4 00/30] context_tracking,x86: Defer some IPIs until a user->kernel transition
+Date: Tue, 14 Jan 2025 18:51:13 +0100
+Message-ID: <20250114175143.81438-1-vschneid@redhat.com>
+
+Context
+=======
+
+We've observed within Red Hat that isolated, NOHZ_FULL CPUs running a
+pure-userspace application get regularly interrupted by IPIs sent from
+housekeeping CPUs. Those IPIs are caused by activity on the housekeeping CPUs
+leading to various on_each_cpu() calls, e.g.:
+
+  64359.052209596    NetworkManager       0    1405     smp_call_function_many_cond (cpu=0, func=do_kernel_range_flush)
+    smp_call_function_many_cond+0x1
+    smp_call_function+0x39
+    on_each_cpu+0x2a
+    flush_tlb_kernel_range+0x7b
+    __purge_vmap_area_lazy+0x70
+    _vm_unmap_aliases.part.42+0xdf
+    change_page_attr_set_clr+0x16a
+    set_memory_ro+0x26
+    bpf_int_jit_compile+0x2f9
+    bpf_prog_select_runtime+0xc6
+    bpf_prepare_filter+0x523
+    sk_attach_filter+0x13
+    sock_setsockopt+0x92c
+    __sys_setsockopt+0x16a
+    __x64_sys_setsockopt+0x20
+    do_syscall_64+0x87
+    entry_SYSCALL_64_after_hwframe+0x65
+
+The heart of this series is the thought that while we cannot remove NOHZ_FULL
+CPUs from the list of CPUs targeted by these IPIs, they may not have to execute
+the callbacks immediately. Anything that only affects kernelspace can wait
+until the next user->kernel transition, providing it can be executed "early
+enough" in the entry code.
+
+The original implementation is from Peter [1]. Nicolas then added kernel TLB
+invalidation deferral to that [2], and I picked it up from there.
+
+Deferral approach
+=================
+
+Storing each and every callback, like a secondary call_single_queue turned out
+to be a no-go: the whole point of deferral is to keep NOHZ_FULL CPUs in
+userspace for as long as possible - no signal of any form would be sent when
+deferring an IPI. This means that any form of queuing for deferred callbacks
+would end up as a convoluted memory leak.
+
+Deferred IPIs must thus be coalesced, which this series achieves by assigning
+IPIs a "type" and having a mapping of IPI type to callback, leveraged upon
+kernel entry.
+
+What about IPIs whose callback take a parameter, you may ask?
+
+Peter suggested during OSPM23 [3] that since on_each_cpu() targets
+housekeeping CPUs *and* isolated CPUs, isolated CPUs can access either global or
+housekeeping-CPU-local state to "reconstruct" the data that would have been sent
+via the IPI.
+
+This series does not affect any IPI callback that requires an argument, but the
+approach would remain the same (one coalescable callback executed on kernel
+entry).
+
+Kernel entry vs execution of the deferred operation
+===================================================
+
+This is what I've referred to as the "Danger Zone" during my LPC24 talk [4].
+
+There is a non-zero length of code that is executed upon kernel entry before the
+deferred operation can be itself executed (i.e. before we start getting into
+context_tracking.c proper), i.e.:
+
+  idtentry_func_foo()                <--- we're in the kernel
+    irqentry_enter()
+      enter_from_user_mode()
+	__ct_user_exit()
+	    ct_kernel_enter_state()
+	      ct_work_flush()        <--- deferred operation is executed here
+
+This means one must take extra care to what can happen in the early entry code,
+and that <bad things> cannot happen. For instance, we really don't want to hit
+instructions that have been modified by a remote text_poke() while we're on our
+way to execute a deferred sync_core(). Patches doing the actual deferral have
+more detail on this.
+
+Patches
+=======
+
+o Patches 1-2 are standalone objtool cleanups.
+
+o Patches 3-4 add an RCU testing feature.
+
+o Patches 5-6 add infrastructure for annotating static keys and static calls
+  that may be used in noinstr code (courtesy of Josh).
+o Patches 7-19 use said annotations on relevant keys / calls.
+o Patch 20 enforces proper usage of said annotations (courtesy of Josh).
+
+o Patches 21-23 fiddle with CT_STATE* within context tracking
+
+o Patches 24-29 add the actual IPI deferral faff
+
+o Patch 30 adds a freebie: deferring IPIs for NOHZ_IDLE. Not tested that much!
+  if you care about battery-powered devices and energy consumption, go give it
+  a try!
+
+Patches are also available at:
+https://gitlab.com/vschneid/linux.git -b redhat/isolirq/defer/v4
+
+Stuff I'd like eyes and neurons on
+==================================
+
+Context-tracking vs idle. Patch 22 "improves" the situation by adding an
+IDLE->KERNEL transition when getting an IRQ while idle, but it leaves the
+following window:
+
+  ~> IRQ
+  ct_nmi_enter()
+    state = state + CT_STATE_KERNEL - CT_STATE_IDLE
+
+  [...]
+
+  ct_nmi_exit()
+    state = state - CT_STATE_KERNEL + CT_STATE_IDLE
+
+  [...] /!\ CT_STATE_IDLE here while we're really in kernelspace! /!\
+
+  ct_cpuidle_exit()
+    state = state + CT_STATE_KERNEL - CT_STATE_IDLE
+
+Said window is contained within cpu_idle_poll() and the cpuidle call within
+cpuidle_enter_state(), both being noinstr (the former is __cpuidle which is
+noinstr itself). Thus objtool will consider it as early entry and will warn
+accordingly of any static key / call misuse, so the damage is somewhat
+contained, but it's not ideal.
+
+I tried fiddling with this but idle polling likes being annoying, as it is
+shaped like so:
+
+	ct_cpuidle_enter();
+
+	raw_local_irq_enable();
+	while (!tif_need_resched() &&
+	       (cpu_idle_force_poll || tick_check_broadcast_expired()))
+		cpu_relax();
+	raw_local_irq_disable();
+
+	ct_cpuidle_exit();
+
+IOW, getting an IRQ that doesn't end up setting NEED_RESCHED while idle-polling
+doesn't come near ct_cpuidle_exit(), which prevents me from having the outermost
+ct_nmi_exit() leave the state as CT_STATE_KERNEL (rather than CT_STATE_IDLE).
+
+Testing
+=======
+
+Xeon E5-2699 system with SMToff, NOHZ_FULL, isolated CPUs.
+RHEL9 userspace.
+
+Workload is using rteval (kernel compilation + hackbench) on housekeeping CPUs
+and a dummy stay-in-userspace loop on the isolated CPUs. The main invocation is:
+
+$ trace-cmd record -e "csd_queue_cpu" -f "cpu & CPUS{$ISOL_CPUS}" \
+ 	           -e "ipi_send_cpumask" -f "cpumask & CPUS{$ISOL_CPUS}" \
+	           -e "ipi_send_cpu"     -f "cpu & CPUS{$ISOL_CPUS}" \
+		   rteval --onlyload --loads-cpulist=$HK_CPUS \
+		   --hackbench-runlowmem=True --duration=$DURATION
+
+This only records IPIs sent to isolated CPUs, so any event there is interference
+(with a bit of fuzz at the start/end of the workload when spawning the
+processes). All tests were done with a duration of 6 hours.
+
+v6.13-rc6
+# This is the actual IPI count
+$ trace-cmd report | grep callback | awk '{ print $(NF) }' | sort | uniq -c | sort -nr
+    531 callback=generic_smp_call_function_single_interrupt+0x0
+
+# These are the different CSD's that caused IPIs    
+$ trace-cmd report | grep csd_queue | awk '{ print $(NF-1) }' | sort | uniq -c | sort -nr
+  12818 func=do_flush_tlb_all
+    910 func=do_kernel_range_flush
+     78 func=do_sync_core
+
+v6.13-rc6 + patches:
+# This is the actual IPI count
+$ trace-cmd report | grep callback | awk '{ print $(NF) }' | sort | uniq -c | sort -nr
+# Zilch!
+
+# These are the different CSD's that caused IPIs          
+$ trace-cmd report | grep csd_queue | awk '{ print $(NF-1) }' | sort | uniq -c | sort -nr
+# Nada!
+
+Note that tlb_remove_table_smp_sync() showed up during testing of v3, and has
+gone as mysteriously as it showed up. Yair had a series adressing this [5] which
+would be worth revisiting.
+
+Acknowledgements
+================
+
+Special thanks to:
+o Clark Williams for listening to my ramblings about this and throwing ideas my way
+o Josh Poimboeuf for all his help with everything objtool-related
+o All of the folks who attended various (too many?) talks about this and
+  provided precious feedback.  
+
+Links
+=====
+
+[1]: https://lore.kernel.org/all/20210929151723.162004989@infradead.org/
+[2]: https://github.com/vianpl/linux.git -b ct-work-defer-wip
+[3]: https://youtu.be/0vjE6fjoVVE
+[4]: https://lpc.events/event/18/contributions/1889/
+[5]: https://lore.kernel.org/lkml/20230620144618.125703-1-ypodemsk@redhat.com/
+
+Revisions
+=========
+
+RFCv3 -> v4
+++++++++++++++
+
+o Rebased onto v6.13-rc6
+
+o New objtool patches from Josh
+o More .noinstr static key/call patches
+o Static calls now handled as well (again thanks to Josh)
+
+o Fixed clearing the work bits on kernel exit
+o Messed with IRQ hitting an idle CPU vs context tracking
+o Various comment and naming cleanups
+
+o Made RCU_DYNTICKS_TORTURE depend on !COMPILE_TEST (PeterZ)
+o Fixed the CT_STATE_KERNEL check when setting a deferred work (Frederic)
+o Cleaned up the __flush_tlb_all() mess thanks to PeterZ
+
+RFCv2 -> RFCv3
+++++++++++++++
+
+o Rebased onto v6.12-rc6
+
+o Added objtool documentation for the new warning (Josh)
+o Added low-size RCU watching counter to TREE04 torture scenario (Paul)
+o Added FORCEFUL jump label and static key types
+o Added noinstr-compliant helpers for tlb flush deferral
+
+
+RFCv1 -> RFCv2
+++++++++++++++
+
+o Rebased onto v6.5-rc1
+
+o Updated the trace filter patches (Steven)
+
+o Fixed __ro_after_init keys used in modules (Peter)
+o Dropped the extra context_tracking atomic, squashed the new bits in the
+  existing .state field (Peter, Frederic)
+  
+o Added an RCU_EXPERT config for the RCU dynticks counter size, and added an
+  rcutorture case for a low-size counter (Paul) 
+
+o Fixed flush_tlb_kernel_range_deferrable() definition
+
+Josh Poimboeuf (3):
+  jump_label: Add annotations for validating noinstr usage
+  static_call: Add read-only-after-init static calls
+  objtool: Add noinstr validation for static branches/calls
+
+Peter Zijlstra (1):
+  x86,tlb: Make __flush_tlb_global() noinstr-compliant
+
+Valentin Schneider (26):
+  objtool: Make validate_call() recognize indirect calls to pv_ops[]
+  objtool: Flesh out warning related to pv_ops[] calls
+  rcu: Add a small-width RCU watching counter debug option
+  rcutorture: Make TREE04 use CONFIG_RCU_DYNTICKS_TORTURE
+  x86/paravirt: Mark pv_sched_clock static call as __ro_after_init
+  x86/idle: Mark x86_idle static call as __ro_after_init
+  x86/paravirt: Mark pv_steal_clock static call as __ro_after_init
+  riscv/paravirt: Mark pv_steal_clock static call as __ro_after_init
+  loongarch/paravirt: Mark pv_steal_clock static call as __ro_after_init
+  arm64/paravirt: Mark pv_steal_clock static call as __ro_after_init
+  arm/paravirt: Mark pv_steal_clock static call as __ro_after_init
+  perf/x86/amd: Mark perf_lopwr_cb static call as __ro_after_init
+  sched/clock: Mark sched_clock_running key as __ro_after_init
+  x86/speculation/mds: Mark mds_idle_clear key as allowed in .noinstr
+  sched/clock, x86: Mark __sched_clock_stable key as allowed in .noinstr
+  x86/kvm/vmx: Mark vmx_l1d_should flush and vmx_l1d_flush_cond keys as
+    allowed in .noinstr
+  stackleack: Mark stack_erasing_bypass key as allowed in .noinstr
+  context_tracking: Explicitely use CT_STATE_KERNEL where it is missing
+  context_tracking: Exit CT_STATE_IDLE upon irq/nmi entry
+  context_tracking: Turn CT_STATE_* into bits
+  context-tracking: Introduce work deferral infrastructure
+  context_tracking,x86: Defer kernel text patching IPIs
+  x86/tlb: Make __flush_tlb_local() noinstr-compliant
+  x86/tlb: Make __flush_tlb_all() noinstr
+  x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL
+    CPUs
+  context-tracking: Add a Kconfig to enable IPI deferral for NO_HZ_IDLE
+
+ arch/Kconfig                                  |   9 ++
+ arch/arm/kernel/paravirt.c                    |   2 +-
+ arch/arm64/kernel/paravirt.c                  |   2 +-
+ arch/loongarch/kernel/paravirt.c              |   2 +-
+ arch/riscv/kernel/paravirt.c                  |   2 +-
+ arch/x86/Kconfig                              |   1 +
+ arch/x86/events/amd/brs.c                     |   2 +-
+ arch/x86/include/asm/context_tracking_work.h  |  22 ++++
+ arch/x86/include/asm/invpcid.h                |  13 +--
+ arch/x86/include/asm/paravirt.h               |   4 +-
+ arch/x86/include/asm/text-patching.h          |   1 +
+ arch/x86/include/asm/tlbflush.h               |   3 +-
+ arch/x86/include/asm/xen/hypercall.h          |  11 +-
+ arch/x86/kernel/alternative.c                 |  38 ++++++-
+ arch/x86/kernel/cpu/bugs.c                    |   9 +-
+ arch/x86/kernel/kprobes/core.c                |   4 +-
+ arch/x86/kernel/kprobes/opt.c                 |   4 +-
+ arch/x86/kernel/module.c                      |   2 +-
+ arch/x86/kernel/paravirt.c                    |   4 +-
+ arch/x86/kernel/process.c                     |   2 +-
+ arch/x86/kvm/vmx/vmx.c                        |  11 +-
+ arch/x86/mm/tlb.c                             |  46 ++++++--
+ arch/x86/xen/mmu_pv.c                         |  10 +-
+ arch/x86/xen/xen-ops.h                        |  12 +-
+ include/asm-generic/sections.h                |  15 +++
+ include/linux/context_tracking.h              |  21 ++++
+ include/linux/context_tracking_state.h        |  64 +++++++++--
+ include/linux/context_tracking_work.h         |  28 +++++
+ include/linux/jump_label.h                    |  30 ++++-
+ include/linux/objtool.h                       |   7 ++
+ include/linux/static_call.h                   |  19 ++++
+ kernel/context_tracking.c                     |  98 ++++++++++++++--
+ kernel/rcu/Kconfig.debug                      |  15 +++
+ kernel/sched/clock.c                          |   7 +-
+ kernel/stackleak.c                            |   6 +-
+ kernel/time/Kconfig                           |  19 ++++
+ mm/vmalloc.c                                  |  35 +++++-
+ tools/objtool/Documentation/objtool.txt       |  34 ++++++
+ tools/objtool/check.c                         | 106 +++++++++++++++---
+ tools/objtool/include/objtool/check.h         |   1 +
+ tools/objtool/include/objtool/elf.h           |   1 +
+ tools/objtool/include/objtool/special.h       |   1 +
+ tools/objtool/special.c                       |  18 ++-
+ .../selftests/rcutorture/configs/rcu/TREE04   |   1 +
+ 44 files changed, 635 insertions(+), 107 deletions(-)
+ create mode 100644 arch/x86/include/asm/context_tracking_work.h
+ create mode 100644 include/linux/context_tracking_work.h
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: [PATCH v4 20/30] objtool: Add noinstr validation for static branches/calls
+Date: Tue, 14 Jan 2025 18:51:33 +0100
+Message-ID: <20250114175143.81438-21-vschneid@redhat.com>
+
+From: Josh Poimboeuf <jpoimboe@kernel.org>
+
+Warn about static branches/calls in noinstr regions, unless the
+corresponding key is RO-after-init or has been manually whitelisted with
+DEFINE_STATIC_KEY_*_NOINSTR(().
+
+Signed-off-by: Josh Poimboeuf <jpoimboe@kernel.org>
+[Added NULL check for insn_call_dest() return value]
+Signed-off-by: Valentin Schneider <vschneid@redhat.com>
+---
+ include/linux/jump_label.h              | 17 +++--
+ include/linux/objtool.h                 |  7 ++
+ include/linux/static_call.h             |  3 +
+ tools/objtool/Documentation/objtool.txt | 34 +++++++++
+ tools/objtool/check.c                   | 92 ++++++++++++++++++++++---
+ tools/objtool/include/objtool/check.h   |  1 +
+ tools/objtool/include/objtool/elf.h     |  1 +
+ tools/objtool/include/objtool/special.h |  1 +
+ tools/objtool/special.c                 | 18 ++++-
+ 9 files changed, 156 insertions(+), 18 deletions(-)
+
+[... 6 diff lines omitted ...]
+ #include <linux/types.h>
+ #include <linux/compiler.h>
++#include <linux/objtool.h>
+ 
+ extern bool static_key_initialized;
+ 
+[... 1 diff lines omitted ...]
+ #define DEFINE_STATIC_KEY_TRUE(name)	\
+ 	struct static_key_true name = STATIC_KEY_TRUE_INIT
+ 
+-#define DEFINE_STATIC_KEY_TRUE_RO(name)	\
+-	struct static_key_true name __ro_after_init = STATIC_KEY_TRUE_INIT
++#define DEFINE_STATIC_KEY_TRUE_RO(name)						\
++	struct static_key_true name __ro_after_init = STATIC_KEY_TRUE_INIT;	\
++	ANNOTATE_NOINSTR_ALLOWED(name)
+ 
+ #define DECLARE_STATIC_KEY_TRUE(name)	\
+ 	extern struct static_key_true name
+[... 1 diff lines omitted ...]
+ #define DEFINE_STATIC_KEY_FALSE(name)	\
+ 	struct static_key_false name = STATIC_KEY_FALSE_INIT
+ 
+-#define DEFINE_STATIC_KEY_FALSE_RO(name)	\
+-	struct static_key_false name __ro_after_init = STATIC_KEY_FALSE_INIT
++#define DEFINE_STATIC_KEY_FALSE_RO(name)					\
++	struct static_key_false name __ro_after_init = STATIC_KEY_FALSE_INIT;	\
++	ANNOTATE_NOINSTR_ALLOWED(name)
+ 
+ /*
+  * The _NOINSTR variants are used to tell objtool the static key is allowed to
+[... 1 diff lines omitted ...]
+  * definition with the rationale.
+  */
+ #define DEFINE_STATIC_KEY_TRUE_NOINSTR(name)					\
+-	DEFINE_STATIC_KEY_TRUE(name)
++	DEFINE_STATIC_KEY_TRUE(name);						\
++	ANNOTATE_NOINSTR_ALLOWED(name)
+ 
+ #define DEFINE_STATIC_KEY_FALSE_NOINSTR(name)					\
+-	DEFINE_STATIC_KEY_FALSE(name)
++	DEFINE_STATIC_KEY_FALSE(name);						\
++	ANNOTATE_NOINSTR_ALLOWED(name)
+ 
+ #define DECLARE_STATIC_KEY_FALSE(name)	\
+ 	extern struct static_key_false name
+[... 5 diff lines omitted ...]
+ 	static void __used __section(".discard.func_stack_frame_non_standard") \
+ 		*__func_stack_frame_non_standard_##func = func
+ 
++#define __ANNOTATE_NOINSTR_ALLOWED(key) \
++	static void __used __section(".discard.noinstr_allowed") \
++		*__annotate_noinstr_allowed_##key = &key
++
++#define ANNOTATE_NOINSTR_ALLOWED(key) __ANNOTATE_NOINSTR_ALLOWED(key)
++
+ /*
+  * STACK_FRAME_NON_STANDARD_FP() is a frame-pointer-specific function ignore
+  * for the case where a function is intentionally missing frame pointer setup,
+[... 1 diff lines omitted ...]
+ #define STACK_FRAME_NON_STANDARD_FP(func)
+ #define ANNOTATE_NOENDBR
+ #define ASM_REACHABLE
++#define ANNOTATE_NOINSTR_ALLOWED(key)
+ #else
+ #define ANNOTATE_INTRA_FUNCTION_CALL
+ .macro UNWIND_HINT type:req sp_reg=0 sp_offset=0 signal=0
+[... 6 diff lines omitted ...]
+ #include <linux/types.h>
+ #include <linux/cpu.h>
++#include <linux/objtool.h>
+ #include <linux/static_call_types.h>
+ 
+ #ifdef CONFIG_HAVE_STATIC_CALL
+[... 1 diff lines omitted ...]
+ 		.func = _func,						\
+ 		.type = 1,						\
+ 	};								\
++	ANNOTATE_NOINSTR_ALLOWED(STATIC_CALL_TRAMP(name));		\
+ 	ARCH_DEFINE_STATIC_CALL_TRAMP(name, _func)
+ 
+ #define DEFINE_STATIC_CALL_NULL(name, _func)				\
+[... 1 diff lines omitted ...]
+ 		.func = NULL,						\
+ 		.type = 1,						\
+ 	};								\
++	ANNOTATE_NOINSTR_ALLOWED(STATIC_CALL_TRAMP(name));		\
+ 	ARCH_DEFINE_STATIC_CALL_NULL_TRAMP(name)
+ 
+ #define DEFINE_STATIC_CALL_RET0(name, _func)				\
+[... 5 diff lines omitted ...]
+    names and does not use module_init() / module_exit() macros to create
+    them.
+ 
++13. file.o: warning: func()+0x2a: key: non-RO static key usage in noinstr code
++    file.o: warning: func()+0x2a: key: non-RO static call usage in noinstr code
++
++  This means that noinstr function func() uses a static key or
++  static call named 'key' which can be modified at runtime.  This is
++  discouraged because it prevents code patching IPIs from being
++  deferred.
++
++  You have the following options:
++
++  1) Check whether the static key/call in question is only modified
++     during init.  If so, define it as read-only-after-init with
++     DEFINE_STATIC_KEY_*_RO() or DEFINE_STATIC_CALL_RO().
++
++  2) Avoid the runtime patching.  For static keys this can be done by
++     using static_key_enabled() or by getting rid of the static key
++     altogether if performance is not a concern.
++
++     For static calls, something like the following could be done:
++
++       target = static_call_query(foo);
++       if (target == func1)
++	       func1();
++	else if (target == func2)
++		func2();
++	...
++
++  3) Silence the warning by defining the static key/call with
++     DEFINE_STATIC_*_NOINSTR().  This decision should not
++     be taken lightly as it may result in code patching IPIs getting
++     sent to isolated NOHZ_FULL CPUs running in pure userspace.  A
++     comment should be added above the definition explaining the
++     rationale for the decision.
++
+ 
+ If the error doesn't seem to make sense, it could be a bug in objtool.
+ Feel free to ask the objtool maintainer for help.
+[... 5 diff lines omitted ...]
+ 	return 0;
+ }
+ 
++static int read_noinstr_allowed(struct objtool_file *file)
++{
++	struct section *rsec;
++	struct symbol *sym;
++	struct reloc *reloc;
++
++	rsec = find_section_by_name(file->elf, ".rela.discard.noinstr_allowed");
++	if (!rsec)
++		return 0;
++
++	for_each_reloc(rsec, reloc) {
++		switch (reloc->sym->type) {
++		case STT_OBJECT:
++		case STT_FUNC:
++			sym = reloc->sym;
++			break;
++
++		case STT_SECTION:
++			sym = find_symbol_by_offset(reloc->sym->sec,
++						    reloc_addend(reloc));
++			if (!sym) {
++				WARN_FUNC("can't find static key/call symbol",
++					  reloc->sym->sec, reloc_addend(reloc));
++				return -1;
++			}
++			break;
++
++		default:
++			WARN("unexpected relocation symbol type in %s: %d",
++			     rsec->name, reloc->sym->type);
++			return -1;
++		}
++
++		sym->noinstr_allowed = 1;
++	}
++
++	return 0;
++}
++
+ /*
+  * Warnings shouldn't be reported for ignored functions.
+  */
+[... 1 diff lines omitted ...]
+ 		return -1;
+ 	}
+ 
++	orig_insn->key = special_alt->key;
++
+ 	if (opts.hack_jump_label && special_alt->key_addend & 2) {
+ 		struct reloc *reloc = insn_reloc(file, orig_insn);
+ 
+[... 1 diff lines omitted ...]
+ 	if (ret)
+ 		return ret;
+ 
++	ret = read_noinstr_allowed(file);
++	if (ret)
++		return ret;
++
+ 	return 0;
+ }
+ 
+[... 1 diff lines omitted ...]
+ 	return file->pv_ops[idx].clean;
+ }
+ 
+-static inline bool noinstr_call_dest(struct objtool_file *file,
+-				     struct instruction *insn,
+-				     struct symbol *func)
++static inline bool noinstr_call_allowed(struct objtool_file *file,
++					struct instruction *insn,
++					struct symbol *func)
+ {
+ 	/*
+ 	 * We can't deal with indirect function calls at present;
+[... 1 diff lines omitted ...]
+ 		return true;
+ 
+ 	/*
+-	 * If the symbol is a static_call trampoline, we can't tell.
++	 * Only DEFINE_STATIC_CALL_*_RO allowed.
+ 	 */
+ 	if (func->static_call_tramp)
+-		return true;
++		return func->noinstr_allowed;
+ 
+ 	/*
+ 	 * The __ubsan_handle_*() calls are like WARN(), they only happen when
+[... 1 diff lines omitted ...]
+ 	return false;
+ }
+ 
++static char *static_call_name(struct symbol *func)
++{
++	return func->name + strlen("__SCT__");
++}
++
+ static int validate_call(struct objtool_file *file,
+ 			 struct instruction *insn,
+ 			 struct insn_state *state)
+ {
+-	if (state->noinstr && state->instr <= 0 &&
+-	    !noinstr_call_dest(file, insn, insn_call_dest(insn))) {
+-		WARN_INSN(insn, "call to %s() leaves .noinstr.text section", call_dest_name(file, insn));
+-		return 1;
++	if (state->noinstr && state->instr <= 0) {
++		struct symbol *dest = insn_call_dest(insn);
++
++		if (dest && dest->static_call_tramp) {
++			if (!dest->noinstr_allowed) {
++				WARN_INSN(insn, "%s: non-RO static call usage in noinstr",
++					  static_call_name(dest));
++			}
++
++		} else if (dest && !noinstr_call_allowed(file, insn, dest)) {
++			WARN_INSN(insn, "call to %s() leaves .noinstr.text section",
++				  call_dest_name(file, insn));
++			return 1;
++		}
+ 	}
+ 
+ 	if (state->uaccess && !func_uaccess_safe(insn_call_dest(insn))) {
+[... 1 diff lines omitted ...]
+ 	return 0;
+ }
+ 
++static int validate_static_key(struct instruction *insn, struct insn_state *state)
++{
++	if (state->noinstr && state->instr <= 0 && !insn->key->noinstr_allowed) {
++		WARN_INSN(insn, "%s: non-RO static key usage in noinstr",
++			  insn->key->name);
++		return 1;
++	}
++
++	return 0;
++}
++
+ static struct instruction *next_insn_to_validate(struct objtool_file *file,
+ 						 struct instruction *insn)
+ {
+[... 1 diff lines omitted ...]
+ 		if (handle_insn_ops(insn, next_insn, &state))
+ 			return 1;
+ 
++		if (insn->key)
++			validate_static_key(insn, &state);
++
+ 		switch (insn->type) {
+ 
+ 		case INSN_RETURN:
+[... 5 diff lines omitted ...]
+ 	struct symbol *sym;
+ 	struct stack_op *stack_ops;
+ 	struct cfi_state *cfi;
++	struct symbol *key;
+ };
+ 
+ static inline struct symbol *insn_func(struct instruction *insn)
+[... 5 diff lines omitted ...]
+ 	u8 embedded_insn     : 1;
+ 	u8 local_label       : 1;
+ 	u8 frame_pointer     : 1;
++	u8 noinstr_allowed   : 1;
+ 	struct list_head pv_target;
+ 	struct reloc *relocs;
+ };
+[... 5 diff lines omitted ...]
+ 	bool skip_alt;
+ 	bool jump_or_nop;
+ 	u8 key_addend;
++	struct symbol *key;
+ 
+ 	struct section *orig_sec;
+ 	unsigned long orig_off;
+[... 6 diff lines omitted ...]
+ 	if (entry->key) {
+ 		struct reloc *key_reloc;
++		struct symbol *key;
++		s64 key_addend;
+ 
+ 		key_reloc = find_reloc_by_dest(elf, sec, offset + entry->key);
+ 		if (!key_reloc) {
+-			WARN_FUNC("can't find key reloc",
+-				  sec, offset + entry->key);
++			WARN_FUNC("can't find key reloc", sec, offset + entry->key);
+ 			return -1;
+ 		}
+-		alt->key_addend = reloc_addend(key_reloc);
++
++		key = key_reloc->sym;
++		key_addend = reloc_addend(key_reloc);
++
++		if (key->type == STT_SECTION)
++			key = find_symbol_by_offset(key->sec, key_addend & ~3);
++
++		/* embedded keys not supported */
++		if (key) {
++			alt->key = key;
++			alt->key_addend = key_addend;
++		}
+ 	}
+ 
+ 	return 0;
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: [PATCH v4 22/30] context_tracking: Exit CT_STATE_IDLE upon irq/nmi entry
+Date: Tue, 14 Jan 2025 18:51:35 +0100
+Message-ID: <20250114175143.81438-23-vschneid@redhat.com>
+
+ct_nmi_{enter, exit}() only touches the RCU watching counter and doesn't
+modify the actual CT state part context_tracking.state. This means that
+upon receiving an IRQ when idle, the CT_STATE_IDLE->CT_STATE_KERNEL
+transition only happens in ct_idle_exit().
+
+One can note that ct_nmi_enter() can only ever be entered with the CT state
+as either CT_STATE_KERNEL or CT_STATE_IDLE, as an IRQ/NMI happenning in the
+CT_STATE_USER or CT_STATE_GUEST states will be routed down to ct_user_exit().
+
+Add/remove CT_STATE_IDLE from the context tracking state as needed in
+ct_nmi_{enter, exit}().
+
+Note that this leaves the following window where the CPU is executing code
+in kernelspace, but the context tracking state is CT_STATE_IDLE:
+
+  ~> IRQ
+  ct_nmi_enter()
+    state = state + CT_STATE_KERNEL - CT_STATE_IDLE
+
+  [...]
+
+  ct_nmi_exit()
+    state = state - CT_STATE_KERNEL + CT_STATE_IDLE
+
+  [...] /!\ CT_STATE_IDLE here while we're really in kernelspace! /!\
+
+  ct_cpuidle_exit()
+    state = state + CT_STATE_KERNEL - CT_STATE_IDLE
+
+Signed-off-by: Valentin Schneider <vschneid@redhat.com>
+---
+ kernel/context_tracking.c | 22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+[... 5 diff lines omitted ...]
+ 	instrumentation_end();
+ 
+ 	// RCU is watching here ...
+-	ct_kernel_exit_state(CT_RCU_WATCHING);
++	ct_kernel_exit_state(CT_RCU_WATCHING -
++			     CT_STATE_KERNEL +
++			     CT_STATE_IDLE);
+ 	// ... but is no longer watching here.
+ 
+ 	if (!in_nmi())
+[... 1 diff lines omitted ...]
+ {
+ 	long incby = 2;
+ 	struct context_tracking *ct = this_cpu_ptr(&context_tracking);
++	int curr_state;
+ 
+ 	/* Complain about underflow. */
+ 	WARN_ON_ONCE(ct_nmi_nesting() < 0);
+[... 1 diff lines omitted ...]
+ 	 * to be in the outermost NMI handler that interrupted an RCU-idle
+ 	 * period (observation due to Andy Lutomirski).
+ 	 */
+-	if (!rcu_is_watching_curr_cpu()) {
++	curr_state = raw_atomic_read(this_cpu_ptr(&context_tracking.state));
++	if (!(curr_state & CT_RCU_WATCHING)) {
+ 
+ 		if (!in_nmi())
+ 			rcu_task_enter();
+ 
++		/*
++		 * RCU isn't watching, so we're one of
++		 * CT_STATE_IDLE
++		 * CT_STATE_USER
++		 * CT_STATE_GUEST
++		 * guest/user entry is handled by ct_user_enter(), so this has
++		 * to be idle entry.
++		 */
++		WARN_ON_ONCE((curr_state & CT_STATE_MASK) != CT_STATE_IDLE);
++
+ 		// RCU is not watching here ...
+-		ct_kernel_enter_state(CT_RCU_WATCHING);
++		ct_kernel_enter_state(CT_RCU_WATCHING +
++				      CT_STATE_KERNEL -
++				      CT_STATE_IDLE);
+ 		// ... but is watching here.
+ 
+ 		instrumentation_begin();
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: [PATCH v4 24/30] context-tracking: Introduce work deferral infrastructure
+Date: Tue, 14 Jan 2025 18:51:37 +0100
+Message-ID: <20250114175143.81438-25-vschneid@redhat.com>
+
+smp_call_function() & friends have the unfortunate habit of sending IPIs to
+isolated, NOHZ_FULL, in-userspace CPUs, as they blindly target all online
+CPUs.
+
+Some callsites can be bent into doing the right, such as done by commit:
+
+  cc9e303c91f5 ("x86/cpu: Disable frequency requests via aperfmperf IPI for nohz_full CPUs")
+
+Unfortunately, not all SMP callbacks can be omitted in this
+fashion. However, some of them only affect execution in kernelspace, which
+means they don't have to be executed *immediately* if the target CPU is in
+userspace: stashing the callback and executing it upon the next kernel entry
+would suffice. x86 kernel instruction patching or kernel TLB invalidation
+are prime examples of it.
+
+Reduce the RCU dynticks counter width to free up some bits to be used as a
+deferred callback bitmask. Add some build-time checks to validate that
+setup.
+
+Presence of CT_STATE_KERNEL in the ct_state prevents queuing deferred work.
+
+Later commits introduce the bit:callback mappings.
+
+Link: https://lore.kernel.org/all/20210929151723.162004989@infradead.org/
+Signed-off-by: Nicolas Saenz Julienne <nsaenzju@redhat.com>
+Signed-off-by: Valentin Schneider <vschneid@redhat.com>
+---
+ arch/Kconfig                                 |  9 +++
+ arch/x86/Kconfig                             |  1 +
+ arch/x86/include/asm/context_tracking_work.h | 16 +++++
+ include/linux/context_tracking.h             | 21 +++++++
+ include/linux/context_tracking_state.h       | 30 ++++++---
+ include/linux/context_tracking_work.h        | 26 ++++++++
+ kernel/context_tracking.c                    | 66 +++++++++++++++++++-
+ kernel/time/Kconfig                          |  5 ++
+ 8 files changed, 162 insertions(+), 12 deletions(-)
+ create mode 100644 arch/x86/include/asm/context_tracking_work.h
+ create mode 100644 include/linux/context_tracking_work.h
+
+[... 6 diff lines omitted ...]
+ 	    called.
+ 
++config HAVE_CONTEXT_TRACKING_WORK
++	bool
++	help
++	  Architecture supports deferring work while not in kernel context.
++	  This is especially useful on setups with isolated CPUs that might
++	  want to avoid being interrupted to perform housekeeping tasks (for
++	  ex. TLB invalidation or icache invalidation). The housekeeping
++	  operations are performed upon re-entering the kernel.
++
+ config HAVE_TIF_NOHZ
+ 	bool
+ 	help
+[... 5 diff lines omitted ...]
+ 	select HAVE_CMPXCHG_LOCAL
+ 	select HAVE_CONTEXT_TRACKING_USER		if X86_64
+ 	select HAVE_CONTEXT_TRACKING_USER_OFFSTACK	if HAVE_CONTEXT_TRACKING_USER
++	select HAVE_CONTEXT_TRACKING_WORK		if X86_64
+ 	select HAVE_C_RECORDMCOUNT
+ 	select HAVE_OBJTOOL_MCOUNT		if HAVE_OBJTOOL
+ 	select HAVE_OBJTOOL_NOP_MCOUNT		if HAVE_OBJTOOL_MCOUNT
+[... 1 diff lines omitted ...]
+new file mode 100644
+index 0000000000000..5f3b2d0977235
+--- /dev/null
+[... 23 diff lines omitted ...]
+ #include <linux/sched.h>
+ #include <linux/vtime.h>
+ #include <linux/context_tracking_state.h>
++#include <linux/context_tracking_work.h>
+ #include <linux/instrumentation.h>
+ 
+ #include <asm/ptrace.h>
+[... 1 diff lines omitted ...]
+ 	return raw_atomic_add_return(incby, this_cpu_ptr(&context_tracking.state));
+ }
+ 
++#ifdef CONFIG_CONTEXT_TRACKING_WORK
++static __always_inline unsigned long ct_state_inc_clear_work(int incby)
++{
++	struct context_tracking *ct = this_cpu_ptr(&context_tracking);
++	unsigned long new, old, state;
++
++	state = arch_atomic_read(&ct->state);
++	do {
++		old = state;
++		new = old & ~CT_WORK_MASK;
++		new += incby;
++		state = arch_atomic_cmpxchg(&ct->state, old, new);
++	} while (old != state);
++
++	return new;
++}
++#else
++#define ct_state_inc_clear_work(x) ct_state_inc(x)
++#endif
++
+ static __always_inline bool warn_rcu_enter(void)
+ {
+ 	bool ret = false;
+[... 5 diff lines omitted ...]
+ #include <linux/percpu.h>
+ #include <linux/static_key.h>
+ #include <linux/context_tracking_irq.h>
++#include <linux/context_tracking_work.h>
+ 
+ /* Offset to allow distinguishing irq vs. task-based idle entry/exit. */
+ #define CT_NESTING_IRQ_NONIDLE	((LONG_MAX / 2) + 1)
+[... 1 diff lines omitted ...]
+ };
+ 
+ /*
+- * We cram two different things within the same atomic variable:
++ * We cram up to three different things within the same atomic variable:
+  *
+- *                     CT_RCU_WATCHING_START  CT_STATE_START
+- *                                |                |
+- *                                v                v
+- *     MSB [ RCU watching counter ][ context_state ] LSB
+- *         ^                       ^
+- *         |                       |
+- * CT_RCU_WATCHING_END        CT_STATE_END
++ *                     CT_RCU_WATCHING_START                  CT_STATE_START
++ *                                |         CT_WORK_START          |
++ *                                |               |                |
++ *                                v               v                v
++ *     MSB [ RCU watching counter ][ context work ][ context_state ] LSB
++ *         ^                       ^               ^
++ *         |                       |               |
++ *         |                  CT_WORK_END          |
++ * CT_RCU_WATCHING_END                        CT_STATE_END
+  *
++ * The [ context work ] region spans 0 bits if CONFIG_CONTEXT_WORK=n
+  * Bits are used from the LSB upwards, so unused bits (if any) will always be in
+  * upper bits of the variable.
+  */
+[... 1 diff lines omitted ...]
+ #define CT_STATE_START 0
+ #define CT_STATE_END   (CT_STATE_START + CT_STATE_WIDTH - 1)
+ 
+-#define CT_RCU_WATCHING_MAX_WIDTH (CT_SIZE - CT_STATE_WIDTH)
++#define CT_WORK_WIDTH (IS_ENABLED(CONFIG_CONTEXT_TRACKING_WORK) ? CT_WORK_MAX_OFFSET : 0)
++#define	CT_WORK_START (CT_STATE_END + 1)
++#define CT_WORK_END   (CT_WORK_START + CT_WORK_WIDTH - 1)
++
++#define CT_RCU_WATCHING_MAX_WIDTH (CT_SIZE - CT_WORK_WIDTH - CT_STATE_WIDTH)
+ #define CT_RCU_WATCHING_WIDTH     (IS_ENABLED(CONFIG_RCU_DYNTICKS_TORTURE) ? 2 : CT_RCU_WATCHING_MAX_WIDTH)
+-#define CT_RCU_WATCHING_START     (CT_STATE_END + 1)
++#define CT_RCU_WATCHING_START     (CT_WORK_END + 1)
+ #define CT_RCU_WATCHING_END       (CT_RCU_WATCHING_START + CT_RCU_WATCHING_WIDTH - 1)
+ #define CT_RCU_WATCHING           BIT(CT_RCU_WATCHING_START)
+ 
+ #define CT_STATE_MASK        GENMASK(CT_STATE_END,        CT_STATE_START)
++#define CT_WORK_MASK         GENMASK(CT_WORK_END,         CT_WORK_START)
+ #define CT_RCU_WATCHING_MASK GENMASK(CT_RCU_WATCHING_END, CT_RCU_WATCHING_START)
+ 
+ #define CT_UNUSED_WIDTH (CT_RCU_WATCHING_MAX_WIDTH - CT_RCU_WATCHING_WIDTH)
+ 
+ static_assert(CT_STATE_WIDTH        +
++	      CT_WORK_WIDTH         +
+ 	      CT_RCU_WATCHING_WIDTH +
+ 	      CT_UNUSED_WIDTH       ==
+ 	      CT_SIZE);
+[... 1 diff lines omitted ...]
+new file mode 100644
+index 0000000000000..c68245f8d77c5
+--- /dev/null
+[... 33 diff lines omitted ...]
+ #endif /* #ifdef CONFIG_TASKS_TRACE_RCU */
+ }
+ 
++#ifdef CONFIG_CONTEXT_TRACKING_WORK
++static noinstr void ct_work_flush(unsigned long seq)
++{
++	int bit;
++
++	seq = (seq & CT_WORK_MASK) >> CT_WORK_START;
++
++	/*
++	 * arch_context_tracking_work() must be noinstr, non-blocking,
++	 * and NMI safe.
++	 */
++	for_each_set_bit(bit, &seq, CT_WORK_MAX)
++		arch_context_tracking_work(BIT(bit));
++}
++
++/**
++ * ct_set_cpu_work - set work to be run at next kernel context entry
++ *
++ * If @cpu is not currently executing in kernelspace, it will execute the
++ * callback mapped to @work (see arch_context_tracking_work()) at its next
++ * transition to CT_KERNEL_STATE.
++ *
++ * If it is already in CT_KERNEL_STATE, this will be a no-op.
++ */
++bool ct_set_cpu_work(unsigned int cpu, enum ct_work work)
++{
++	struct context_tracking *ct = per_cpu_ptr(&context_tracking, cpu);
++	unsigned int old;
++	bool ret = false;
++
++	if (!ct->active)
++		return false;
++
++	preempt_disable();
++
++	old = atomic_read(&ct->state);
++
++	/*
++	 * We only want to set the work bit if the target CPU is not in
++	 * kernelspace, so we clear the KERNEL bit here and let the cmpxchg do
++	 * the check for us - the state could change between the atomic_read() and
++	 * the cmpxchg().
++	 */
++	old &= ~CT_STATE_KERNEL;
++	/*
++	 * Try setting the work until either
++	 * - the target CPU has entered kernelspace
++	 * - the work has been set
++	 */
++	do {
++		ret = atomic_try_cmpxchg(&ct->state, &old, old | (work << CT_WORK_START));
++	} while (!ret && ((old & CT_STATE_MASK) != CT_STATE_KERNEL));
++
++	preempt_enable();
++	return ret;
++}
++#else
++static __always_inline void ct_work_flush(unsigned long work) { }
++static __always_inline void ct_work_clear(struct context_tracking *ct) { }
++#endif
++
+ /*
+  * Record entry into an extended quiescent state.  This is only to be
+  * called when not already in an extended quiescent state, that is,
+[... 1 diff lines omitted ...]
+ 	 * next idle sojourn.
+ 	 */
+ 	rcu_task_trace_heavyweight_enter();  // Before CT state update!
+-	seq = ct_state_inc(offset);
++	seq = ct_state_inc_clear_work(offset);
+ 	// RCU is no longer watching.  Better be in extended quiescent state!
+ 	WARN_ON_ONCE(IS_ENABLED(CONFIG_RCU_EQS_DEBUG) && (seq & CT_RCU_WATCHING));
+ }
+[... 1 diff lines omitted ...]
+  */
+ static noinstr void ct_kernel_enter_state(int offset)
+ {
+-	int seq;
++	unsigned long seq;
+ 
+ 	/*
+ 	 * CPUs seeing atomic_add_return() must see prior idle sojourns,
+[... 1 diff lines omitted ...]
+ 	 * critical section.
+ 	 */
+ 	seq = ct_state_inc(offset);
++	ct_work_flush(seq);
+ 	// RCU is now watching.  Better not be in an extended quiescent state!
+ 	rcu_task_trace_heavyweight_exit();  // After CT state update!
+ 	WARN_ON_ONCE(IS_ENABLED(CONFIG_RCU_EQS_DEBUG) && !(seq & CT_RCU_WATCHING));
+[... 5 diff lines omitted ...]
+ 	  Say N otherwise, this option brings an overhead that you
+ 	  don't want in production.
+ 
++config CONTEXT_TRACKING_WORK
++	bool
++	depends on HAVE_CONTEXT_TRACKING_WORK && CONTEXT_TRACKING_USER
++	default y
++
+ config NO_HZ
+ 	bool "Old Idle dynticks config"
+ 	help
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: [PATCH v4 25/30] context_tracking,x86: Defer kernel text patching IPIs
+Date: Tue, 14 Jan 2025 18:51:38 +0100
+Message-ID: <20250114175143.81438-26-vschneid@redhat.com>
+
+text_poke_bp_batch() sends IPIs to all online CPUs to synchronize
+them vs the newly patched instruction. CPUs that are executing in userspace
+do not need this synchronization to happen immediately, and this is
+actually harmful interference for NOHZ_FULL CPUs.
+
+As the synchronization IPIs are sent using a blocking call, returning from
+text_poke_bp_batch() implies all CPUs will observe the patched
+instruction(s), and this should be preserved even if the IPI is deferred.
+In other words, to safely defer this synchronization, any kernel
+instruction leading to the execution of the deferred instruction
+sync (ct_work_flush()) must *not* be mutable (patchable) at runtime.
+
+This means we must pay attention to mutable instructions in the early entry
+code:
+- alternatives
+- static keys
+- static calls
+- all sorts of probes (kprobes/ftrace/bpf/???)
+
+The early entry code leading to ct_work_flush() is noinstr, which gets rid
+of the probes.
+
+Alternatives are safe, because it's boot-time patching (before SMP is
+even brought up) which is before any IPI deferral can happen.
+
+This leaves us with static keys and static calls.
+
+Any static key used in early entry code should be only forever-enabled at
+boot time, IOW __ro_after_init (pretty much like alternatives). Exceptions
+are explicitly marked as allowed in .noinstr and will always generate an
+IPI when flipped.
+
+The same applies to static calls - they should be only updated at boot
+time, or manually marked as an exception.
+
+Objtool is now able to point at static keys/calls that don't respect this,
+and all static keys/calls used in early entry code have now been verified
+as behaving appropriately.
+
+Leverage the new context_tracking infrastructure to defer sync_core() IPIs
+to a target CPU's next kernel entry.
+
+Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>
+Signed-off-by: Nicolas Saenz Julienne <nsaenzju@redhat.com>
+Signed-off-by: Valentin Schneider <vschneid@redhat.com>
+---
+ arch/x86/include/asm/context_tracking_work.h |  6 ++--
+ arch/x86/include/asm/text-patching.h         |  1 +
+ arch/x86/kernel/alternative.c                | 38 ++++++++++++++++----
+ arch/x86/kernel/kprobes/core.c               |  4 +--
+ arch/x86/kernel/kprobes/opt.c                |  4 +--
+ arch/x86/kernel/module.c                     |  2 +-
+ include/asm-generic/sections.h               | 15 ++++++++
+ include/linux/context_tracking_work.h        |  4 +--
+ 8 files changed, 59 insertions(+), 15 deletions(-)
+
+[... 5 diff lines omitted ...]
+ #ifndef _ASM_X86_CONTEXT_TRACKING_WORK_H
+ #define _ASM_X86_CONTEXT_TRACKING_WORK_H
+ 
++#include <asm/sync_core.h>
++
+ static __always_inline void arch_context_tracking_work(enum ct_work work)
+ {
+ 	switch (work) {
+-	case CT_WORK_n:
+-		// Do work...
++	case CT_WORK_SYNC:
++		sync_core();
+ 		break;
+ 	case CT_WORK_MAX:
+ 		WARN_ON_ONCE(true);
+[... 5 diff lines omitted ...]
+  */
+ extern void *text_poke(void *addr, const void *opcode, size_t len);
+ extern void text_poke_sync(void);
++extern void text_poke_sync_deferrable(void);
+ extern void *text_poke_kgdb(void *addr, const void *opcode, size_t len);
+ extern void *text_poke_copy(void *addr, const void *opcode, size_t len);
+ #define text_poke_copy text_poke_copy
+[... 5 diff lines omitted ...]
+ #include <linux/mmu_context.h>
+ #include <linux/bsearch.h>
+ #include <linux/sync_core.h>
++#include <linux/context_tracking.h>
+ #include <asm/text-patching.h>
+ #include <asm/alternative.h>
+ #include <asm/sections.h>
+[... 1 diff lines omitted ...]
+ 	sync_core();
+ }
+ 
++static bool do_sync_core_defer_cond(int cpu, void *info)
++{
++	return !ct_set_cpu_work(cpu, CT_WORK_SYNC);
++}
++
++static void __text_poke_sync(smp_cond_func_t cond_func)
++{
++	on_each_cpu_cond(cond_func, do_sync_core, NULL, 1);
++}
++
+ void text_poke_sync(void)
+ {
+-	on_each_cpu(do_sync_core, NULL, 1);
++	__text_poke_sync(NULL);
++}
++
++void text_poke_sync_deferrable(void)
++{
++	__text_poke_sync(do_sync_core_defer_cond);
+ }
+ 
+ /*
+[... 1 diff lines omitted ...]
+  */
+ static void text_poke_bp_batch(struct text_poke_loc *tp, unsigned int nr_entries)
+ {
++	smp_cond_func_t cond = do_sync_core_defer_cond;
+ 	unsigned char int3 = INT3_INSN_OPCODE;
+ 	unsigned int i;
+ 	int do_sync;
+[... 1 diff lines omitted ...]
+ 	 * First step: add a int3 trap to the address that will be patched.
+ 	 */
+ 	for (i = 0; i < nr_entries; i++) {
+-		tp[i].old = *(u8 *)text_poke_addr(&tp[i]);
+-		text_poke(text_poke_addr(&tp[i]), &int3, INT3_INSN_SIZE);
++		void *addr = text_poke_addr(&tp[i]);
++
++		/*
++		 * There's no safe way to defer IPIs for patching text in
++		 * .noinstr, record whether there is at least one such poke.
++		 */
++		if (is_kernel_noinstr_text((unsigned long)addr))
++			cond = NULL;
++
++		tp[i].old = *((u8 *)addr);
++		text_poke(addr, &int3, INT3_INSN_SIZE);
+ 	}
+ 
+-	text_poke_sync();
++	__text_poke_sync(cond);
+ 
+ 	/*
+ 	 * Second step: update all but the first byte of the patched range.
+[... 1 diff lines omitted ...]
+ 		 * not necessary and we'd be safe even without it. But
+ 		 * better safe than sorry (plus there's not only Intel).
+ 		 */
+-		text_poke_sync();
++		__text_poke_sync(cond);
+ 	}
+ 
+ 	/*
+[... 1 diff lines omitted ...]
+ 	}
+ 
+ 	if (do_sync)
+-		text_poke_sync();
++		__text_poke_sync(cond);
+ 
+ 	/*
+ 	 * Remove and wait for refs to be zero.
+[... 5 diff lines omitted ...]
+ 	u8 int3 = INT3_INSN_OPCODE;
+ 
+ 	text_poke(p->addr, &int3, 1);
+-	text_poke_sync();
++	text_poke_sync_deferrable();
+ 	perf_event_text_poke(p->addr, &p->opcode, 1, &int3, 1);
+ }
+ 
+[... 2 diff lines omitted ...]
+ 	perf_event_text_poke(p->addr, &int3, 1, &p->opcode, 1);
+ 	text_poke(p->addr, &p->opcode, 1);
+-	text_poke_sync();
++	text_poke_sync_deferrable();
+ }
+ 
+ void arch_remove_kprobe(struct kprobe *p)
+[... 5 diff lines omitted ...]
+ 	       JMP32_INSN_SIZE - INT3_INSN_SIZE);
+ 
+ 	text_poke(addr, new, INT3_INSN_SIZE);
+-	text_poke_sync();
++	text_poke_sync_deferrable();
+ 	text_poke(addr + INT3_INSN_SIZE,
+ 		  new + INT3_INSN_SIZE,
+ 		  JMP32_INSN_SIZE - INT3_INSN_SIZE);
+-	text_poke_sync();
++	text_poke_sync_deferrable();
+ 
+ 	perf_event_text_poke(op->kp.addr, old, JMP32_INSN_SIZE, new, JMP32_INSN_SIZE);
+ }
+[... 5 diff lines omitted ...]
+ 				   write, apply);
+ 
+ 	if (!early) {
+-		text_poke_sync();
++		text_poke_sync_deferrable();
+ 		mutex_unlock(&text_mutex);
+ 	}
+ 
+[... 5 diff lines omitted ...]
+ 	       addr < (unsigned long)_einittext;
+ }
+ 
++
++/**
++ * is_kernel_noinstr_text - checks if the pointer address is located in the
++ *                    .noinstr section
++ *
++ * @addr: address to check
++ *
++ * Returns: true if the address is located in .noinstr, false otherwise.
++ */
++static inline bool is_kernel_noinstr_text(unsigned long addr)
++{
++	return addr >= (unsigned long)__noinstr_text_start &&
++	       addr < (unsigned long)__noinstr_text_end;
++}
++
+ /**
+  * __is_kernel_text - checks if the pointer address is located in the
+  *                    .text section
+[... 5 diff lines omitted ...]
+ #include <linux/bitops.h>
+ 
+ enum {
+-	CT_WORK_n_OFFSET,
++	CT_WORK_SYNC,
+ 	CT_WORK_MAX_OFFSET
+ };
+ 
+ enum ct_work {
+-	CT_WORK_n        = BIT(CT_WORK_n_OFFSET),
++	CT_WORK_SYNC     = BIT(CT_WORK_SYNC_OFFSET),
+ 	CT_WORK_MAX      = BIT(CT_WORK_MAX_OFFSET)
+ };
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Tue, 14 Jan 2025 18:51:42 +0100
+Message-ID: <20250114175143.81438-30-vschneid@redhat.com>
+
+vunmap()'s issued from housekeeping CPUs are a relatively common source of
+interference for isolated NOHZ_FULL CPUs, as they are hit by the
+flush_tlb_kernel_range() IPIs.
+
+Given that CPUs executing in userspace do not access data in the vmalloc
+range, these IPIs could be deferred until their next kernel entry.
+
+Deferral vs early entry danger zone
+===================================
+
+This requires a guarantee that nothing in the vmalloc range can be vunmap'd
+and then accessed in early entry code.
+
+Vmalloc uses are, as reported by vmallocinfo:
+
+  $ cat /proc/vmallocinfo | awk '{ print $3 }' | sort | uniq
+  __pci_enable_msix_range+0x32b/0x560
+  acpi_os_map_iomem+0x22d/0x250
+  bpf_prog_alloc_no_stats+0x34/0x140
+  fork_idle+0x79/0x120
+  gen_pool_add_owner+0x3e/0xb0          ?
+  hpet_enable+0xbf/0x470
+  irq_init_percpu_irqstack+0x129/0x160
+  kernel_clone+0xab/0x3b0
+  memremap+0x164/0x330
+  n_tty_open+0x18/0xa0
+  pcpu_create_chunk+0x4e/0x1b0
+  pcpu_create_chunk+0x75/0x1b0
+  pcpu_get_vm_areas+0x0/0x1100
+  unpurged
+  vp_modern_map_capability+0x140/0x270
+  zisofs_init+0x16/0x30
+
+I've categorized these as:
+
+a) Device or percpu mappings
+
+   For these to be unmapped, the device (or CPU) has to be removed and an
+   eventual IRQ freed. Even if the IRQ isn't freed, context tracking entry
+   happens before handling the IRQ itself, per irqentry_enter() usage.
+
+   __pci_enable_msix_range()
+   acpi_os_map_iomem()
+   irq_init_percpu_irqstack() (not even unmapped when CPU is hot-unplugged!)
+   memremap()
+   n_tty_open()
+   pcpu_create_chunk()
+   pcpu_get_vm_areas()
+   vp_modern_map_capability()
+
+b) CONFIG_VMAP_STACK
+
+  fork_idle() & kernel_clone()
+
+  vmalloc'd kernel stacks are AFAICT a safe example, as a task running in
+  userspace needs to enter kernelspace to execute do_exit() before its
+  stack can be vfree'd.
+
+c) Non-issues
+
+  bpf_prog_alloc_no_stats() - early entry is noinstr, no BPF!
+  hpet_enable() - hpet_clear_mapping() is only called if __init function
+		  fails, no runtime worries
+  zisofs_init () - used for zisofs block decompression, that's way past
+		   context tracking entry
+
+d) I'm not sure, have a look?
+
+  gen_pool_add_owner() - AIUI this is mainly for PCI / DMA stuff, which
+			 again I wouldn't expect to be accessed before
+			 context tracking entry.
+
+Changes
+======
+
+Blindly deferring any and all flush of the kernel mappings is a risky move,
+so introduce a variant of flush_tlb_kernel_range() that explicitly allows
+deferral. Use it for vunmap flushes.
+
+Note that while flush_tlb_kernel_range() may end up issuing a full
+flush (including user mappings), this only happens when reaching a
+invalidation range threshold where it is cheaper to do a full flush than to
+individually invalidate each page in the range via INVLPG. IOW, it doesn't
+*require* invalidating user mappings, and thus remains safe to defer until
+a later kernel entry.
+
+Signed-off-by: Valentin Schneider <vschneid@redhat.com>
+---
+ arch/x86/include/asm/context_tracking_work.h |  4 +++
+ arch/x86/include/asm/tlbflush.h              |  1 +
+ arch/x86/mm/tlb.c                            | 23 +++++++++++--
+ include/linux/context_tracking_work.h        |  4 ++-
+ mm/vmalloc.c                                 | 35 +++++++++++++++++---
+ 5 files changed, 58 insertions(+), 9 deletions(-)
+
+[... 5 diff lines omitted ...]
+ #define _ASM_X86_CONTEXT_TRACKING_WORK_H
+ 
+ #include <asm/sync_core.h>
++#include <asm/tlbflush.h>
+ 
+ static __always_inline void arch_context_tracking_work(enum ct_work work)
+ {
+[... 1 diff lines omitted ...]
+ 	case CT_WORK_SYNC:
+ 		sync_core();
+ 		break;
++	case CT_WORK_TLBI:
++		__flush_tlb_all();
++		break;
+ 	case CT_WORK_MAX:
+ 		WARN_ON_ONCE(true);
+ 	}
+[... 5 diff lines omitted ...]
+ 				unsigned long end, unsigned int stride_shift,
+ 				bool freed_tables);
+ extern void flush_tlb_kernel_range(unsigned long start, unsigned long end);
++extern void flush_tlb_kernel_range_deferrable(unsigned long start, unsigned long end);
+ 
+ static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long a)
+ {
+[... 5 diff lines omitted ...]
+ #include <linux/task_work.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/mmu_context.h>
++#include <linux/context_tracking.h>
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/mmu_context.h>
+[... 1 diff lines omitted ...]
+ 	__flush_tlb_all();
+ }
+ 
++static bool do_kernel_flush_defer_cond(int cpu, void *info)
++{
++	return !ct_set_cpu_work(cpu, CT_WORK_TLBI);
++}
++
+ void flush_tlb_all(void)
+ {
+ 	count_vm_tlb_event(NR_TLB_REMOTE_FLUSH);
+[... 1 diff lines omitted ...]
+ 		flush_tlb_one_kernel(addr);
+ }
+ 
+-void flush_tlb_kernel_range(unsigned long start, unsigned long end)
++static inline void
++__flush_tlb_kernel_range(smp_cond_func_t cond_func, unsigned long start, unsigned long end)
+ {
+ 	/* Balance as user space task's flush, a bit conservative */
+ 	if (end == TLB_FLUSH_ALL ||
+ 	    (end - start) > tlb_single_page_flush_ceiling << PAGE_SHIFT) {
+-		on_each_cpu(do_flush_tlb_all, NULL, 1);
++		on_each_cpu_cond(cond_func, do_flush_tlb_all, NULL, 1);
+ 	} else {
+ 		struct flush_tlb_info *info;
+ 
+[... 1 diff lines omitted ...]
+ 		info = get_flush_tlb_info(NULL, start, end, 0, false,
+ 					  TLB_GENERATION_INVALID);
+ 
+-		on_each_cpu(do_kernel_range_flush, info, 1);
++		on_each_cpu_cond(cond_func, do_kernel_range_flush, info, 1);
+ 
+ 		put_flush_tlb_info();
+ 		preempt_enable();
+ 	}
+ }
+ 
++void flush_tlb_kernel_range(unsigned long start, unsigned long end)
++{
++	__flush_tlb_kernel_range(NULL, start, end);
++}
++
++void flush_tlb_kernel_range_deferrable(unsigned long start, unsigned long end)
++{
++	__flush_tlb_kernel_range(do_kernel_flush_defer_cond, start, end);
++}
++
+ /*
+  * This can be used from process context to figure out what the value of
+  * CR3 is without needing to do a (slow) __read_cr3().
+[... 5 diff lines omitted ...]
+ #include <linux/bitops.h>
+ 
+ enum {
+-	CT_WORK_SYNC,
++	CT_WORK_SYNC_OFFSET,
++	CT_WORK_TLBI_OFFSET,
+ 	CT_WORK_MAX_OFFSET
+ };
+ 
+ enum ct_work {
+ 	CT_WORK_SYNC     = BIT(CT_WORK_SYNC_OFFSET),
++	CT_WORK_TLBI     = BIT(CT_WORK_TLBI_OFFSET),
+ 	CT_WORK_MAX      = BIT(CT_WORK_MAX_OFFSET)
+ };
+ 
+[... 5 diff lines omitted ...]
+ 	__vunmap_range_noflush(start, end);
+ }
+ 
++#ifdef CONFIG_CONTEXT_TRACKING_WORK
++/*
++ * !!! BIG FAT WARNING !!!
++ *
++ * The CPU is free to cache any part of the paging hierarchy it wants at any
++ * time. It's also free to set accessed and dirty bits at any time, even for
++ * instructions that may never execute architecturally.
++ *
++ * This means that deferring a TLB flush affecting freed page-table-pages (IOW,
++ * keeping them in a CPU's paging hierarchy cache) is akin to dancing in a
++ * minefield.
++ *
++ * This isn't a problem for deferral of TLB flushes in vmalloc, because
++ * page-table-pages used for vmap() mappings are never freed - see how
++ * __vunmap_range_noflush() walks the whole mapping but only clears the leaf PTEs.
++ * If this ever changes, TLB flush deferral will cause misery.
++ */
++void __weak flush_tlb_kernel_range_deferrable(unsigned long start, unsigned long end)
++{
++	flush_tlb_kernel_range(start, end);
++}
++#else
++#define flush_tlb_kernel_range_deferrable(start, end) flush_tlb_kernel_range(start, end)
++#endif
++
+ /**
+  * vunmap_range - unmap kernel virtual addresses
+  * @addr: start of the VM area to unmap
+[... 1 diff lines omitted ...]
+ {
+ 	flush_cache_vunmap(addr, end);
+ 	vunmap_range_noflush(addr, end);
+-	flush_tlb_kernel_range(addr, end);
++	flush_tlb_kernel_range_deferrable(addr, end);
+ }
+ 
+ static int vmap_pages_pte_range(pmd_t *pmd, unsigned long addr,
+[... 2 diff lines omitted ...]
+ 	nr_purge_nodes = cpumask_weight(&purge_nodes);
+ 	if (nr_purge_nodes > 0) {
+-		flush_tlb_kernel_range(start, end);
++		flush_tlb_kernel_range_deferrable(start, end);
+ 
+ 		/* One extra worker is per a lazy_max_pages() full set minus one. */
+ 		nr_purge_helpers = atomic_long_read(&vmap_lazy_nr) / lazy_max_pages();
+[... 1 diff lines omitted ...]
+ 	flush_cache_vunmap(va->va_start, va->va_end);
+ 	vunmap_range_noflush(va->va_start, va->va_end);
+ 	if (debug_pagealloc_enabled_static())
+-		flush_tlb_kernel_range(va->va_start, va->va_end);
++		flush_tlb_kernel_range_deferrable(va->va_start, va->va_end);
+ 
+ 	free_vmap_area_noflush(va);
+ }
+[... 1 diff lines omitted ...]
+ 	vunmap_range_noflush(addr, addr + size);
+ 
+ 	if (debug_pagealloc_enabled_static())
+-		flush_tlb_kernel_range(addr, addr + size);
++		flush_tlb_kernel_range_deferrable(addr, addr + size);
+ 
+ 	spin_lock(&vb->lock);
+ 
+[... 1 diff lines omitted ...]
+ 	free_purged_blocks(&purge_list);
+ 
+ 	if (!__purge_vmap_area_lazy(start, end, false) && flush)
+-		flush_tlb_kernel_range(start, end);
++		flush_tlb_kernel_range_deferrable(start, end);
+ 	mutex_unlock(&vmap_purge_lock);
+ }
+<!-- horizontal-rule -->
+
+From: Sean Christopherson <seanjc@google.com>
+Subject: Re: [PATCH v4 25/30] context_tracking,x86: Defer kernel text patching IPIs
+Date: Tue, 14 Jan 2025 13:13:57 -0800
+Message-ID: <Z4bTlZkqihaAyGb4@google.com>
+
+On Tue, Jan 14, 2025, Valentin Schneider wrote:
+> text_poke_bp_batch() sends IPIs to all online CPUs to synchronize
+> them vs the newly patched instruction. CPUs that are executing in userspace
+> do not need this synchronization to happen immediately, and this is
+> actually harmful interference for NOHZ_FULL CPUs.
+
+...
+
+> This leaves us with static keys and static calls.
+
+...
+
+> @@ -2317,11 +2334,20 @@ static void text_poke_bp_batch(struct text_poke_loc *tp, unsigned int nr_entries
+>  	 * First step: add a int3 trap to the address that will be patched.
+>  	 */
+>  	for (i = 0; i < nr_entries; i++) {
+> -		tp[i].old = *(u8 *)text_poke_addr(&tp[i]);
+> -		text_poke(text_poke_addr(&tp[i]), &int3, INT3_INSN_SIZE);
+> +		void *addr = text_poke_addr(&tp[i]);
+> +
+> +		/*
+> +		 * There's no safe way to defer IPIs for patching text in
+> +		 * .noinstr, record whether there is at least one such poke.
+> +		 */
+> +		if (is_kernel_noinstr_text((unsigned long)addr))
+> +			cond = NULL;
+
+Maybe pre-check "cond", especially if multiple ranges need to be checked?  I.e.
+
+		if (cond && is_kernel_noinstr_text(...))
+> +
+> +		tp[i].old = *((u8 *)addr);
+> +		text_poke(addr, &int3, INT3_INSN_SIZE);
+>  	}
+>  
+> -	text_poke_sync();
+> +	__text_poke_sync(cond);
+>  
+>  	/*
+>  	 * Second step: update all but the first byte of the patched range.
+
+...
+
+> +/**
+> + * is_kernel_noinstr_text - checks if the pointer address is located in the
+> + *                    .noinstr section
+> + *
+> + * @addr: address to check
+> + *
+> + * Returns: true if the address is located in .noinstr, false otherwise.
+> + */
+> +static inline bool is_kernel_noinstr_text(unsigned long addr)
+> +{
+> +	return addr >= (unsigned long)__noinstr_text_start &&
+> +	       addr < (unsigned long)__noinstr_text_end;
+> +}
+
+This doesn't do the right thing for modules, which matters because KVM can be
+built as a module on x86, and because context tracking understands transitions
+to GUEST mode, i.e. CPUs that are running in a KVM guest will be treated as not
+being in the kernel, and thus will have IPIs deferred.  If KVM uses a static key
+or branch between guest_state_enter_irqoff() and guest_state_exit_irqoff(), the
+patching code won't wait for CPUs to exit guest mode, i.e. KVM could theoretically
+use the wrong static path.
+
+I don't expect this to ever cause problems in practice, because patching code in
+KVM's VM-Enter/VM-Exit path that has *functional* implications, while CPUs are
+actively running guest code, would be all kinds of crazy.  But I do think we
+should plug the hole.
+
+If this issue is unique to KVM, i.e. is not a generic problem for all modules (I
+assume module code generally isn't allowed in the entry path, even via NMI?), one
+idea would be to let KVM register its noinstr section for text poking.
+<!-- horizontal-rule -->
+
+From: Dave Hansen <dave.hansen@intel.com>
+Subject: Re: [PATCH v4 26/30] x86,tlb: Make __flush_tlb_global() noinstr-compliant
+Date: Tue, 14 Jan 2025 13:45:39 -0800
+Message-ID: <52311c3d-83cf-4dc4-bbcb-5fbca8eb249c@intel.com>
+
+On 1/14/25 09:51, Valentin Schneider wrote:
+> +	cr4 = this_cpu_read(cpu_tlbstate.cr4);
+> +	asm volatile("mov %0,%%cr4": : "r" (cr4 ^ X86_CR4_PGE) : "memory");
+> +	asm volatile("mov %0,%%cr4": : "r" (cr4) : "memory");
+> +	/*
+> +	 * In lieu of not having the pinning crap, hard fail if CR4 doesn't
+> +	 * match the expected value. This ensures that anybody doing dodgy gets
+> +	 * the fallthrough check.
+> +	 */
+> +	BUG_ON(cr4 != this_cpu_read(cpu_tlbstate.cr4));
+
+Let's say someone managed to write to cpu_tlbstate.cr4 where they
+cleared one of the pinned bits.
+
+Before this patch, CR4 pinning would WARN_ONCE() about it pretty quickly
+and also reset the cleared bits.
+
+After this patch, the first native_flush_tlb_global() can clear pinned
+bits, at least until native_write_cr4() gets called the next time. That
+seems like it'll undermine CR4 pinning at least somewhat.
+
+What keeps native_write_cr4() from being noinstr-compliant now? Is it
+just the WARN_ONCE()?
+
+If so, I'd kinda rather have a native_write_cr4_nowarn() that's
+noinstr-compliant but retains all the other CR4 pinning behavior. Would
+something like the attached patch be _worse_?
+<!-- horizontal-rule -->
+
+From: Sean Christopherson <seanjc@google.com>
+Subject: Re: [PATCH v4 25/30] context_tracking,x86: Defer kernel text patching IPIs
+Date: Tue, 14 Jan 2025 13:48:48 -0800
+Message-ID: <Z4bbwE8yfg349gBx@google.com>
+
+On Tue, Jan 14, 2025, Sean Christopherson wrote:
+> On Tue, Jan 14, 2025, Valentin Schneider wrote:
+> > +/**
+> > + * is_kernel_noinstr_text - checks if the pointer address is located in the
+> > + *                    .noinstr section
+> > + *
+> > + * @addr: address to check
+> > + *
+> > + * Returns: true if the address is located in .noinstr, false otherwise.
+> > + */
+> > +static inline bool is_kernel_noinstr_text(unsigned long addr)
+> > +{
+> > +	return addr >= (unsigned long)__noinstr_text_start &&
+> > +	       addr < (unsigned long)__noinstr_text_end;
+> > +}
+> 
+> This doesn't do the right thing for modules, which matters because KVM can be
+> built as a module on x86, and because context tracking understands transitions
+> to GUEST mode, i.e. CPUs that are running in a KVM guest will be treated as not
+> being in the kernel, and thus will have IPIs deferred.  If KVM uses a static key
+> or branch between guest_state_enter_irqoff() and guest_state_exit_irqoff(), the
+> patching code won't wait for CPUs to exit guest mode, i.e. KVM could theoretically
+> use the wrong static path.
+> 
+> I don't expect this to ever cause problems in practice, because patching code in
+> KVM's VM-Enter/VM-Exit path that has *functional* implications, while CPUs are
+> actively running guest code, would be all kinds of crazy.  But I do think we
+> should plug the hole.
+> 
+> If this issue is unique to KVM, i.e. is not a generic problem for all modules (I
+> assume module code generally isn't allowed in the entry path, even via NMI?), one
+> idea would be to let KVM register its noinstr section for text poking.
+
+Another idea would be to track which keys/branches are tagged noinstr, i.e. generate
+the information at compile time instead of doing lookups at runtime.  The biggest
+downside I can think of is that it would require plumbing in the information to
+text_poke_bp_batch().
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 25/30] context_tracking,x86: Defer kernel text patching IPIs
+Date: Fri, 17 Jan 2025 10:47:49 +0100
+Message-ID: <xhsmhed11hiuy.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 14/01/25 13:13, Sean Christopherson wrote:
+> On Tue, Jan 14, 2025, Valentin Schneider wrote:
+>> text_poke_bp_batch() sends IPIs to all online CPUs to synchronize
+>> them vs the newly patched instruction. CPUs that are executing in userspace
+>> do not need this synchronization to happen immediately, and this is
+>> actually harmful interference for NOHZ_FULL CPUs.
+>
+> ...
+>
+>> This leaves us with static keys and static calls.
+>
+> ...
+>
+>> @@ -2317,11 +2334,20 @@ static void text_poke_bp_batch(struct text_poke_loc *tp, unsigned int nr_entries
+>>       * First step: add a int3 trap to the address that will be patched.
+>>       */
+>>      for (i = 0; i < nr_entries; i++) {
+>> -		tp[i].old = *(u8 *)text_poke_addr(&tp[i]);
+>> -		text_poke(text_poke_addr(&tp[i]), &int3, INT3_INSN_SIZE);
+>> +		void *addr = text_poke_addr(&tp[i]);
+>> +
+>> +		/*
+>> +		 * There's no safe way to defer IPIs for patching text in
+>> +		 * .noinstr, record whether there is at least one such poke.
+>> +		 */
+>> +		if (is_kernel_noinstr_text((unsigned long)addr))
+>> +			cond = NULL;
+>
+> Maybe pre-check "cond", especially if multiple ranges need to be checked?  I.e.
+>
+>               if (cond && is_kernel_noinstr_text(...))
+>> +
+>> +		tp[i].old = *((u8 *)addr);
+>> +		text_poke(addr, &int3, INT3_INSN_SIZE);
+>>      }
+>>
+>> -	text_poke_sync();
+>> +	__text_poke_sync(cond);
+>>
+>>      /*
+>>       * Second step: update all but the first byte of the patched range.
+>
+> ...
+>
+>> +/**
+>> + * is_kernel_noinstr_text - checks if the pointer address is located in the
+>> + *                    .noinstr section
+>> + *
+>> + * @addr: address to check
+>> + *
+>> + * Returns: true if the address is located in .noinstr, false otherwise.
+>> + */
+>> +static inline bool is_kernel_noinstr_text(unsigned long addr)
+>> +{
+>> +	return addr >= (unsigned long)__noinstr_text_start &&
+>> +	       addr < (unsigned long)__noinstr_text_end;
+>> +}
+>
+> This doesn't do the right thing for modules, which matters because KVM can be
+> built as a module on x86, and because context tracking understands transitions
+> to GUEST mode, i.e. CPUs that are running in a KVM guest will be treated as not
+> being in the kernel, and thus will have IPIs deferred.  If KVM uses a static key
+> or branch between guest_state_enter_irqoff() and guest_state_exit_irqoff(), the
+> patching code won't wait for CPUs to exit guest mode, i.e. KVM could theoretically
+> use the wrong static path.
+>
+
+AFAICT guest_state_{enter,exit}_irqoff() are only used in noinstr functions
+and thus such a static key usage should at the very least be caught and
+warned about by objtool - when this isn't built as a module.
+
+I never really thought about noinstr sections for modules; I can get
+objtool to warn about a non-noinstr allowed key being used in
+e.g. vmx_vcpu_enter_exit() just by feeding it the vmx.o:
+
+arch/x86/kvm/vmx/vmx.o: warning: objtool: vmx_vcpu_enter_exit.isra.0+0x0: dummykey: non-RO static key usage in noinstr
+
+...but that requires removing a lot of code first because objtool stops
+earlier in its noinstr checks as it hits functions it doesn't have full
+information on, e.g.
+
+arch/x86/kvm/vmx/vmx.o: warning: objtool: vmx_vcpu_enter_exit+0x21c: call to __ct_user_enter() leaves .noinstr.text section
+
+__ct_user_enter() *is* noinstr, but you don't get that from just the header prototype.
+
+> I don't expect this to ever cause problems in practice, because patching code in
+> KVM's VM-Enter/VM-Exit path that has *functional* implications, while CPUs are
+> actively running guest code, would be all kinds of crazy.  But I do think we
+> should plug the hole.
+>
+> If this issue is unique to KVM, i.e. is not a generic problem for all modules (I
+> assume module code generally isn't allowed in the entry path, even via NMI?), one
+> idea would be to let KVM register its noinstr section for text poking.
+<!-- horizontal-rule -->
+
+From: Jann Horn <jannh@google.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Fri, 17 Jan 2025 16:52:19 +0100
+Message-ID: <CAG48ez3H8OVP1GxBLdmFgusvT1gQhwu2SiXbgi8T9uuCYVK52w@mail.gmail.com>
+
+On Fri, Jan 17, 2025 at 4:25 PM Valentin Schneider <vschneid@redhat.com> wrote:
+> On 14/01/25 19:16, Jann Horn wrote:
+> > On Tue, Jan 14, 2025 at 6:51 PM Valentin Schneider <vschneid@redhat.com> wrote:
+> >> vunmap()'s issued from housekeeping CPUs are a relatively common source of
+> >> interference for isolated NOHZ_FULL CPUs, as they are hit by the
+> >> flush_tlb_kernel_range() IPIs.
+> >>
+> >> Given that CPUs executing in userspace do not access data in the vmalloc
+> >> range, these IPIs could be deferred until their next kernel entry.
+> >>
+> >> Deferral vs early entry danger zone
+> >> ===================================
+> >>
+> >> This requires a guarantee that nothing in the vmalloc range can be vunmap'd
+> >> and then accessed in early entry code.
+> >
+> > In other words, it needs a guarantee that no vmalloc allocations that
+> > have been created in the vmalloc region while the CPU was idle can
+> > then be accessed during early entry, right?
+>
+> I'm not sure if that would be a problem (not an mm expert, please do
+> correct me) - looking at vmap_pages_range(), flush_cache_vmap() isn't
+> deferred anyway.
+
+flush_cache_vmap() is about stuff like flushing data caches on
+architectures with virtually indexed caches; that doesn't do TLB
+maintenance. When you look for its definition on x86 or arm64, you'll
+see that they use the generic implementation which is simply an empty
+inline function.
+
+> So after vmapping something, I wouldn't expect isolated CPUs to have
+> invalid TLB entries for the newly vmapped page.
+>
+> However, upon vunmap'ing something, the TLB flush is deferred, and thus
+> stale TLB entries can and will remain on isolated CPUs, up until they
+> execute the deferred flush themselves (IOW for the entire duration of the
+> "danger zone").
+>
+> Does that make sense?
+
+The design idea wrt TLB flushes in the vmap code is that you don't do
+TLB flushes when you unmap stuff or when you map stuff, because doing
+TLB flushes across the entire system on every vmap/vunmap would be a
+bit costly; instead you just do batched TLB flushes in between, in
+__purge_vmap_area_lazy().
+
+In other words, the basic idea is that you can keep calling vmap() and
+vunmap() a bunch of times without ever doing TLB flushes until you run
+out of virtual memory in the vmap region; then you do one big TLB
+flush, and afterwards you can reuse the free virtual address space for
+new allocations again.
+
+So if you "defer" that batched TLB flush for CPUs that are not
+currently running in the kernel, I think the consequence is that those
+CPUs may end up with incoherent TLB state after a reallocation of the
+virtual address space.
+
+Actually, I think this would mean that your optimization is disallowed
+at least on arm64 - I'm not sure about the exact wording, but arm64
+has a "break before make" rule that forbids conflicting writable
+address translations or something like that.
+
+(I said "until you run out of virtual memory in the vmap region", but
+that's not actually true - see the comment above lazy_max_pages() for
+an explanation of the actual heuristic. You might be able to tune that
+a bit if you'd be significantly happier with less frequent
+interruptions, or something along those lines.)
+<!-- horizontal-rule -->
+
+From: Sean Christopherson <seanjc@google.com>
+Subject: Re: [PATCH v4 25/30] context_tracking,x86: Defer kernel text patching IPIs
+Date: Fri, 17 Jan 2025 09:15:27 -0800
+Message-ID: <Z4qQL89GZ_gk0vpu@google.com>
+
+On Fri, Jan 17, 2025, Valentin Schneider wrote:
+> On 14/01/25 13:13, Sean Christopherson wrote:
+> > On Tue, Jan 14, 2025, Valentin Schneider wrote:
+> >> +/**
+> >> + * is_kernel_noinstr_text - checks if the pointer address is located in the
+> >> + *                    .noinstr section
+> >> + *
+> >> + * @addr: address to check
+> >> + *
+> >> + * Returns: true if the address is located in .noinstr, false otherwise.
+> >> + */
+> >> +static inline bool is_kernel_noinstr_text(unsigned long addr)
+> >> +{
+> >> +	return addr >= (unsigned long)__noinstr_text_start &&
+> >> +	       addr < (unsigned long)__noinstr_text_end;
+> >> +}
+> >
+> > This doesn't do the right thing for modules, which matters because KVM can be
+> > built as a module on x86, and because context tracking understands transitions
+> > to GUEST mode, i.e. CPUs that are running in a KVM guest will be treated as not
+> > being in the kernel, and thus will have IPIs deferred.  If KVM uses a static key
+> > or branch between guest_state_enter_irqoff() and guest_state_exit_irqoff(), the
+> > patching code won't wait for CPUs to exit guest mode, i.e. KVM could theoretically
+> > use the wrong static path.
+> 
+> AFAICT guest_state_{enter,exit}_irqoff() are only used in noinstr functions
+> and thus such a static key usage should at the very least be caught and
+> warned about by objtool - when this isn't built as a module.
+
+That doesn't magically do the right thing though.  If KVM is built as a module,
+is_kernel_noinstr_text() will get false negatives even for static keys/branches
+that are annotaed as NOINSTR.
+<!-- horizontal-rule -->
+
+From: Frederic Weisbecker <frederic@kernel.org>
+Subject: Re: [PATCH v4 22/30] context_tracking: Exit CT_STATE_IDLE upon irq/nmi entry
+Date: Wed, 22 Jan 2025 01:22:12 +0100
+Message-ID: <Z5A6NPqVGoZ32YsN@pavilion.home>
+
+Le Tue, Jan 14, 2025 at 06:51:35PM +0100, Valentin Schneider a écrit :
+> ct_nmi_{enter, exit}() only touches the RCU watching counter and doesn't
+> modify the actual CT state part context_tracking.state. This means that
+> upon receiving an IRQ when idle, the CT_STATE_IDLE->CT_STATE_KERNEL
+> transition only happens in ct_idle_exit().
+> 
+> One can note that ct_nmi_enter() can only ever be entered with the CT state
+> as either CT_STATE_KERNEL or CT_STATE_IDLE, as an IRQ/NMI happenning in the
+> CT_STATE_USER or CT_STATE_GUEST states will be routed down to ct_user_exit().
+
+Are you sure? An NMI can fire between guest_state_enter_irqoff() and
+__svm_vcpu_run(). And NMIs interrupting userspace don't call
+enter_from_user_mode(). In fact they don't call irqentry_enter_from_user_mode()
+like regular IRQs but irqentry_nmi_enter() instead. Well that's for archs
+implementing common entry code, I can't speak for the others.
+
+Unifying the behaviour between user and idle such that the IRQs/NMIs exit the
+CT_STATE can be interesting but I fear this may not come for free. You would
+need to save the old state on IRQ/NMI entry and restore it on exit.
+
+Do we really need it?
+
+Thanks.
+<!-- horizontal-rule -->
+
+From: Sean Christopherson <seanjc@google.com>
+Subject: Re: [PATCH v4 22/30] context_tracking: Exit CT_STATE_IDLE upon irq/nmi entry
+Date: Tue, 21 Jan 2025 17:04:04 -0800
+Message-ID: <Z5BEBCWVWP_fq2zY@google.com>
+
+On Wed, Jan 22, 2025, Frederic Weisbecker wrote:
+> Le Tue, Jan 14, 2025 at 06:51:35PM +0100, Valentin Schneider a écrit :
+> > ct_nmi_{enter, exit}() only touches the RCU watching counter and doesn't
+> > modify the actual CT state part context_tracking.state. This means that
+> > upon receiving an IRQ when idle, the CT_STATE_IDLE->CT_STATE_KERNEL
+> > transition only happens in ct_idle_exit().
+> > 
+> > One can note that ct_nmi_enter() can only ever be entered with the CT state
+> > as either CT_STATE_KERNEL or CT_STATE_IDLE, as an IRQ/NMI happenning in the
+> > CT_STATE_USER or CT_STATE_GUEST states will be routed down to ct_user_exit().
+> 
+> Are you sure? An NMI can fire between guest_state_enter_irqoff() and
+> __svm_vcpu_run().
+
+Heh, technically, they can't.  On SVM, KVM clears GIF prior to svm_vcpu_enter_exit(),
+and restores GIF=1 only after it returns.  I.e. NMIs are fully blocked _on SVM_.
+
+VMX unfortunately doesn't provide GIF, and so NMIs can arrive at any time.  It's
+infeasible for software to prevent them, so we're stuck with that.  [In theory,
+KVM could deliberately generate an NMI and not do IRET so that NMIs are blocked,
+but that would be beyond crazy].
+
+> And NMIs interrupting userspace don't call enter_from_user_mode(). In fact
+> they don't call irqentry_enter_from_user_mode() like regular IRQs but
+> irqentry_nmi_enter() instead. Well that's for archs implementing common entry
+> code, I can't speak for the others.
+> 
+> Unifying the behaviour between user and idle such that the IRQs/NMIs exit the
+> CT_STATE can be interesting but I fear this may not come for free. You would
+> need to save the old state on IRQ/NMI entry and restore it on exit.
+> 
+> Do we really need it?
+> 
+> Thanks.
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Fri, 24 Jan 2025 16:22:19 +0100
+Message-ID: <xhsmh8qr0p784.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 21/01/25 18:00, Uladzislau Rezki wrote:
+>> >
+>> > As noted before, we defer flushing for vmalloc. We have a lazy-threshold
+>> > which can be exposed(if you need it) over sysfs for tuning. So, we can add it.
+>> >
+>>
+>> In a CPU isolation / NOHZ_FULL context, isolated CPUs will be running a
+>> single userspace application that will never enter the kernel, unless
+>> forced to by some interference (e.g. IPI sent from a housekeeping CPU).
+>>
+>> Increasing the lazy threshold would unfortunately only delay the
+>> interference - housekeeping CPUs are free to run whatever, and so they will
+>> eventually cause the lazy threshold to be hit and IPI all the CPUs,
+>> including the isolated/NOHZ_FULL ones.
+>>
+> Do you have any testing results for your workload? I mean how much
+> potentially we can allocate. Again, maybe it is just enough to back
+> and once per-hour offload it.
+>
+
+Potentially as much as you want... In our Openshift environments, you can
+get any sort of container executing on the housekeeping CPUs and they're
+free to do pretty much whatever they want. Per CPU isolation they're not
+allowed/meant to disturb isolated CPUs, however.
+
+> Apart of that how critical IPIing CPUs affect your workloads?
+>
+
+If I'm being pedantic, a single IPI to an isolated CPU breaks the
+isolation. If we can't quiesce IPIs to isolated CPUs, then we can't
+guarantee that whatever is running on the isolated CPUs is actually
+isolated / shielded from third party interference.
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 22/30] context_tracking: Exit CT_STATE_IDLE upon irq/nmi entry
+Date: Mon, 27 Jan 2025 12:17:03 +0100
+Message-ID: <xhsmh5xm0pkuo.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 22/01/25 01:22, Frederic Weisbecker wrote:
+> Le Tue, Jan 14, 2025 at 06:51:35PM +0100, Valentin Schneider a écrit :
+>> ct_nmi_{enter, exit}() only touches the RCU watching counter and doesn't
+>> modify the actual CT state part context_tracking.state. This means that
+>> upon receiving an IRQ when idle, the CT_STATE_IDLE->CT_STATE_KERNEL
+>> transition only happens in ct_idle_exit().
+>>
+>> One can note that ct_nmi_enter() can only ever be entered with the CT state
+>> as either CT_STATE_KERNEL or CT_STATE_IDLE, as an IRQ/NMI happenning in the
+>> CT_STATE_USER or CT_STATE_GUEST states will be routed down to ct_user_exit().
+>
+> Are you sure? An NMI can fire between guest_state_enter_irqoff() and
+> __svm_vcpu_run().
+
+Urgh, you're quite right.
+
+> And NMIs interrupting userspace don't call
+> enter_from_user_mode(). In fact they don't call irqentry_enter_from_user_mode()
+> like regular IRQs but irqentry_nmi_enter() instead. Well that's for archs
+> implementing common entry code, I can't speak for the others.
+>
+
+That I didn't realize, so thank you for pointing it out. Having another
+look now, I mistook DEFINE_IDTENTRY_RAW(exc_int3) for the general case
+when it really isn't :(
+
+> Unifying the behaviour between user and idle such that the IRQs/NMIs exit the
+> CT_STATE can be interesting but I fear this may not come for free. You would
+> need to save the old state on IRQ/NMI entry and restore it on exit.
+>
+
+That's what I tried to avoid, but it sounds like there's no nice way around it.
+
+> Do we really need it?
+>
+
+Well, my problem with not doing IDLE->KERNEL transitions on IRQ/NMI is that
+this leads the IPI deferral logic to observe a technically-out-of-sync sate
+for remote CPUs. Consider:
+
+  CPUx            CPUy
+                    state := CT_STATE_IDLE
+                    ...
+                    ~>IRQ
+                    ...
+                    ct_nmi_enter()
+                    [in the kernel proper by now]
+
+  text_poke_bp_batch()
+    ct_set_cpu_work(CPUy, CT_WORK_SYNC)
+      READ CPUy ct->state
+      `-> CT_IDLE_STATE
+      `-> defer IPI
+
+
+I thought this meant I would need to throw out the "defer IPIs if CPU is
+idle" part, but AIUI this also affects CT_STATE_USER and CT_STATE_GUEST,
+which is a bummer :(
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 22/30] context_tracking: Exit CT_STATE_IDLE upon irq/nmi entry
+Date: Fri, 07 Feb 2025 18:06:45 +0100
+Message-ID: <xhsmhbjvdk7kq.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 27/01/25 12:17, Valentin Schneider wrote:
+> On 22/01/25 01:22, Frederic Weisbecker wrote:
+>> And NMIs interrupting userspace don't call
+>> enter_from_user_mode(). In fact they don't call irqentry_enter_from_user_mode()
+>> like regular IRQs but irqentry_nmi_enter() instead. Well that's for archs
+>> implementing common entry code, I can't speak for the others.
+>>
+>
+> That I didn't realize, so thank you for pointing it out. Having another
+> look now, I mistook DEFINE_IDTENTRY_RAW(exc_int3) for the general case
+> when it really isn't :(
+>
+>> Unifying the behaviour between user and idle such that the IRQs/NMIs exit the
+>> CT_STATE can be interesting but I fear this may not come for free. You would
+>> need to save the old state on IRQ/NMI entry and restore it on exit.
+>>
+>
+> That's what I tried to avoid, but it sounds like there's no nice way around it.
+>
+>> Do we really need it?
+>>
+>
+> Well, my problem with not doing IDLE->KERNEL transitions on IRQ/NMI is that
+> this leads the IPI deferral logic to observe a technically-out-of-sync sate
+> for remote CPUs. Consider:
+>
+>   CPUx            CPUy
+>                     state := CT_STATE_IDLE
+>                     ...
+>                     ~>IRQ
+>                     ...
+>                     ct_nmi_enter()
+>                     [in the kernel proper by now]
+>
+>   text_poke_bp_batch()
+>     ct_set_cpu_work(CPUy, CT_WORK_SYNC)
+>       READ CPUy ct->state
+>       `-> CT_IDLE_STATE
+>       `-> defer IPI
+>
+>
+> I thought this meant I would need to throw out the "defer IPIs if CPU is
+> idle" part, but AIUI this also affects CT_STATE_USER and CT_STATE_GUEST,
+> which is a bummer :(
+
+Soooo I've been thinking...
+
+Isn't
+
+  (context_tracking.state & CT_RCU_WATCHING)
+
+pretty much a proxy for knowing whether a CPU is executing in kernelspace,
+including NMIs?
+
+NMI interrupts userspace/VM/idle -> ct_nmi_enter()   -> it becomes true
+IRQ interrupts idle              -> ct_irq_enter()   -> it becomes true
+IRQ interrupts userspace         -> __ct_user_exit() -> it becomes true
+IRQ interrupts VM                -> __ct_user_exit() -> it becomes true
+
+IOW, if I gate setting deferred work by checking for this instead of
+explicitely CT_STATE_KERNEL, "it should work" and prevent the
+aforementioned issue? Or should I be out drinking instead? :-)
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 22/30] context_tracking: Exit CT_STATE_IDLE upon irq/nmi entry
+Date: Mon, 10 Feb 2025 18:36:20 +0100
+Message-ID: <xhsmh8qqdk8h7.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 07/02/25 19:37, Frederic Weisbecker wrote:
+> Le Fri, Feb 07, 2025 at 06:06:45PM +0100, Valentin Schneider a écrit :
+>>
+>> Soooo I've been thinking...
+>>
+>> Isn't
+>>
+>>   (context_tracking.state & CT_RCU_WATCHING)
+>>
+>> pretty much a proxy for knowing whether a CPU is executing in kernelspace,
+>> including NMIs?
+>
+> You got it!
+>
+
+Yay!
+
+>>
+>> NMI interrupts userspace/VM/idle -> ct_nmi_enter()   -> it becomes true
+>> IRQ interrupts idle              -> ct_irq_enter()   -> it becomes true
+>> IRQ interrupts userspace         -> __ct_user_exit() -> it becomes true
+>> IRQ interrupts VM                -> __ct_user_exit() -> it becomes true
+>>
+>> IOW, if I gate setting deferred work by checking for this instead of
+>> explicitely CT_STATE_KERNEL, "it should work" and prevent the
+>> aforementioned issue? Or should I be out drinking instead? :-)
+>
+> Exactly it should work! Now that doesn't mean you can't go out
+> for a drink :-)
+>
+
+Well, drinks were had very shortly after sending this email :D
+
+> Thanks.
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Mon, 10 Feb 2025 19:36:25 +0100
+Message-ID: <xhsmh5xlhk5p2.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 17/01/25 16:52, Jann Horn wrote:
+> On Fri, Jan 17, 2025 at 4:25 PM Valentin Schneider <vschneid@redhat.com> wrote:
+>> On 14/01/25 19:16, Jann Horn wrote:
+>> > On Tue, Jan 14, 2025 at 6:51 PM Valentin Schneider <vschneid@redhat.com> wrote:
+>> >> vunmap()'s issued from housekeeping CPUs are a relatively common source of
+>> >> interference for isolated NOHZ_FULL CPUs, as they are hit by the
+>> >> flush_tlb_kernel_range() IPIs.
+>> >>
+>> >> Given that CPUs executing in userspace do not access data in the vmalloc
+>> >> range, these IPIs could be deferred until their next kernel entry.
+>> >>
+>> >> Deferral vs early entry danger zone
+>> >> ===================================
+>> >>
+>> >> This requires a guarantee that nothing in the vmalloc range can be vunmap'd
+>> >> and then accessed in early entry code.
+>> >
+>> > In other words, it needs a guarantee that no vmalloc allocations that
+>> > have been created in the vmalloc region while the CPU was idle can
+>> > then be accessed during early entry, right?
+>>
+>> I'm not sure if that would be a problem (not an mm expert, please do
+>> correct me) - looking at vmap_pages_range(), flush_cache_vmap() isn't
+>> deferred anyway.
+>
+> flush_cache_vmap() is about stuff like flushing data caches on
+> architectures with virtually indexed caches; that doesn't do TLB
+> maintenance. When you look for its definition on x86 or arm64, you'll
+> see that they use the generic implementation which is simply an empty
+> inline function.
+>
+>> So after vmapping something, I wouldn't expect isolated CPUs to have
+>> invalid TLB entries for the newly vmapped page.
+>>
+>> However, upon vunmap'ing something, the TLB flush is deferred, and thus
+>> stale TLB entries can and will remain on isolated CPUs, up until they
+>> execute the deferred flush themselves (IOW for the entire duration of the
+>> "danger zone").
+>>
+>> Does that make sense?
+>
+> The design idea wrt TLB flushes in the vmap code is that you don't do
+> TLB flushes when you unmap stuff or when you map stuff, because doing
+> TLB flushes across the entire system on every vmap/vunmap would be a
+> bit costly; instead you just do batched TLB flushes in between, in
+> __purge_vmap_area_lazy().
+>
+> In other words, the basic idea is that you can keep calling vmap() and
+> vunmap() a bunch of times without ever doing TLB flushes until you run
+> out of virtual memory in the vmap region; then you do one big TLB
+> flush, and afterwards you can reuse the free virtual address space for
+> new allocations again.
+>
+> So if you "defer" that batched TLB flush for CPUs that are not
+> currently running in the kernel, I think the consequence is that those
+> CPUs may end up with incoherent TLB state after a reallocation of the
+> virtual address space.
+>
+> Actually, I think this would mean that your optimization is disallowed
+> at least on arm64 - I'm not sure about the exact wording, but arm64
+> has a "break before make" rule that forbids conflicting writable
+> address translations or something like that.
+>
+> (I said "until you run out of virtual memory in the vmap region", but
+> that's not actually true - see the comment above lazy_max_pages() for
+> an explanation of the actual heuristic. You might be able to tune that
+> a bit if you'd be significantly happier with less frequent
+> interruptions, or something along those lines.)
+
+I've been thinking some more (this is your cue to grab a brown paper bag)...
+
+Experimentation (unmap the whole VMALLOC range upon return to userspace,
+see what explodes upon entry into the kernel) suggests that the early entry
+"danger zone" should only access the vmaped stack, which itself isn't an
+issue.
+
+That is obviously just a test on one system configuration, and the problem
+I'm facing is trying put in place /some/ form of instrumentation that would
+at the very least cause a warning for any future patch that would introduce
+a vmap'd access in early entry code. That, or a complete mitigation that
+prevents those accesses altogether.
+
+What if isolated CPUs unconditionally did a TLBi as late as possible in
+the stack right before returning to userspace? This would mean that upon
+re-entering the kernel, an isolated CPU's TLB wouldn't contain any kernel
+range translation - with the exception of whatever lies between the
+last-minute flush and the actual userspace entry, which should be feasible
+to vet? Then AFAICT there wouldn't be any work/flush to defer, the IPI
+could be entirely silenced if it targets an isolated CPU.
+<!-- horizontal-rule -->
+
+From: Jann Horn <jannh@google.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Mon, 10 Feb 2025 23:08:55 +0100
+Message-ID: <CAG48ez1EAATYcX520Nnw=P8XtUDSr5pe+qGH1YVNk3xN2LE05g@mail.gmail.com>
+
+On Mon, Feb 10, 2025 at 7:36 PM Valentin Schneider <vschneid@redhat.com> wrote:
+> What if isolated CPUs unconditionally did a TLBi as late as possible in
+> the stack right before returning to userspace? This would mean that upon
+> re-entering the kernel, an isolated CPU's TLB wouldn't contain any kernel
+> range translation - with the exception of whatever lies between the
+> last-minute flush and the actual userspace entry, which should be feasible
+> to vet? Then AFAICT there wouldn't be any work/flush to defer, the IPI
+> could be entirely silenced if it targets an isolated CPU.
+
+Two issues with that:
+
+1. I think the "Common not Private" feature Will Deacon referred to is
+incompatible with this idea:
+<https://developer.arm.com/documentation/101811/0104/Address-spaces/Common-not-Private>
+says "When the CnP bit is set, the software promises to use the ASIDs
+and VMIDs in the same way on all processors, which allows the TLB
+entries that are created by one processor to be used by another"
+
+2. It's wrong to assume that TLB entries are only populated for
+addresses you access - thanks to speculative execution, you have to
+assume that the CPU might be populating random TLB entries all over
+the place.
+<!-- horizontal-rule -->
+
+From: Dave Hansen <dave.hansen@intel.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Tue, 11 Feb 2025 06:22:27 -0800
+Message-ID: <352317e3-c7dc-43b4-b4cb-9644489318d0@intel.com>
+
+On 2/11/25 05:33, Valentin Schneider wrote:
+>> 2. It's wrong to assume that TLB entries are only populated for
+>> addresses you access - thanks to speculative execution, you have to
+>> assume that the CPU might be populating random TLB entries all over
+>> the place.
+> Gotta love speculation. Now it is supposed to be limited to genuinely
+> accessible data & code, right? Say theoretically we have a full TLBi as
+> literally the last thing before doing the return-to-userspace, speculation
+> should be limited to executing maybe bits of the return-from-userspace
+> code?
+
+In practice, it's mostly limited like that.
+
+Architecturally, there are no promises from the CPU. It is within its
+rights to cache anything from the page tables at any time. If it's in
+the CR3 tree, it's fair game.
+
+> Furthermore, I would hope that once a CPU is executing in userspace, it's
+> not going to populate the TLB with kernel address translations - AIUI the
+> whole vulnerability mitigation debacle was about preventing this sort of
+> thing.
+
+Nope, unfortunately. There's two big exception to this. First, "implicit
+supervisor-mode accesses". There are structures for which the CPU gets a
+virtual address and accesses it even while userspace is running. The LDT
+and GDT are the most obvious examples, but there are some less
+ubiquitous ones like the buffers for PEBS events.
+
+Second, remember that user versus supervisor is determined *BY* the page
+tables. Before Linear Address Space Separation (LASS), all virtual
+memory accesses walk the page tables, even userspace accesses to kernel
+addresses.  The User/Supervisor bit is *in* the page tables, of course.
+
+A userspace access to a kernel address results in a page walk and the
+CPU is completely free to cache all or part of that page walk. A
+Meltdown-style _speculative_ userspace access to kernel memory won't
+generate a fault either. It won't leak data like it used to, of course,
+but it can still walk the page tables. That's one reason LASS is needed.
+<!-- horizontal-rule -->
+
+From: Dave Hansen <dave.hansen@intel.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Tue, 18 Feb 2025 16:39:34 -0800
+Message-ID: <d0450bc8-6585-49ca-9cad-49e65934bd5c@intel.com>
+
+On 2/18/25 14:40, Valentin Schneider wrote:
+>> In practice, it's mostly limited like that.
+>>
+>> Architecturally, there are no promises from the CPU. It is within its
+>> rights to cache anything from the page tables at any time. If it's in
+>> the CR3 tree, it's fair game.
+>>
+> So what if the VMEMMAP range *isn't* in the CR3 tree when a CPU is
+> executing in userspace?
+> 
+> AIUI that's the case with kPTI - the remaining kernel pages should mostly
+> be .entry.text and cpu_entry_area, at least for x86.
+
+Having part of VMEMMAP not in the CR3 tree should be harmless while
+running userspace. VMEMMAP is a purely software structure; the hardware
+doesn't do implicit supervisor accesses to it. It's also not needed in
+super early entry.
+
+Maybe I missed part of the discussion though. Is VMEMMAP your only
+concern? I would have guessed that the more generic vmalloc()
+functionality would be harder to pin down.
+<!-- horizontal-rule -->
+
+From: Dave Hansen <dave.hansen@intel.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Wed, 19 Feb 2025 12:25:44 -0800
+Message-ID: <eef09bdc-7546-462b-9ac0-661a44d2ceae@intel.com>
+
+On 2/19/25 07:13, Valentin Schneider wrote:
+>> Maybe I missed part of the discussion though. Is VMEMMAP your only
+>> concern? I would have guessed that the more generic vmalloc()
+>> functionality would be harder to pin down.
+> Urgh, that'll teach me to send emails that late - I did indeed mean the
+> vmalloc() range, not at all VMEMMAP. IIUC *neither* are present in the user
+> kPTI page table and AFAICT the page table swap is done before the actual vmap'd
+> stack (CONFIG_VMAP_STACK=y) gets used.
+
+OK, so rewriting your question... ;)
+
+> So what if the vmalloc() range *isn't* in the CR3 tree when a CPU is
+> executing in userspace?
+
+The LDT and maybe the PEBS buffers are the only implicit supervisor
+accesses to vmalloc()'d memory that I can think of. But those are both
+handled specially and shouldn't ever get zapped while in use. The LDT
+replacement has its own IPIs separate from TLB flushing.
+
+But I'm actually not all that worried about accesses while actually
+running userspace. It's that "danger zone" in the kernel between entry
+and when the TLB might have dangerous garbage in it.
+
+BTW, I hope this whole thing is turned off on 32-bit. There, we can
+actually take and handle faults on the vmalloc() area. If you get one of
+those faults in your "danger zone", it'll start running page fault code
+which will branch out to god-knows-where and certainly isn't noinstr.
+<!-- horizontal-rule -->
+
+From: Dave Hansen <dave.hansen@intel.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Wed, 19 Feb 2025 12:32:30 -0800
+Message-ID: <e03a8e82-af4c-40fb-bd91-f268206f1d93@intel.com>
+
+On 2/19/25 09:08, Joel Fernandes wrote:
+>> Pretty much so yeah. That is, *if* there such a vmalloc'd address access in
+>> early entry code - testing says it's not the case, but I haven't found a
+>> way to instrumentally verify this.
+> Ok, thanks for confirming. Maybe there is an address sanitizer way of verifying,
+> but yeah it is subtle and there could be more than one way of solving it. Too
+> much 'fun' 😉
+For debugging, you could just make a copy of part or all of the page
+tables and run the NOHZ_FULL tasks from those while they're in
+userspace. Then, instead of flushing the TLB in the deferred work, you
+switch over to the "real" page tables.
+
+That would _behave_ like a CPU with a big TLB and really old, crusty TLB
+entries from the last time the kernel ran.
+
+BTW, the other option for all of this is just to say that if you want
+IPI-free TLB flushing that you need to go buy some hardware with it as
+opposed to all of this complexity.
+<!-- horizontal-rule -->
+
+From: Dave Hansen <dave.hansen@intel.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Thu, 20 Feb 2025 09:38:39 -0800
+Message-ID: <408ebd8b-4bfb-4c4f-b118-7fe853c6e897@intel.com>
+
+On 2/20/25 09:10, Valentin Schneider wrote:
+>> The LDT and maybe the PEBS buffers are the only implicit supervisor
+>> accesses to vmalloc()'d memory that I can think of. But those are both
+>> handled specially and shouldn't ever get zapped while in use. The LDT
+>> replacement has its own IPIs separate from TLB flushing.
+>>
+>> But I'm actually not all that worried about accesses while actually
+>> running userspace. It's that "danger zone" in the kernel between entry
+>> and when the TLB might have dangerous garbage in it.
+>>
+> So say we have kPTI, thus no vmalloc() mapped in CR3 when running
+> userspace, and do a full TLB flush right before switching to userspace -
+> could the TLB still end up with vmalloc()-range-related entries when we're
+> back in the kernel and going through the danger zone?
+
+Yes, because the danger zone includes the switch back to the kernel CR3
+with vmalloc() fully mapped. All bets are off about what's in the TLB
+the moment that CR3 write occurs.
+
+Actually, you could probably use that.
+
+If a mapping is in the PTI user page table, you can't defer the flushes
+for it. Basically the same rule for text poking in the danger zone.
+
+If there's a deferred flush pending, make sure that all of the
+SWITCH_TO_KERNEL_CR3's fully flush the TLB. You'd need something similar
+to user_pcid_flush_mask.
+
+But, honestly, I'm still not sure this is worth all the trouble. If
+folks want to avoid IPIs for TLB flushes, there are hardware features
+that *DO* that. Just get new hardware instead of adding this complicated
+pile of software that we have to maintain forever. In 10 years, we'll
+still have this software *and* 95% of our hardware has the hardware
+feature too.
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Wed, 26 Feb 2025 17:52:50 +0100
+Message-ID: <xhsmhfrk0lkbh.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 20/02/25 09:38, Dave Hansen wrote:
+> On 2/20/25 09:10, Valentin Schneider wrote:
+>>> The LDT and maybe the PEBS buffers are the only implicit supervisor
+>>> accesses to vmalloc()'d memory that I can think of. But those are both
+>>> handled specially and shouldn't ever get zapped while in use. The LDT
+>>> replacement has its own IPIs separate from TLB flushing.
+>>>
+>>> But I'm actually not all that worried about accesses while actually
+>>> running userspace. It's that "danger zone" in the kernel between entry
+>>> and when the TLB might have dangerous garbage in it.
+>>>
+>> So say we have kPTI, thus no vmalloc() mapped in CR3 when running
+>> userspace, and do a full TLB flush right before switching to userspace -
+>> could the TLB still end up with vmalloc()-range-related entries when we're
+>> back in the kernel and going through the danger zone?
+>
+> Yes, because the danger zone includes the switch back to the kernel CR3
+> with vmalloc() fully mapped. All bets are off about what's in the TLB
+> the moment that CR3 write occurs.
+>
+> Actually, you could probably use that.
+>
+> If a mapping is in the PTI user page table, you can't defer the flushes
+> for it. Basically the same rule for text poking in the danger zone.
+>
+> If there's a deferred flush pending, make sure that all of the
+> SWITCH_TO_KERNEL_CR3's fully flush the TLB. You'd need something similar
+> to user_pcid_flush_mask.
+>
+
+Right, that's what I (roughly) had in mind...
+
+> But, honestly, I'm still not sure this is worth all the trouble. If
+> folks want to avoid IPIs for TLB flushes, there are hardware features
+> that *DO* that. Just get new hardware instead of adding this complicated
+> pile of software that we have to maintain forever. In 10 years, we'll
+> still have this software *and* 95% of our hardware has the hardware
+> feature too.
+
+... But yeah, it pretty much circumvents arch_context_tracking_work, or at
+the very least adds an early(er) flushing of the context tracking
+work... Urgh.
+
+Thank you for grounding my wild ideas into reality. I'll try to think some
+more see if I see any other way out (other than "buy hardware that does
+what you want and ditch the one that doesn't").
+<!-- horizontal-rule -->
+
+From: Valentin Schneider <vschneid@redhat.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Tue, 25 Mar 2025 18:52:34 +0100
+Message-ID: <xhsmhy0wtngkd.mognet@vschneid-thinkpadt14sgen2i.remote.csb>
+
+On 20/02/25 09:38, Dave Hansen wrote:
+> But, honestly, I'm still not sure this is worth all the trouble. If
+> folks want to avoid IPIs for TLB flushes, there are hardware features
+> that *DO* that. Just get new hardware instead of adding this complicated
+> pile of software that we have to maintain forever. In 10 years, we'll
+> still have this software *and* 95% of our hardware has the hardware
+> feature too.
+
+Sorry, you're going to have to deal with my ignorance a little bit longer...
+
+Were you thinking x86 hardware specifically, or something else?
+AIUI things like arm64's TLBIVMALLE1IS can do what is required without any
+IPI:
+
+C5.5.78
+"""
+The invalidation applies to all PEs in the same Inner Shareable shareability domain as the PE that
+executes this System instruction.
+"""
+
+But for (at least) these architectures:
+
+  alpha
+  x86
+  loongarch
+  mips
+  (non-freescale 8xx) powerpc
+  riscv
+  xtensa
+
+flush_tlb_kernel_range() has a path with a hardcoded use of on_each_cpu(),
+so AFAICT for these the IPIs will be sent no matter the hardware.
+<!-- horizontal-rule -->
+
+From: Jann Horn <jannh@google.com>
+Subject: Re: [PATCH v4 29/30] x86/mm, mm/vmalloc: Defer flush_tlb_kernel_range() targeting NOHZ_FULL CPUs
+Date: Tue, 25 Mar 2025 19:41:49 +0100
+Message-ID: <CAG48ez2bSh6=J8cXJhqYX=Y8pXcGsFgC05HsGcF0b1sJK2VH7A@mail.gmail.com>
+
+On Tue, Mar 25, 2025 at 6:52 PM Valentin Schneider <vschneid@redhat.com> wrote:
+> On 20/02/25 09:38, Dave Hansen wrote:
+> > But, honestly, I'm still not sure this is worth all the trouble. If
+> > folks want to avoid IPIs for TLB flushes, there are hardware features
+> > that *DO* that. Just get new hardware instead of adding this complicated
+> > pile of software that we have to maintain forever. In 10 years, we'll
+> > still have this software *and* 95% of our hardware has the hardware
+> > feature too.
+>
+> Sorry, you're going to have to deal with my ignorance a little bit longer...
+>
+> Were you thinking x86 hardware specifically, or something else?
+> AIUI things like arm64's TLBIVMALLE1IS can do what is required without any
+> IPI:
+>
+> C5.5.78
+> """
+> The invalidation applies to all PEs in the same Inner Shareable shareability domain as the PE that
+> executes this System instruction.
+> """
+>
+> But for (at least) these architectures:
+>
+>   alpha
+>   x86
+>   loongarch
+>   mips
+>   (non-freescale 8xx) powerpc
+>   riscv
+>   xtensa
+>
+> flush_tlb_kernel_range() has a path with a hardcoded use of on_each_cpu(),
+> so AFAICT for these the IPIs will be sent no matter the hardware.
+
+On X86, both AMD and Intel have some fairly recently introduced CPU
+features that can shoot down TLBs remotely.
+
+The patch series
+<https://lore.kernel.org/all/20250226030129.530345-1-riel@surriel.com/>
+adds support for the AMD flavor; that series landed in the current
+merge window (it's present in the mainline git repository now and should
+be part of 6.15). I think support for the Intel flavor has not yet
+been implemented, but the linked patch series mentions a plan to look
+at the Intel flavor next.
