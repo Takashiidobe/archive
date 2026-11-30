@@ -1,30 +1,112 @@
-import re
+from dataclasses import dataclass, field
+from functools import lru_cache
 from html import escape
+import re
+import shutil
+import subprocess
+import textwrap
 
 BARE_URL_RE = re.compile(
     r'(?<![\w"\'=/])(https?://[^\s<>\[\]()]+(?:\([^\s<>\[\]()]*\)[^\s<>\[\]()]*)*)'
 )
 
 HEADER_RE = re.compile(
-    r"^(From|Date|Sent|Subject|Newsgroups|Organization|Message-ID|Original-Message-ID|To|Cc|In-Reply-To|References|Reply-To|Sender|X-issue|Article):\s*(.*)$",
+    r"^(From|Date|Sent|Subject|Newsgroups|Organization|Message-ID|Original-Message-ID|To|Cc|In-Reply-To|References|Reply-To|Sender|User-Agent|X-Mailer|MIME-Version|Content-Type|X-issue|Article):\s*(.*)$",
     re.IGNORECASE,
 )
+MBOX_FROM_RE = re.compile(r"^From \S+ .*\b\d{4}$")
 
-LIST_ITEM_RE = re.compile(r"^ {0,12}(?:([-*+]) (?! )|(\d+)[.)>] )(.*)$")
-QUOTE_RE = re.compile(r"^ ?(?:\|>|>|\| (?!.*\|))( ?.*)$")
+LIST_ITEM_RE = re.compile(r"^ {0,12}(?:([-*]) {1,3}(?! )|(\+) (?! )|(?:\((\d+)\)|(\d+)[.)>]) )(.*)$")
+QUOTE_RE = re.compile(r"^ ?(?:\|>|>|\| (?!.*\|)|\|(?=[A-Za-z0-9\"'(\[]|$)(?!.*\|)) ?(.*)$")
 HR_LINE_RE = re.compile(r"^\s*(?:[-=_]{4,}|-{4,}\s*Original Message\s*-{4,})\s*$")
-DIFF_START_RE = re.compile(r"^(?:diff --git |Index: |---\s+\S)")
-DIFF_CONT_RE = re.compile(r"^(?:diff |index |--- |\+\+\+ |@@ |[+\- \\])")
+DIFF_START_RE = re.compile(
+    r"^(?:diff --git |Index: |---\s+\S|@@\s+-\d+|new file mode \d+|deleted file mode \d+|index [0-9a-f]+\.\.[0-9a-f]+|\[\.\.\.\s+\d+\s+diff lines omitted\s+\.\.\.\]$)"
+)
+DIFF_OMITTED_RE = re.compile(r"^\[\.\.\.\s+\d+\s+diff lines omitted\s+\.\.\.\]$")
+DIFF_CONT_RE = re.compile(
+    r"^(?:diff |index |--- |\+\+\+ |@@ |new file mode |deleted file mode |old mode |new mode |similarity index |rename (?:from|to) |[+\- \\]|\[\.\.\.\s+\d+\s+diff lines omitted)"
+)
 
 BOX_DRAWING_RE = re.compile(r"[\u2500-\u257f]")
 ASCII_DIAGRAM_RE = re.compile(
     r"(?:\+[-=]{2,}|[-=]{2,}\+|\|[-=]{2,}|[-=]{2,}\||<[-=]{2,}|[-=]{2,}>|/\s+\\|\\\s+/|\|\s+\|)"
 )
-DIFFSTAT_RE = re.compile(r"^\s*\S+\s+\|\s+\d+\s*[+-]*\s*$")
-MULTI_COL_RE = re.compile(r"[^\s.?!,):] {3,}\S")
-CODE_LINE_RE = re.compile(
-    r"^\s*(?:[+-]\s*)?(?:#(?:include|define|ifdef|ifndef|endif)\b|struct\s+\w+\s*\{|\{\s*$|\}\s*;?\s*$|\$\s+\S|\S+\s+\S*[/:~@\]]\$\s+\S|(?:for|while|if|switch)\s*\([^)]+\)\s*\{?\s*$|else\s*(?:if\s*\([^)]+\)\s*)?\{|\}\s*else\b|;.*$|[%@][A-Za-z0-9_.$]+\s*=|attributes\s+#\d+\s*=|entry:\s*$|(?:store|ret|br|call|tail\s+call|define|declare)\b.*(?:[%@]|align\s+\d|void\b|i\d+\b)|[A-Za-z_][\w:*&<> ]+\s+\w+\s*\([^)]*\)\s*\{.*\})"
+DIFFSTAT_RE = re.compile(
+    r"^\s*(?:\S+\s+\|\s+\d+\s*[+-]*|\d+\s+files?\s+changed,\s+.*|(?:create|delete)\s+mode\s+\d+\s+\S+)$"
 )
+MULTI_COL_RE = re.compile(r"[^\s.?!,):] {3,}\S")
+HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{6,}")
+DMESG_RE = re.compile(r"^\[\s*\d+\.\d+\]")
+PSQL_PROMPT_RE = re.compile(r"^\s*[\w.-]+=[#>]\s+\S")
+EXPLAIN_LINE_RE = re.compile(
+    r"(?:\(cost=\d+\.\d+\.\.\d+\.\d+|rows=\d+\s+width=\d+\)|\(actual time=\d+\.\d+|^\s*->\s+\S|^\s*(?:Planning|Execution)\s+[Tt]ime:\s+\d+|^\(\d+\s+rows?\)$|^\s+(?:Sort Key|Presorted Key|Group Key|Grouping Sets|Output|Filter|Join Filter|One-Time Filter|Hash Cond|Merge Cond|Index Cond|Recheck Cond|TID Cond|Order By|Function Call|Disabled(?: Nodes?)?|Buffers|I/O Timings|Buckets|Batches|Heap Fetches|Rows Removed by [\w ]+|Workers(?: Planned| Launched)?|InitPlan|SubPlan|CTE)\b|^(?:Disabled Planner Settings|Disabled Node Violations|Settings):)"
+)
+SQL_LINE_RE = re.compile(
+    r"^\s*(?:SELECT\s+(?:\*|[\w.\"'`]+\s*(?:,|FROM\b))|INSERT\s+INTO\s+|UPDATE\s+[\w.\"]+\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|INDEX|UNIQUE\s+INDEX|VIEW|MATERIALIZED\s+VIEW|FUNCTION|TRIGGER|TYPE|SCHEMA|EXTENSION)\b|ALTER\s+(?:TABLE|INDEX|SYSTEM|DATABASE)\b|DROP\s+(?:TABLE|INDEX|VIEW|FUNCTION|TYPE)\b|EXPLAIN\s+(?:ANALYZE|VERBOSE|\(|SELECT|INSERT|UPDATE|DELETE|WITH)\b|WITH\s+(?:RECURSIVE\s+)?\w+\s+(?:AS\b|\()|VALUES\s*\(|\(\s*SELECT\s+|(?:UNION|INTERSECT|EXCEPT)(?:\s+ALL)?\s*$)",
+    re.IGNORECASE,
+)
+LOG_OR_DIAG_RE = re.compile(
+    r"(?:^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?\b|^[\w./-]+:\d+(?::\d+)?:\s+(?:runtime error|fatal error|error|warning|note):|^[\w./-]+:\s*line\s+\d+:|^SUMMARY:\s+\w+Sanitizer:|^[a-z_]\w*\([^)]*\)\s*=\s*-?\d+\b|^\+\+\+\s+exited\s+with\s+\d+\s+\+\+\+|^GPL Ghostscript \d)"
+)
+SHELL_LINE_RE = re.compile(
+    r"^\s*(?:(?:[A-Za-z_]\w*=(?:'[^']*'|\"[^\"]*\")\s+)+[A-Za-z_./~-]\S*|\(?(?:for\s+\w+\s+in\b.*;\s*do\b|while\s+.*;\s*do\b)|GS(?:<\d+>|>)[\s*])"
+)
+POSTSCRIPT_LINE_RE = re.compile(
+    r"^\s*(?:/[A-Za-z_][\w.-]*\s+.*(?:\bdef\b|\{)|[a-z_]\w*\s+/[A-Za-z_][\w.-]*\s*\{|\}\s+(?:put|def|bind|if|ifelse|repeat|for)\b)"
+)
+INDENT_RE = re.compile(r"^( {4,})\S")
+CODE_LINE_RE = re.compile(
+    r"^\s*(?:[+-]\s*)?(?:#(?:include|define|ifdef|ifndef|endif)\b|struct\s+\w+\s*\{|\{\s*$|\}\s*;?\s*$|\$\s+\S|%\s+\S|[\w.-]+=[#>]\s+\S|\S+\s+\S*[/:~@\].0-9-]\$\s+\S|(?:for|while|if|switch)\s*\([^)]+\)\s*\{?\s*$|if\s+test\s+.*(?:;|then)|else\s*(?:if\s*\([^)]+\)\s*)?\{|\}\s*else\b|;.*$|[%@][A-Za-z0-9_.$]+\s*=|attributes\s+#\d+\s*=|entry:\s*$|(?:store|ret|br|call|tail\s+call|define|declare)\b.*(?:[%@]|align\s+\d|void\b|i\d+\b)|[A-Za-z_][\w:*&<> ]+\s+\w+\s*\([^)]*\)\s*\{.*\})"
+)
+
+
+# --- AST Node Definitions ---
+
+
+@dataclass
+class HeaderBlock:
+    headers: list[list[str]]
+    is_leading: bool = False
+
+
+@dataclass
+class QuoteBlock:
+    children: list
+
+
+@dataclass
+class PreBlock:
+    lines: list[str]
+    lang: str | None = None
+
+
+@dataclass
+class DiffBlock:
+    lines: list[str]
+
+
+@dataclass
+class HrBlock:
+    pass
+
+
+@dataclass
+class ListItem:
+    blocks: list = field(default_factory=list)
+
+
+@dataclass
+class ListBlock:
+    ordered: bool
+    items: list[ListItem]
+
+
+@dataclass
+class ParagraphBlock:
+    lines: list[str]
+
+
+# --- Text & Signal Helpers ---
 
 
 def linkify_and_escape(text):
@@ -41,35 +123,18 @@ def linkify_and_escape(text):
     return "".join(parts)
 
 
-def _has_strong_pre_signal(line):
-    """Return True if a line has non-indentation diagram/table/code signals."""
-    if not line.strip() or LIST_ITEM_RE.match(line):
-        return False
-    if "\t" in line:
-        return True
-    if BOX_DRAWING_RE.search(line) or ASCII_DIAGRAM_RE.search(line) or DIFFSTAT_RE.match(line):
-        return True
-    if line.count("|") >= 2:
-        return True
-    if MULTI_COL_RE.search(line):
-        return True
-    if CODE_LINE_RE.match(line):
-        return True
-    stripped = line.strip()
-    if stripped.startswith(("+", "-")) and len(stripped) > 1 and stripped[1] in (" ", "\t", "#", "{", "}"):
-        return True
-    if stripped.endswith("\\") and (stripped.startswith(("+", "-")) or ";" in stripped or "{" in stripped):
-        return True
-    if stripped.endswith(";") and ("(" in stripped or "=" in stripped or "->" in stripped):
-        return True
-    return False
-
-
-def _is_pre_line(line):
-    """Return True if a single line has strong plain-text diagram/table/code signals."""
-    if not line.strip() or LIST_ITEM_RE.match(line):
-        return False
-    return line.startswith("    ") or _has_strong_pre_signal(line)
+def _list_match(line):
+    """Match a list item and return (is_ordered, order_num, text) or None."""
+    m = LIST_ITEM_RE.match(line)
+    if not m:
+        return None
+    num_str = m.group(3) or m.group(4)
+    if num_str is not None:
+        num = int(num_str)
+        if num > 20:
+            return None
+        return True, num, m.group(5)
+    return False, None, m.group(5)
 
 
 def _strip_quote_prefix(line):
@@ -77,34 +142,56 @@ def _strip_quote_prefix(line):
     return m.group(1) if m else None
 
 
-def _parse_headers(lines):
-    """Extract leading RFC-style email headers and return (headers, remaining_lines)."""
-    idx = 0
-    while idx < len(lines) and (not lines[idx].strip() or lines[idx].startswith("# source:")):
-        idx += 1
+def _has_strong_pre_signal(line):
+    """Return True if a single line has diagram, table, log, or code signals."""
+    if not line.strip() or _list_match(line) is not None:
+        return False
+    if "\t" in line:
+        return True
+    if BOX_DRAWING_RE.search(line) or ASCII_DIAGRAM_RE.search(line) or DIFFSTAT_RE.match(line):
+        return True
+    if line.count("|") >= 2:
+        return True
+    if (
+        MULTI_COL_RE.search(line)
+        or DMESG_RE.match(line)
+        or EXPLAIN_LINE_RE.search(line)
+        or SQL_LINE_RE.match(line)
+        or LOG_OR_DIAG_RE.match(line)
+        or SHELL_LINE_RE.match(line)
+        or POSTSCRIPT_LINE_RE.match(line)
+        or CODE_LINE_RE.match(line)
+    ):
+        return True
+    stripped = line.strip()
+    if stripped.startswith(("+", "-")) and len(stripped) > 1 and stripped[1] in (" ", "\t", "#", "{", "}"):
+        return True
+    if stripped.endswith("\\") and (stripped.startswith(("+", "-")) or ";" in stripped or "{" in stripped):
+        return True
+    if stripped.endswith(";") and ("(" in stripped or "=" in stripped or "->" in stripped or "[" in stripped):
+        return True
+    return False
 
-    headers = []
-    scan = idx
-    while scan < len(lines):
-        line = lines[scan]
-        if not line.strip():
-            break
-        m = HEADER_RE.match(line)
-        if m:
-            headers.append([m.group(1), m.group(2).strip()])
-            scan += 1
-        elif headers and line[0] in (" ", "\t"):
-            headers[-1][1] = f"{headers[-1][1]} {line.strip()}".strip()
-            scan += 1
-        else:
-            break
 
-    if not headers:
-        return [], lines[idx:]
-
-    while scan < len(lines) and not lines[scan].strip():
-        scan += 1
-    return headers, lines[scan:]
+def _is_indented_prose(sublines):
+    """Classify a contiguous blank-separated indented sub-block as prose vs code/data."""
+    if not sublines:
+        return False
+    for l in sublines:
+        if not re.match(r"^ {4,12}\S", l):
+            return False
+        if _has_strong_pre_signal(l) or _list_match(l) is not None or HR_LINE_RE.match(l):
+            return False
+        if HEADER_RE.match(l.lstrip()) or HEX_ADDR_RE.search(l):
+            return False
+    stripped = [l.strip() for l in sublines]
+    word_counts = [len(s.split()) for s in stripped]
+    if len(sublines) == 1:
+        s = stripped[0]
+        return word_counts[0] >= 5 and (s[-1] in ".?!,:" or len(s) >= 45) and not re.search(r"[={}\[\]]", s)
+    avg_words = sum(word_counts) / len(word_counts)
+    max_len = max(len(s) for s in stripped)
+    return avg_words >= 5.0 and max_len >= 45
 
 
 def _split_signature(lines):
@@ -118,239 +205,641 @@ def _split_signature(lines):
     return lines, []
 
 
-def _render_list(lines, start):
-    """Render a contiguous bullet or numbered list starting at `start`."""
-    first = LIST_ITEM_RE.match(lines[start])
-    is_ordered = first.group(2) is not None
-    tag = "ol" if is_ordered else "ul"
-    items = []
-    i = start
+# --- Recursive Descent Parser with Lookahead ---
 
-    while i < len(lines):
-        m = LIST_ITEM_RE.match(lines[i])
-        if not m or (m.group(2) is not None) != is_ordered:
-            break
-        if is_ordered and int(m.group(2)) > 20:
-            break
-        item_lines = [m.group(3).strip()]
-        i += 1
-        while i < len(lines):
-            nxt = lines[i]
-            if not nxt.strip():
-                # Peek past a single blank line to see if the list continues.
-                if i + 1 < len(lines) and LIST_ITEM_RE.match(lines[i + 1]):
-                    nxt_m = LIST_ITEM_RE.match(lines[i + 1])
-                    if (nxt_m.group(2) is not None) == is_ordered:
-                        i += 1
-                        break
+
+class EmailParser:
+    """Recursive descent parser for plain-text email/Usenet threads."""
+
+    def __init__(self, lines):
+        self.lines = lines
+        self.pos = 0
+        self.n = len(lines)
+
+    def eof(self):
+        return self.pos >= self.n
+
+    def peek(self, offset=0):
+        idx = self.pos + offset
+        return self.lines[idx] if 0 <= idx < self.n else None
+
+    def advance(self):
+        line = self.lines[self.pos]
+        self.pos += 1
+        return line
+
+    def skip_blank_lines(self):
+        while not self.eof() and not self.peek().strip():
+            self.advance()
+
+    # --- Lookahead Predicates ---
+
+    def _next_nonblank_offset(self, start_offset=0):
+        off = start_offset
+        while (line := self.peek(off)) is not None:
+            if line.strip():
+                return off
+            off += 1
+        return None
+
+    def _looks_like_header_block(self, offset=0):
+        off = offset
+        if self.peek(off) is not None and MBOX_FROM_RE.match(self.peek(off)):
+            off += 1
+        count = 0
+        while (line := self.peek(off)) is not None and line.strip():
+            if HEADER_RE.match(line):
+                count += 1
+            elif count > 0 and line[0] in (" ", "\t"):
+                if HEADER_RE.match(line.lstrip()):
+                    count += 1
+            else:
                 break
-            if (
-                LIST_ITEM_RE.match(nxt)
-                or _strip_quote_prefix(nxt) is not None
-                or _has_strong_pre_signal(nxt)
-            ):
+            off += 1
+        return count >= 2
+
+    def _is_diff_line_strict(self, line):
+        """Return True if a line is an unambiguous +/-/@@/header diff line."""
+        if line is None:
+            return False
+        if DIFF_START_RE.match(line) or DIFF_OMITTED_RE.match(line):
+            return True
+        if line.startswith(("+", "-")) and not line.startswith(("++", "--")):
+            # Exclude normal prose bullets ('- item') unless it's code/tab/comment
+            if len(line) > 1 and line[1] == " " and _list_match(line) is not None:
+                return False
+            return len(line) > 1 and line[1] in ("\t", " ", "*", "#", "{", "}", "/", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "_")
+        return False
+
+    def _is_diff_start(self, offset=0):
+        line = self.peek(offset)
+        if line is None:
+            return False
+        if DIFF_START_RE.match(line):
+            if line.startswith("--- "):
+                nxt = self.peek(offset + 1)
+                return nxt is not None and (nxt.startswith("+++ ") or DIFF_OMITTED_RE.match(nxt))
+            return True
+        # Headless unified diff: +/- line with another +/- or @@ or omitted-diff within 6 lines
+        if self._is_diff_line_strict(line):
+            for k in range(1, 7):
+                nxt = self.peek(offset + k)
+                if nxt is None:
+                    break
+                if self._is_diff_line_strict(nxt) or DIFF_OMITTED_RE.match(nxt):
+                    return True
+        return False
+
+    def _is_dmesg_continuation(self, prev_line, cur_line):
+        """Lookahead: keep wrapped continuation lines inside dmesg <pre> blocks."""
+        if not prev_line or not cur_line.strip():
+            return False
+        if not DMESG_RE.match(prev_line) or DMESG_RE.match(cur_line):
+            return False
+        if _strip_quote_prefix(cur_line) is not None or HR_LINE_RE.match(cur_line):
+            return False
+        # Confirm dmesg or code continues right after the wrapped line.
+        nxt = self.peek(1)
+        return nxt is not None and (DMESG_RE.match(nxt) or not nxt.strip())
+
+    def _is_pre_start(self, offset=0):
+        line = self.peek(offset)
+        if line is None or not line.strip() or _list_match(line) is not None:
+            return False
+        if line.startswith("    ") or _has_strong_pre_signal(line):
+            return True
+        nxt = self.peek(offset + 1)
+        # Lookahead: bare '$' shell prompt followed by a command on the next line
+        if line.strip() == "$" and nxt is not None and nxt.strip():
+            return True
+        # Lookahead: C function signature followed by an opening '{' on the next line
+        if nxt is not None and re.match(r"^\s*\{\s*$", nxt):
+            if re.match(r"^\s*[A-Za-z_][\w:*&<> ]+\s+\w+\s*\([^)]*\)\s*(?:/\*.*\*/)?$", line):
+                return True
+        # Lookahead: block opener like 'gpio_keys {', '&gpio {', or 'static const struct ... = {'
+        # followed by an indented body or '}'/'};'
+        if re.match(r"^\s*(?:(?:&|[\w-]+:\s*)?[\w,@.-]+|(?:static|const|struct|enum|union|typedef)\b.*|.*=\s*)\{\s*$", line):
+            nb_off = self._next_nonblank_offset(offset + 1)
+            if nb_off is not None:
+                nb = self.peek(nb_off)
+                if nb.startswith(("    ", "\t")) or re.match(r"^\s*\};?\s*$", nb):
+                    return True
+        # Lookahead: COSTS-OFF EXPLAIN root node (e.g. ' Sort' / ' Append') before EXPLAIN child lines
+        if nxt is not None and line.startswith(" ") and EXPLAIN_LINE_RE.search(nxt):
+            return True
+        # Lookahead: SQL '-- ' comment directly preceding SQL/preformatted code
+        if nxt is not None and re.match(r"^\s*--\s+\S", line) and (SQL_LINE_RE.match(nxt) or _has_strong_pre_signal(nxt)):
+            return True
+        # Lookahead: C call/signature (e.g. 'foo(...)' or 'static struct ... *foo(arg,')
+        # followed by an indented body or continuation
+        if nxt is not None and nxt.startswith(("    ", "\t")):
+            if re.match(r"^\s*(?:[A-Za-z_][\w:*&<>\s]*[\s*&]+)?[A-Za-z_]\w*\s*\([^)]*(?:\)|,)\s*$", line):
+                return True
+        return False
+
+    # --- Grammar Rules ---
+
+    def parse_message(self):
+        """Parse leading headers, body AST, and optional trailing signature."""
+        while not self.eof() and (not self.peek().strip() or self.peek().startswith("# source:")):
+            self.advance()
+
+        leading_hdrs = []
+        if self.peek() is not None and (HEADER_RE.match(self.peek()) or MBOX_FROM_RE.match(self.peek())):
+            leading_hdrs = self.parse_header_block().headers
+            self.skip_blank_lines()
+
+        body_lines, sig_lines = _split_signature(self.lines[self.pos:])
+        body_parser = EmailParser(body_lines)
+        blocks = body_parser.parse_blocks()
+        if leading_hdrs:
+            blocks.insert(0, HeaderBlock(headers=leading_hdrs, is_leading=True))
+        return blocks, sig_lines
+
+    def parse_blocks(self):
+        """Parse a sequence of blocks until EOF."""
+        blocks = []
+        while not self.eof():
+            self.skip_blank_lines()
+            if self.eof():
                 break
-            item_lines.append(nxt.strip())
-            i += 1
-        items.append(f"<li>{linkify_and_escape(' '.join(item_lines))}</li>")
+            line = self.peek()
 
-    return f"<{tag}>\n" + "\n".join(items) + f"\n</{tag}>", i
+            if self._looks_like_header_block():
+                blocks.append(self.parse_header_block())
+            elif _strip_quote_prefix(line) is not None:
+                blocks.append(self.parse_quote_block())
+            elif line.lstrip().startswith("```"):
+                blocks.append(self.parse_fenced_code())
+            elif self._is_diff_start():
+                blocks.append(self.parse_diff_block())
+            elif HR_LINE_RE.match(line):
+                self.advance()
+                blocks.append(HrBlock())
+            elif _list_match(line) is not None:
+                blocks.append(self.parse_list())
+            elif self._is_pre_start():
+                blocks.extend(self.parse_pre_or_indented_prose())
+            else:
+                blocks.append(self.parse_paragraph())
+        return blocks
 
-
-def _looks_like_header_block(lines, start):
-    """Return True if `lines[start:]` begins with 2+ consecutive email header lines."""
-    count = 0
-    i = start
-    while i < len(lines):
-        line = lines[i]
-        if not line.strip():
-            break
-        if HEADER_RE.match(line):
-            count += 1
-            i += 1
-        elif count > 0 and line[0] in (" ", "\t"):
-            i += 1
-        else:
-            break
-    return count >= 2
-
-
-def _format_blocks(lines):
-    """Convert message body lines into HTML blocks, keeping diagrams/code in <pre>."""
-    out = []
-    i = 0
-    n = len(lines)
-
-    while i < n:
-        line = lines[i]
-        if not line.strip():
-            i += 1
-            continue
-
-        # 0. Mid-thread email header block (in files without <!-- horizontal-rule -->)
-        if _looks_like_header_block(lines, i):
-            hdrs = []
-            while i < n and lines[i].strip():
-                m = HEADER_RE.match(lines[i])
-                if m:
-                    hdrs.append([m.group(1), m.group(2).strip()])
-                elif hdrs and lines[i][0] in (" ", "\t"):
-                    hdrs[-1][1] = f"{hdrs[-1][1]} {lines[i].strip()}".strip()
+    def parse_header_block(self):
+        hdrs = []
+        if not self.eof() and MBOX_FROM_RE.match(self.peek()):
+            self.advance()
+        while not self.eof() and self.peek().strip():
+            line = self.peek()
+            m = HEADER_RE.match(line)
+            if m:
+                hdrs.append([m.group(1), m.group(2).strip()])
+                self.advance()
+            elif hdrs and line[0] in (" ", "\t"):
+                sub_m = HEADER_RE.match(line.lstrip())
+                if sub_m:
+                    hdrs.append([sub_m.group(1), sub_m.group(2).strip()])
                 else:
-                    break
-                i += 1
-            if hdrs:
-                if out:
-                    out.append("<hr>")
-                header_items = "".join(
-                    f"<dt>{escape(k)}</dt><dd>{linkify_and_escape(v)}</dd>"
-                    for k, v in hdrs
-                )
-                out.append(f'<dl class="msg-headers">{header_items}</dl>')
-                continue
+                    hdrs[-1][1] = f"{hdrs[-1][1]} {line.strip()}".strip()
+                self.advance()
+            else:
+                break
+        return HeaderBlock(headers=hdrs)
 
-        # 1. Quoted block (> ... or |> ...)
-        if _strip_quote_prefix(line) is not None:
-            inner = []
-            while i < n:
-                q = _strip_quote_prefix(lines[i])
-                if q is not None:
-                    inner.append(q)
-                    i += 1
-                else:
-                    break
-            out.append(f"<blockquote>\n{_format_blocks(inner)}\n</blockquote>")
-            continue
-
-        # 1b. Markdown-style fenced code block (``` ... ```)
-        if line.lstrip().startswith("```"):
-            fence_lines = []
-            i += 1
-            while i < n and not lines[i].lstrip().startswith("```"):
-                fence_lines.append(lines[i])
-                i += 1
-            if i < n and lines[i].lstrip().startswith("```"):
-                i += 1
-            out.append(f'<pre class="post-pre">{escape(chr(10).join(fence_lines), quote=False)}</pre>')
-            continue
-
-        # 2. Diff / Patch block
-        if DIFF_START_RE.match(line) and (
-            not line.startswith("--- ")
-            or (i + 1 < n and lines[i + 1].startswith("+++ "))
-        ):
-            diff_lines = []
-            while i < n:
-                cur = lines[i]
-                if not cur.strip():
-                    if i + 1 < n and DIFF_CONT_RE.match(lines[i + 1]):
-                        diff_lines.append(cur)
-                        i += 1
-                        continue
-                    break
-                if DIFF_CONT_RE.match(cur) or DIFF_START_RE.match(cur):
-                    diff_lines.append(cur)
-                    i += 1
-                else:
-                    break
-            out.append(f'<pre class="post-pre">{escape(chr(10).join(diff_lines), quote=False)}</pre>')
-            continue
-
-        # 3. Preformatted block (diagrams, ASCII tables, code, indented blocks)
-        # A single 4-space-indented line without strong signals that flows into unindented prose
-        # is a paragraph/quote indent (e.g. ">       When OS/360...\n>25 years ago..."), not <pre>.
-        is_prose_indent_only = (
-            _is_pre_line(line)
-            and not _has_strong_pre_signal(line)
-            and i + 1 < n
-            and lines[i + 1].strip()
-            and _strip_quote_prefix(lines[i + 1]) is None
-            and not _is_pre_line(lines[i + 1])
-            and not HR_LINE_RE.match(lines[i + 1])
-            and not LIST_ITEM_RE.match(lines[i + 1])
-        )
-        if _is_pre_line(line) and not is_prose_indent_only:
-            pre_lines = []
-            while i < n:
-                cur = lines[i]
-                if not cur.strip():
-                    # Keep blank lines inside a preformatted block if preformatting continues.
-                    j = i + 1
-                    while j < n and not lines[j].strip():
-                        j += 1
-                    if j < n and _strip_quote_prefix(lines[j]) is None and _is_pre_line(lines[j]):
-                        pre_lines.append("")
-                        i += 1
-                        continue
-                    break
-                if _strip_quote_prefix(cur) is not None:
-                    break
-                open_parens = sum(l.count("(") - l.count(")") for l in pre_lines)
-                if _is_pre_line(cur) or HR_LINE_RE.match(cur) or open_parens > 0 or pre_lines[-1].rstrip().endswith(","):
-                    pre_lines.append(cur)
-                    i += 1
-                else:
-                    break
-            out.append(f'<pre class="post-pre">{escape(chr(10).join(pre_lines), quote=False)}</pre>')
-            continue
-
-        # 4. Standalone horizontal divider
-        if HR_LINE_RE.match(line):
-            out.append('<hr class="msg-sep">')
-            i += 1
-            continue
-
-        # 5. Bullet or numbered list (only start numbered lists at small indices so wrapped numbers like '377.' don't trigger)
-        list_m = LIST_ITEM_RE.match(line)
-        if list_m and (list_m.group(2) is None or int(list_m.group(2)) <= 20):
-            list_html, i = _render_list(lines, i)
-            out.append(list_html)
-            continue
-
-        # 6. Flowing prose paragraph (always consume at least the current line)
-        para_lines = [line.strip()]
-        i += 1
+    @staticmethod
+    def _merge_wrapped_quote_orphans(inner):
+        """Rejoin short unquoted orphan words caused by hard-wrapping '> > ...' lines."""
+        out = []
+        i = 0
+        n = len(inner)
         while i < n:
-            cur = lines[i]
+            if (
+                out
+                and i + 1 < n
+                and _strip_quote_prefix(out[-1]) is not None
+                and _strip_quote_prefix(inner[i]) is None
+                and _strip_quote_prefix(inner[i + 1]) is not None
+                and inner[i].strip()
+                and len(out[-1]) >= 60
+                and len(inner[i]) < 40
+                and not inner[i].lstrip().startswith(("-", "*", "+", "#"))
+                and not re.match(r"^(?:Yes|No|Agreed|Done|Fixed|Thanks)[.!]?$", inner[i].strip(), re.I)
+            ):
+                first_word = inner[i].split()[0]
+                if len(out[-1]) + 1 + len(first_word) >= 68:
+                    out[-1] = out[-1].rstrip() + " " + inner[i].strip()
+                    i += 1
+                    continue
+            out.append(inner[i])
+            i += 1
+        return out
+
+    def parse_quote_block(self):
+        inner = []
+        while not self.eof():
+            q = _strip_quote_prefix(self.peek())
+            if q is None:
+                break
+            inner.append(q)
+            self.advance()
+        inner = self._merge_wrapped_quote_orphans(inner)
+        return QuoteBlock(children=EmailParser(inner).parse_blocks())
+
+    def parse_fenced_code(self):
+        self.advance()  # opening ```
+        fence_lines = []
+        while not self.eof() and not self.peek().lstrip().startswith("```"):
+            fence_lines.append(self.advance())
+        if not self.eof() and self.peek().lstrip().startswith("```"):
+            self.advance()
+        return PreBlock(lines=fence_lines)
+
+    def parse_diff_block(self):
+        diff_lines = []
+        while not self.eof():
+            cur = self.peek()
+            if not cur.strip():
+                nb_off = self._next_nonblank_offset()
+                if nb_off is not None and (
+                    DIFF_CONT_RE.match(self.peek(nb_off))
+                    or DIFF_START_RE.match(self.peek(nb_off))
+                    or (
+                        self.peek(nb_off).startswith(" ")
+                        and self._is_diff_start(nb_off)
+                    )
+                ):
+                    diff_lines.append(self.advance())
+                    continue
+                break
+            if DIFF_CONT_RE.match(cur) or DIFF_START_RE.match(cur):
+                diff_lines.append(self.advance())
+            elif (
+                diff_lines
+                and DIFF_OMITTED_RE.match(diff_lines[-1])
+                and (
+                    (self.peek(1) is not None and (DIFF_CONT_RE.match(self.peek(1)) or self._is_diff_start(1)))
+                    or (self.peek(1) == "" and self.peek(2) is not None and self.peek(2).startswith(" "))
+                )
+            ):
+                # Keep wrapped line immediately following '[... N diff lines omitted ...]'
+                diff_lines.append(self.advance())
+            else:
+                break
+        return DiffBlock(lines=diff_lines)
+
+    def parse_list(self):
+        first = _list_match(self.peek())
+        is_ordered = first[0]
+        items = []
+
+        while not self.eof():
+            lm = _list_match(self.peek())
+            if not lm or lm[0] != is_ordered:
+                break
+            para = [lm[2].strip()]
+            self.advance()
+
+            # Consume wrapped continuation lines of the current list item
+            while not self.eof():
+                nxt = self.peek()
+                if not nxt.strip():
+                    break
+                if (
+                    _list_match(nxt) is not None
+                    or _strip_quote_prefix(nxt) is not None
+                    or _has_strong_pre_signal(nxt)
+                    or HR_LINE_RE.match(nxt)
+                ):
+                    break
+                para.append(self.advance().strip())
+
+            item_blocks = [ParagraphBlock(lines=para)]
+
+            # Lookahead across blank lines (and optional indented sub-blocks) for the next item
+            nb_off = self._next_nonblank_offset()
+            if nb_off is not None:
+                nxt_lm = _list_match(self.peek(nb_off))
+                if nxt_lm and nxt_lm[0] == is_ordered:
+                    self.skip_blank_lines()
+                    items.append(ListItem(blocks=item_blocks))
+                    continue
+
+            items.append(ListItem(blocks=item_blocks))
+            break
+
+        if (
+            not is_ordered
+            and len(items) == 1
+            and len(items[0].blocks[0].lines) == 1
+            and re.match(r"^[A-Z][A-Za-z.-]*(?:\s+[A-Z][A-Za-z.-]*){0,2}$", items[0].blocks[0].lines[0])
+        ):
+            return ParagraphBlock(lines=[f"- {items[0].blocks[0].lines[0]}"])
+
+        return ListBlock(ordered=is_ordered, items=items)
+
+    def parse_pre_or_indented_prose(self):
+        """Consume a preformatted/indented region using lookahead, then classify sub-blocks."""
+        first = self.peek()
+        # Single indented prose line flowing directly into unindented prose
+        if (
+            first.strip() != "$"
+            and not _has_strong_pre_signal(first)
+            and self.peek(1) is not None
+            and self.peek(1).strip()
+            and _strip_quote_prefix(self.peek(1)) is None
+            and not self._is_pre_start(1)
+            and not HR_LINE_RE.match(self.peek(1))
+            and _list_match(self.peek(1)) is None
+        ):
+            return [self.parse_paragraph()]
+
+        raw_lines = []
+        while not self.eof():
+            cur = self.peek()
+            if not cur.strip():
+                nb_off = self._next_nonblank_offset()
+                if (
+                    nb_off is not None
+                    and _strip_quote_prefix(self.peek(nb_off)) is None
+                    and self._is_pre_start(nb_off)
+                ):
+                    raw_lines.append("")
+                    self.advance()
+                    continue
+                break
+            if _strip_quote_prefix(cur) is not None:
+                break
+            open_parens = sum(l.count("(") - l.count(")") for l in raw_lines)
+            if (
+                self._is_pre_start()
+                or HR_LINE_RE.match(cur)
+                or open_parens > 0
+                or (cur.strip() == "..." and self._is_pre_start(1))
+                or (raw_lines and raw_lines[-1].strip() == "$")
+                or (raw_lines and raw_lines[-1].rstrip().endswith(","))
+                or (raw_lines and self._is_dmesg_continuation(raw_lines[-1], cur))
+                or (any(POSTSCRIPT_LINE_RE.match(l) for l in raw_lines) and not cur.strip().endswith("."))
+                or (any(l.startswith("GPL Ghostscript ") for l in raw_lines) and ":" in cur)
+                or (any(SQL_LINE_RE.match(l) for l in raw_lines) and re.match(r"^\s*--\s+\S", cur))
+                or (any(PSQL_PROMPT_RE.match(l) for l in raw_lines) and re.match(r"^(?:SET|RESET|BEGIN|COMMIT|ROLLBACK|INSERT \d+ \d+|UPDATE \d+|DELETE \d+)$", cur.strip()))
+            ):
+                raw_lines.append(self.advance())
+            else:
+                break
+
+        # If the indented region begins with RFC headers (e.g. a forwarded RISKS/email),
+        # de-indent and parse it recursively as a QuoteBlock.
+        nonblank = [l for l in raw_lines if l.strip()]
+        if nonblank and all(l.startswith("    ") for l in nonblank):
+            min_indent = min(len(l) - len(l.lstrip(" ")) for l in nonblank)
+            if min_indent >= 4:
+                deindented = [l[min_indent:] if len(l) >= min_indent else "" for l in raw_lines]
+                if EmailParser(deindented)._looks_like_header_block():
+                    return [QuoteBlock(children=EmailParser(deindented).parse_blocks())]
+
+        result = self._classify_pre_region(raw_lines)
+        # If the region ended with an indented prose line that wraps directly into
+        # unindented prose (no blank line), merge the continuation into that paragraph.
+        if (
+            result
+            and isinstance(result[-1], ParagraphBlock)
+            and not self.eof()
+            and self.peek().strip()
+            and _strip_quote_prefix(self.peek()) is None
+            and not self._is_pre_start()
+            and not HR_LINE_RE.match(self.peek())
+            and _list_match(self.peek()) is None
+            and not self._looks_like_header_block()
+            and not self._is_diff_start()
+        ):
+            result[-1].lines.extend(self.parse_paragraph().lines)
+        return result
+
+    def _classify_pre_region(self, lines):
+        """Split a collected pre/indented region on blank lines into prose vs <pre>."""
+        subblocks = []
+        cur = []
+        for l in lines:
+            if not l.strip():
+                if cur:
+                    subblocks.append(cur)
+                    cur = []
+            else:
+                cur.append(l)
+        if cur:
+            subblocks.append(cur)
+
+        if not subblocks:
+            return []
+
+        kinds = [_is_indented_prose(sb) for sb in subblocks]
+        if not any(kinds):
+            return [PreBlock(lines=lines)]
+
+        result = []
+        pre_acc = []
+        for sb, is_prose in zip(subblocks, kinds):
+            if is_prose:
+                if pre_acc:
+                    result.append(PreBlock(lines=pre_acc))
+                    pre_acc = []
+                result.append(ParagraphBlock(lines=[l.strip() for l in sb]))
+            else:
+                if pre_acc:
+                    pre_acc.append("")
+                pre_acc.extend(sb)
+        if pre_acc:
+            result.append(PreBlock(lines=pre_acc))
+        return result
+
+    def parse_paragraph(self):
+        para_lines = [self.advance().strip()]
+        while not self.eof():
+            cur = self.peek()
             if not cur.strip():
                 break
-            cur_list = LIST_ITEM_RE.match(cur)
             if (
                 _strip_quote_prefix(cur) is not None
                 or cur.lstrip().startswith("```")
-                or _is_pre_line(cur)
+                or self._is_pre_start()
                 or HR_LINE_RE.match(cur)
-                or _looks_like_header_block(lines, i)
-                or (cur_list and (cur_list.group(2) is None or int(cur_list.group(2)) <= 20))
-                or (DIFF_START_RE.match(cur) and (not cur.startswith("--- ") or (i + 1 < n and lines[i + 1].startswith("+++ "))))
+                or self._looks_like_header_block()
+                or _list_match(cur) is not None
+                or self._is_diff_start()
             ):
                 break
-            para_lines.append(cur.strip())
-            i += 1
-        out.append(f"<p>{linkify_and_escape(' '.join(para_lines))}</p>")
+            para_lines.append(self.advance().strip())
+        return ParagraphBlock(lines=para_lines)
 
+
+# --- HTML Renderer ---
+
+
+_CLANG_FORMAT = shutil.which("clang-format")
+_DTS_HINT_RE = re.compile(
+    r"(?:\bcompatible\s*=|<\s*&[\w-]+|\b(?:pinctrl-\d+|gpios|reg|interrupts|clocks|status)\s*=)"
+)
+_HASKELL_HINT_RE = re.compile(
+    r"(?:^\s*--\s*\||::\s*(?:\[?[A-Z]\w*|forall\b)|\b(?:newtype|deriving)\b)"
+)
+_C_HINT_RE = re.compile(
+    r"(?:^\s*#(?:include|define|ifdef|ifndef|endif)\b|\b(?:struct|typedef|static|extern|inline|const|volatile|unsigned|void|int|char|long|short|size_t|uint\d+_t|int\d+_t|return|sizeof)\b)"
+)
+_NON_C_RE = re.compile(
+    r"(?:^\s*(?:[$%]\s+|SELECT\b|INSERT\b|UPDATE\b|DELETE\b|CREATE\b|EXPLAIN\b|def\s+\w+|import\s+\w+|from\s+\w+\s+import|fn\s+\w+|let\s+(?:mut\s+)?\w+|func\s+\w+|package\s+\w+|diff\s+--git|@@\s+[-+]))",
+    re.IGNORECASE,
+)
+
+
+def _detect_code_language(lines):
+    """Heuristically detect if a PreBlock is C code."""
+    text = "\n".join(lines)
+    if not text.strip():
+        return None
+    if BOX_DRAWING_RE.search(text) or ASCII_DIAGRAM_RE.search(text):
+        return None
+    if any(DMESG_RE.match(l.lstrip()) or _NON_C_RE.match(l) for l in lines):
+        return None
+    # Skip unified/context diffs
+    diff_lines = sum(1 for l in lines if l.startswith(("+", "-")) and not l.startswith(("++", "--")))
+    if diff_lines >= 2:
+        return None
+
+    if any(_DTS_HINT_RE.search(l) for l in lines) and "{" in text and "}" in text:
+        return "dts"
+
+    if any(_HASKELL_HINT_RE.search(l) for l in lines):
+        return "haskell"
+
+    if any(SHELL_LINE_RE.match(l) or re.match(r"^\s*\$\s+\S", l) for l in lines):
+        return "bash"
+
+    has_c_kw = any(_C_HINT_RE.search(l) for l in lines)
+    has_braces = "{" in text and "}" in text
+    semicolons = sum(1 for l in lines if l.rstrip().endswith(";"))
+    if has_c_kw and (has_braces or semicolons >= 2 or "#include" in text):
+        return "c"
+    return None
+
+
+@lru_cache(maxsize=2048)
+def _clang_format_c(code):
+    """Run clang-format on a C snippet, returning formatted text or original on failure."""
+    if not _CLANG_FORMAT:
+        return code
+    try:
+        res = subprocess.run(
+            [_CLANG_FORMAT, "--assume-filename=snippet.c"],
+            input=code,
+            text=True,
+            capture_output=True,
+            timeout=2,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.rstrip("\n")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return code
+
+
+def _format_pre_block(blk):
+    """Detect language and apply clang-format for C PreBlocks."""
+    lang = _detect_code_language(blk.lines)
+    if lang != "c":
+        return PreBlock(lines=blk.lines, lang=lang) if lang else blk
+    # Skip clang-format on elided pseudocode ('...') so missing semicolons aren't collapsed
+    if any(l.strip() == "..." for l in blk.lines):
+        return PreBlock(lines=blk.lines, lang="c")
+    dedented = textwrap.dedent("\n".join(blk.lines)).strip("\n")
+    formatted = _clang_format_c(dedented)
+    return PreBlock(lines=formatted.splitlines(), lang="c")
+
+
+def _diff_summary(lines):
+    """Build a concise <summary> label for a DiffBlock."""
+    files = []
+    for l in lines:
+        if l.startswith("diff --git "):
+            parts = l.split()
+            if len(parts) >= 4:
+                name = parts[3].removeprefix("b/")
+                if name not in files:
+                    files.append(name)
+        elif l.startswith("+++ "):
+            name = l[4:].split("\t", 1)[0].strip().removeprefix("b/")
+            if name and name != "/dev/null" and name not in files:
+                files.append(name)
+    added = sum(1 for l in lines if l.startswith("+") and not l.startswith("+++"))
+    removed = sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))
+    if len(files) == 1:
+        head = f"Diff: {files[0]}"
+    elif len(files) > 1:
+        head = f"Diff: {len(files)} files"
+    else:
+        head = "Diff"
+    return f"{head} (+{added}/-{removed}, {len(lines)} lines)"
+
+
+def _render_blocks(blocks):
+    """Render AST blocks into HTML."""
+    out = []
+    for blk in blocks:
+        if isinstance(blk, HeaderBlock):
+            if out and not blk.is_leading:
+                out.append("<hr>")
+            items = "".join(
+                f"<dt>{escape(k)}</dt><dd>{linkify_and_escape(v)}</dd>"
+                for k, v in blk.headers
+            )
+            out.append(f'<dl class="msg-headers">{items}</dl>')
+        elif isinstance(blk, QuoteBlock):
+            inner_html = _render_blocks(blk.children)
+            plain_words = len(re.sub(r"<[^>]+>", " ", inner_html).split())
+            if plain_words >= 75 or ("<blockquote>" in inner_html and plain_words >= 40):
+                out.append(
+                    f'<details class="post-quote">\n'
+                    f'<summary>Quoted text ({plain_words} words)</summary>\n'
+                    f'<blockquote>\n{inner_html}\n</blockquote>\n'
+                    f'</details>'
+                )
+            else:
+                out.append(f"<blockquote>\n{inner_html}\n</blockquote>")
+        elif isinstance(blk, DiffBlock):
+            summary = escape(_diff_summary(blk.lines))
+            body = escape(chr(10).join(blk.lines), quote=False)
+            out.append(f'<details class="post-diff">\n<summary>{summary}</summary>\n<pre class="post-pre">{body}</pre>\n</details>')
+        elif isinstance(blk, PreBlock):
+            diffstat_count = sum(1 for l in blk.lines if DIFFSTAT_RE.match(l))
+            if len(blk.lines) >= 8 and diffstat_count >= 6 and diffstat_count * 2 >= len(blk.lines):
+                summary = escape(f"Diffstat ({diffstat_count} files)")
+                body = escape(chr(10).join(blk.lines), quote=False)
+                out.append(f'<details class="post-diff">\n<summary>{summary}</summary>\n<pre class="post-pre">{body}</pre>\n</details>')
+            else:
+                blk = _format_pre_block(blk)
+                lang_attr = f' data-lang="{escape(blk.lang)}"' if blk.lang else ""
+                out.append(f'<pre class="post-pre"{lang_attr}>{escape(chr(10).join(blk.lines), quote=False)}</pre>')
+        elif isinstance(blk, HrBlock):
+            out.append('<hr class="msg-sep">')
+        elif isinstance(blk, ListBlock):
+            tag = "ol" if blk.ordered else "ul"
+            li_html = "\n".join(
+                f"<li>{linkify_and_escape(' '.join(item.blocks[0].lines))}</li>"
+                for item in blk.items
+            )
+            out.append(f"<{tag}>\n{li_html}\n</{tag}>")
+        elif isinstance(blk, ParagraphBlock):
+            out.append(f"<p>{linkify_and_escape(' '.join(blk.lines))}</p>")
     return "\n".join(out)
 
 
 def format_email_message(raw_post):
     """Format a plain-text email/Usenet message into readable HTML."""
     normalized = raw_post.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
-    lines = normalized.splitlines()
-
-    headers, body_lines = _parse_headers(lines)
-    body_lines, sig_lines = _split_signature(body_lines)
+    blocks, sig_lines = EmailParser(normalized.splitlines()).parse_message()
 
     parts = []
-    if headers:
-        header_items = "".join(
-            f"<dt>{escape(k)}</dt><dd>{linkify_and_escape(v)}</dd>"
-            for k, v in headers
-        )
-        parts.append(f'<dl class="msg-headers">{header_items}</dl>')
-
-    body_html = _format_blocks(body_lines)
-    if body_html:
-        parts.append(body_html)
+    rendered_body = _render_blocks(blocks)
+    if rendered_body:
+        parts.append(rendered_body)
 
     if sig_lines:
         sig_html = "<br>".join(linkify_and_escape(line.rstrip()) for line in sig_lines)
