@@ -142,6 +142,54 @@ def _strip_quote_prefix(line):
     return m.group(1) if m else None
 
 
+_CONTROL_KW_RE = re.compile(r"^(?:else\s+if|if|while|for|switch|catch|synchronized)\s*\(")
+_NUMBERED_LINE_RE = re.compile(r"^\s*\d+:\s+(.*)$")
+_FILENAME_LABEL_RE = re.compile(
+    r"^\s*[\w./-]+\.(?:c|h|cc|cpp|hpp|rs|go|py|java|js|ts|sh|sql):\s*$"
+)
+
+
+def _is_control_header(stripped):
+    """Return True if stripped is a control-flow header like if/for/while(...) [{]."""
+    m = _CONTROL_KW_RE.match(stripped)
+    if not m:
+        return False
+    depth = 0
+    in_quote = None
+    escaped = False
+    end_idx = -1
+    for i in range(m.end() - 1, len(stripped)):
+        ch = stripped[i]
+        if escaped:
+            escaped = False
+            continue
+        if in_quote:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end_idx = i
+                break
+    if end_idx == -1:
+        return False
+    rest = stripped[end_idx + 1:].strip()
+    if not rest or rest == "{":
+        return True
+    if rest.startswith(("//", "/*")):
+        return True
+    if rest.startswith("{") and rest[1:].strip().startswith(("//", "/*")):
+        return True
+    return False
+
+
 def _has_strong_pre_signal(line):
     """Return True if a single line has diagram, table, log, or code signals."""
     if not line.strip() or _list_match(line) is not None:
@@ -164,11 +212,19 @@ def _has_strong_pre_signal(line):
     ):
         return True
     stripped = line.strip()
+    if _is_control_header(stripped):
+        return True
+    if re.match(r"^(?:return(?:\s+[^;]+)?|break|continue|goto\s+\w+|throw\s+[^;]+);\s*(?://.*|/\*.*\*/)?$", stripped):
+        return True
     if stripped.startswith(("+", "-")) and len(stripped) > 1 and stripped[1] in (" ", "\t", "#", "{", "}"):
         return True
     if stripped.endswith("\\") and (stripped.startswith(("+", "-")) or ";" in stripped or "{" in stripped):
         return True
-    if stripped.endswith(";") and ("(" in stripped or "=" in stripped or "->" in stripped or "[" in stripped):
+    no_comment = re.sub(r"\s+(?://.*|/\*.*\*/)$", "", stripped)
+    if no_comment.endswith(";") and ("(" in no_comment or "=" in no_comment or "->" in no_comment or "[" in no_comment):
+        return True
+    num_m = _NUMBERED_LINE_RE.match(line)
+    if num_m and _has_strong_pre_signal(num_m.group(1)):
         return True
     return False
 
@@ -330,11 +386,27 @@ class EmailParser:
         # Lookahead: SQL '-- ' comment directly preceding SQL/preformatted code
         if nxt is not None and re.match(r"^\s*--\s+\S", line) and (SQL_LINE_RE.match(nxt) or _has_strong_pre_signal(nxt)):
             return True
+        # Lookahead: C/C++/Java '//' or '/*' comment directly preceding code
+        if re.match(r"^\s*(?://|/\*)", line):
+            nb_off = self._next_nonblank_offset(offset + 1)
+            while nb_off is not None and re.match(r"^\s*(?://|/\*|\*)", self.peek(nb_off)):
+                nb_off = self._next_nonblank_offset(nb_off + 1)
+            if nb_off is not None and _has_strong_pre_signal(self.peek(nb_off)):
+                return True
         # Lookahead: C call/signature (e.g. 'foo(...)' or 'static struct ... *foo(arg,')
         # followed by an indented body or continuation
         if nxt is not None and nxt.startswith(("    ", "\t")):
             if re.match(r"^\s*(?:[A-Za-z_][\w:*&<>\s]*[\s*&]+)?[A-Za-z_]\w*\s*\([^)]*(?:\)|,)\s*$", line):
                 return True
+        # Lookahead: numbered code line with an unclosed function call (e.g. '322: dev_err(ctrl->device,')
+        num_m = _NUMBERED_LINE_RE.match(line)
+        if num_m and nxt is not None and _NUMBERED_LINE_RE.match(nxt):
+            body = num_m.group(1)
+            if re.search(r"\b[A-Za-z_]\w*\(", body) and body.count("(") > body.count(")"):
+                return True
+        # Lookahead: standalone filename label (e.g. 'fabrics.c:') directly before a code block
+        if _FILENAME_LABEL_RE.match(line) and self._is_pre_start(offset + 1):
+            return True
         return False
 
     # --- Grammar Rules ---
@@ -681,6 +753,9 @@ _DTS_HINT_RE = re.compile(
 _HASKELL_HINT_RE = re.compile(
     r"(?:^\s*--\s*\||::\s*(?:\[?[A-Z]\w*|forall\b)|\b(?:newtype|deriving)\b)"
 )
+_JAVA_HINT_RE = re.compile(
+    r"(?:\bSystem\.(?:out|err)\.|^\s*import\s+java\.|\bpublic\s+static\s+void\s+main\b|\b(?:BigInteger|BigDecimal|SecureRandom|ArrayList|HashMap|StringBuilder)\b|\b(?:byte|int|long|short|char|double|float|String|boolean)\s*\[\s*\]\s+\w+|\bboolean\b|\bnew\s+[A-Z]\w*\s*\()"
+)
 _C_HINT_RE = re.compile(
     r"(?:^\s*#(?:include|define|ifdef|ifndef|endif)\b|\b(?:struct|typedef|static|extern|inline|const|volatile|unsigned|void|int|char|long|short|size_t|uint\d+_t|int\d+_t|return|sizeof)\b)"
 )
@@ -713,9 +788,18 @@ def _detect_code_language(lines):
     if any(SHELL_LINE_RE.match(l) or re.match(r"^\s*\$\s+\S", l) for l in lines):
         return "bash"
 
-    has_c_kw = any(_C_HINT_RE.search(l) for l in lines)
     has_braces = "{" in text and "}" in text
     semicolons = sum(1 for l in lines if l.rstrip().endswith(";"))
+    if (
+        any(_JAVA_HINT_RE.search(l) for l in lines)
+        and "#include" not in text
+        and "std::" not in text
+        and "->" not in text
+        and (has_braces or semicolons >= 2)
+    ):
+        return "java"
+
+    has_c_kw = any(_C_HINT_RE.search(l) for l in lines)
     if has_c_kw and (has_braces or semicolons >= 2 or "#include" in text):
         return "c"
     return None
@@ -746,8 +830,8 @@ def _format_pre_block(blk):
     lang = _detect_code_language(blk.lines)
     if lang != "c":
         return PreBlock(lines=blk.lines, lang=lang) if lang else blk
-    # Skip clang-format on elided pseudocode ('...') so missing semicolons aren't collapsed
-    if any(l.strip() == "..." for l in blk.lines):
+    # Skip clang-format on elided pseudocode ('...') or line-numbered snippets
+    if any(l.strip() == "..." or _NUMBERED_LINE_RE.match(l) for l in blk.lines):
         return PreBlock(lines=blk.lines, lang="c")
     dedented = textwrap.dedent("\n".join(blk.lines)).strip("\n")
     formatted = _clang_format_c(dedented)

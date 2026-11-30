@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "search" / "messages.json"
 DIFF_SQL_PATH = ROOT / "search" / "diff.sql"
 MAX_STMT_BYTES = 32_000
+MAX_DELETE_CLAUSES = 40
 
 
 def sql_quote(value):
@@ -89,23 +90,48 @@ def build_diff_sql(to_delete, to_upsert):
     lines = []
 
     if to_delete:
+        by_slug = {}
+        for slug, msg_num in to_delete:
+            by_slug.setdefault(slug, []).append(str(msg_num))
+
         batch = []
         batch_bytes = 0
 
         def flush_deletes():
+            nonlocal batch_bytes
             if not batch:
                 return
             lines.append("DELETE FROM messages WHERE " + " OR ".join(batch) + ";")
             batch.clear()
+            batch_bytes = 0
 
-        for slug, msg_num in to_delete:
-            clause = f"(slug = {sql_quote(slug)} AND msg_num = {msg_num})"
-            clause_bytes = len(clause.encode("utf-8")) + 4
-            if batch and batch_bytes + clause_bytes > MAX_STMT_BYTES:
-                flush_deletes()
-                batch_bytes = 0
-            batch.append(clause)
-            batch_bytes += clause_bytes
+        for slug, nums in by_slug.items():
+            prefix = f"(slug = {sql_quote(slug)} AND msg_num IN ("
+            suffix = "))"
+            overhead = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8")) + 4
+            i = 0
+            while i < len(nums):
+                if batch and (
+                    len(batch) >= MAX_DELETE_CLAUSES
+                    or batch_bytes + overhead + len(nums[i]) > MAX_STMT_BYTES
+                ):
+                    flush_deletes()
+                chunk = []
+                chunk_bytes = overhead
+                while i < len(nums):
+                    item = nums[i]
+                    item_bytes = len(item) + (2 if chunk else 0)
+                    if chunk and batch_bytes + chunk_bytes + item_bytes > MAX_STMT_BYTES:
+                        break
+                    chunk.append(item)
+                    chunk_bytes += item_bytes
+                    i += 1
+                if len(chunk) == 1:
+                    clause = f"(slug = {sql_quote(slug)} AND msg_num = {chunk[0]})"
+                else:
+                    clause = f"{prefix}{', '.join(chunk)}{suffix}"
+                batch.append(clause)
+                batch_bytes += len(clause.encode("utf-8")) + 4
         flush_deletes()
 
     if to_upsert:
