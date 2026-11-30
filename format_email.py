@@ -758,6 +758,9 @@ _HASKELL_HINT_RE = re.compile(
 _JAVA_HINT_RE = re.compile(
     r"(?:\bSystem\.(?:out|err)\.|^\s*import\s+java\.|\bpublic\s+static\s+void\s+main\b|\b(?:BigInteger|BigDecimal|SecureRandom|ArrayList|HashMap|StringBuilder)\b|\b(?:byte|int|long|short|char|double|float|String|boolean)\s*\[\s*\]\s+\w+|\bboolean\b|\bnew\s+[A-Z]\w*\s*\()"
 )
+_LLVM_HINT_RE = re.compile(
+    r"(?:^\s*;\s*Function Attrs:|^\s*attributes\s+#\d+\s*=\s*\{|^\s*(?:define|declare)\s+(?:[\w.*<>]+\s+)*@[A-Za-z0-9_.$]+\s*\(|^\s*target\s+(?:datalayout|triple)\s*=|^\s*source_filename\s*=|^\s*[%@][A-Za-z0-9_.$]+\s*=\s*(?:(?:tail\s+|musttail\s+|notail\s+)?call|invoke|load|store|alloca|getelementptr|bitcast|inttoptr|ptrtoint|trunc|zext|sext|fptrunc|fpext|fptoui|fptosi|uitofp|sitofp|addrspacecast|icmp|fcmp|phi|select|extractvalue|insertvalue|extractelement|insertelement|shufflevector|add|sub|mul|udiv|sdiv|fdiv|urem|srem|frem|shl|lshr|ashr|and|or|xor|atomicrmw|cmpxchg|landingpad|catchpad|cleanuppad|va_arg|freeze|type\b|(?:internal|private|external|common|weak|weak_odr|linkonce|linkonce_odr|available_externally|appending|extern_weak|thread_local|unnamed_addr|local_unnamed_addr|constant|global|alias)\b)|^\s*(?:tail\s+|musttail\s+|notail\s+)?(?:call|invoke)\s+(?:[\w.*<>]+\s+)+@[A-Za-z0-9_.$]+\s*\(|^\s*!\d+\s*=\s*(?:!|distinct\s+!|metadata\s+!)|^\s*(?:ret|br|store)\s+(?:void\b|label\b|i\d+\b|ptr\b))"
+)
 _C_HINT_RE = re.compile(
     r"(?:^\s*#(?:include|define|ifdef|ifndef|endif)\b|\b(?:struct|typedef|static|extern|inline|const|volatile|unsigned|void|int|char|long|short|size_t|uint\d+_t|int\d+_t|return|sizeof)\b)"
 )
@@ -768,7 +771,7 @@ _NON_C_RE = re.compile(
 
 
 def _detect_code_language(lines):
-    """Heuristically detect if a PreBlock is C code."""
+    """Heuristically detect the language of a PreBlock."""
     text = "\n".join(lines)
     if not text.strip():
         return None
@@ -789,6 +792,9 @@ def _detect_code_language(lines):
 
     if any(SHELL_LINE_RE.match(l) or re.match(r"^\s*\$\s+\S", l) for l in lines):
         return "bash"
+
+    if any(_LLVM_HINT_RE.search(l) for l in lines):
+        return "llvm"
 
     has_braces = "{" in text and "}" in text
     semicolons = sum(1 for l in lines if l.rstrip().endswith(";"))
