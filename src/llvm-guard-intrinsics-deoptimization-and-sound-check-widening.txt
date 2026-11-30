@@ -1,0 +1,2504 @@
+---
+title: LLVM Guard Intrinsics, Deoptimization, and Sound Check Widening
+topic: Compilers
+author: 4 participants
+origin: llvm-dev
+---
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Tue, 16 Feb 2016 18:06:25 -0800
+Message-ID: <CAMiUf7cs_NO-ib32+iX50vvO7Au3p-juDDiJcvbO0avW-vfPKA@mail.gmail.com>
+
+This is a proposal to add guard intrinsics to LLVM.
+
+Couple of glossary items: when I say "interpreter" I mean "the most
+conservative tier in the compilation stack" which can be an actual
+interpreter, a "splat compiler" or even a regular JIT that doesn't
+make optimistic assumptions.  By "bailing out to the interpreter" I
+mean "side exit" as defined by Philip in
+http://www.philipreames.com/Blog/2015/05/20/deoptimization-terminology/
+
+
+# high level summary
+
+Guard intrinsics are intended to represent "if (!cond) leave();" like
+control flow in a structured manner.  This kind of control flow is
+abundant in IR coming from safe languages due to things like range
+checks and null checks (and overflow checks, in some cases).  From a
+high level, there are two distinct motivations for introducing guard
+intrinsics:
+
+ - To keep control flow as simple and "straight line"-like as is
+   reasonable
+
+ - To allow certain kinds of "widening" transforms that cannot be
+   soundly done in an explicit "check-and-branch" control flow
+   representation
+
+## straw man specification
+
+Signature:
+
+```
+declare void @llvm.guard_on(i1 %predicate) ;; requires [ "deopt"(...) ]
+```
+
+Semantics:
+
+`@llvm.guard_on` bails out to the interpreter (i.e. "deoptimizes" the
+currently execution function) if `%predicate` is `false`, meaning that
+after `@llvm.guard_on(i1 %t)` has executed `%t` can be assumed to be
+true.  In this way, it is close to `@llvm.assume` or an `assert`, with
+one very important difference -- `@llvm.guard_on(i1 <false>)` is well
+defined (and not UB).  `@llvm.guard_on` on a false predicate bails to
+the interpreter and that is always safe (but slow), and so
+`@llvm.guard_on(i1 false)` is basically a `noreturn` call that
+unconditionally transitions the current compilation to the
+interpreter.
+
+Bailing out to the interpreter involves re-creating the state of the
+interpreter frames as-if the compilee had been executing in the
+interpreter all along.  This state is represented and maintained using
+a `"deopt"` operand bundle attached to the call to `@llvm.guard_on`.
+The verifier will reject calls to `@llvm.guard_on` without a `"deopt"`
+operand bundle.  `@llvm.guard_on` cannot be `invoke`ed (that would be
+meaningless anyway, since the method it would've "thrown" into is
+about to go away).
+
+
+Example:
+
+```
+  ...
+  %rangeCheck0 = icmp ult i32 %arg0, 10
+  call void @llvm.guard_on(i1 %rangeCheck0) [ "deopt"(/* deopt state 0 */) ]
+  %rangeCheck1 = icmp ult i32 %arg0, 12
+  call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt state 1 */) ]
+  ...
+```
+
+
+# details: motivation & alternatives
+
+As specified in the high level summary, there are two key motivations.
+
+The first, more obvious one is that we want the CFG to be less
+complex, even if that involves "hiding" control flow in guard
+intrinsics.  I expect this to benefit both compile time and
+within-a-block optimization.
+
+The second, somewhat less obvious motivation to use guard intrinsics
+instead of explicit control flow is to allow check widening.
+
+## check widening
+
+Consider:
+
+```
+  ...
+  %rangeCheck0 = icmp ult i32 6, %len   ;; for a[6]
+  call void @llvm.guard_on(i1 %rangeCheck0) [ "deopt"(/* deopt state 0 */) ]
+  call void @printf("hello world")
+  %rangeCheck1 = icmp ult i32 7, %len   ;; for a[7]
+  call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt state 1 */) ]
+  access a[6] and a[7]
+  ...
+```
+
+we'd like to optimize it to
+
+```
+  ...
+  %rangeCheckWide = icmp ult i32 7, %len
+  call void @llvm.guard_on(i1 %rangeCheckWide) [ "deopt"(/* deopt state 0 */) ]
+  call void @printf("hello world")
+  ;; %rangeCheck1 = icmp ult i32 7, %len  ;; not needed anymore
+  ;; call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt state 1 */) ]
+  access a[6] and a[7]
+  ...
+```
+
+This way we do a range check only on `7` -- if `7` is within bounds,
+then we know `6` is too.  This transform is sound only because we know
+that the guard on `7 ult %len` will not simply throw an exception if
+the said predicate fails, but will bail out to the interpreter with
+the abstract state `/* deopt state 0 */`.  In fact, if `%len` is `7`,
+the pre-transform program is supposed to print `"hello world"` and
+*then* throw an exception, and bailing out to the interpreter with `/*
+deopt state 0 */` will do exactly that.
+
+In other words, we're allowed to do speculative and aggressive
+transforms that make a guard fail that wouldn't have in the initial
+program.  This is okay because a failed guard only bails to the
+interpreter, and the interpreter always Does The Right Thing(TM).  In
+fact, it is correct (though unwise) to replace every guard's predicate
+with `false`.
+
+## the problem with check widening and explicit control flow
+
+Widening is difficult to get right in an explicit "check-and-branch"
+representation.  For instance, the above example in a
+"check-and-branch" representation would be (in pseudo C, and excluding
+the printf):
+
+```
+  ...
+  if (!(6 < %len)) { call @side_exit() [ "deopt"(P) ]; unreachable; }
+  if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+  ...
+```
+
+The following transform is invalid:
+
+```
+  ...
+  if (!(7 < %len)) { call @side_exit() [ "deopt"(P) ]; unreachable; }
+  if (!(true)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+  ...
+```
+
+since we do not know if the first side exit had been optimized under
+the assumption `!(6 < %len)` (via JumpThreading etc.).  E.g. the
+"original" IR could have been
+
+```
+  ...
+  if (!(6 < %len)) { call @side_exit() [ "deopt"(!(6 < %len)) ]; unreachable; }
+  if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+  ...
+```
+
+which got optimized to
+
+```
+  ...
+  if (!(6 < %len)) { call @side_exit() [ "deopt"(true) ]; unreachable; }
+  if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+  ...
+```
+
+before the widening transform. The widening transform will now
+effectively pass in an incorrect value for `!(6 < %len)`.
+
+This isn't to say it is impossible to do check widening in a explicit
+control flow representation, just that is more natural to do it with
+guards.
+
+
+# details: semantics
+
+## as-if control flow
+
+The observable behavior of `@llvm.guard_on` is specified as:
+
+```
+  void @llvm.guard_on(i1 %pred) {
+  entry:
+    %unknown_cond = < unknown source >
+    %cond = and i1 %unknown_cond, %pred
+    br i1 %cond, label %left, label %right
+
+  left:
+    call void @bail_to_interpreter() [ "deopt"() ] noreturn
+    unreachable
+
+  right:
+    ret void
+  }
+```
+
+So, precisely speaking, `@llvm.guard_on` is guaranteed to bail to the
+interpreter if `%pred` is false, but it **may** bail to the
+interpreter if `%pred` is true.  It is this bit that lets us soundly
+widen `%pred`, since all we're doing is "refining" `< unknown source >`.
+
+`@bail_to_interpreter` does not return to the current compilation, but
+it returns to the `"deopt"` continuation that is has been given (once
+inlined, the empty "deopt"() continuation will be fixed up to have the right
+continuation).
+
+
+## applicable optimizations
+
+Apart from widening, most of the optimizations we're interested in are
+what's allowed by an equivalent `@llvm.assume`.  Any conditional
+branches dominated by a guard on the same condition can be folded,
+multiple guards on the same condition can be CSE'ed, loop invariant
+guards can be hoisted out of loops etc.
+
+Ultimately, we'd like to recover the same quality of optimization as
+we currently get from the "check-and-branch" representation.  With the
+"check-and-branch" representation, the optimizer is able to sink
+stores and computation into the slow path. This is something it cannot
+do in the guard_on representation, and we'll have to lower the
+guard_on representation to the "check-and-branch" representation at a
+suitable point in the pipeline to get this kind of optimization.
+
+## lowering
+
+At some point in the compilation pipeline, we will have to lower
+`@llvm.guard_on` into explicit control flow, by "inlining" "an
+implementation" of `@llvm.guard_on` (or by some other means).  I don't
+have a good sense on when in the pipeline this should be done -- the
+answer will depend on what we find as we make LLVM more aggressive
+around optimizing guards.
+
+## environments without support for bailing to the interpreter
+
+Our VM has deeply integrated support for deoptimizations, but not all
+language runtimes do.  If there is a need for non deoptimizing guards, we
+can consider introducing a variant of `@llvm.guard_on`:
+
+```
+declare void @llvm.exception_on(i1 %predicate, i32 %exceptionKind)
+```
+
+with this one having the semantics that it always throws an exception
+if `%predicate` fails.  Only the non-widening optimizations for
+`@llvm.guard_on` will apply to `@llvm.exception_on`.
+
+## memory effects (unresolved)
+
+[I haven't come up with a good model for the memory effects of
+ `@llvm.guard_on`, suggestions are very welcome.]
+
+I'd really like to model `@llvm.guard_on` as a readonly function,
+since it does not write to memory if it returns; and e.g. forwarding
+loads across a call to `@llvm.guard_on` should be legal.
+
+However, I'm in a quandary around representing the "may never return"
+aspect of `@llvm.guard_on`: I have to make it illegal to, say, hoist a
+load form `%ptr` across a guard on `%ptr != null`.  There are couple
+of ways I can think of dealing with this, none of them are both easy
+and neat:
+
+ - State that since `@llvm.guard_on` could have had an infinite loop
+   in it, it may never return. Unfortunately, the LLVM IR has some
+   rough edges on readonly infinite loops (since C++ disallows that),
+   so LLVM will require some preparatory work before we can do this
+   soundly.
+
+ - State that `@llvm.guard_on` can unwind, and thus has non-local
+   control flow.  This can actually work (and is pretty close to
+   the actual semantics), but is somewhat of hack since
+   `@llvm.guard_on` doesn't _really_ throw an exception.
+
+  - Special case `@llvm.guard_on` (yuck!).
+
+What do you think?
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Philip Reames via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Wed, 17 Feb 2016 15:40:34 -0800
+Message-ID: <56C504F2.4020608@philipreames.com>
+
+On 02/16/2016 06:06 PM, Sanjoy Das wrote:
+> This is a proposal to add guard intrinsics to LLVM.
+A couple of inline comments building on Sanjoy's points follow.
+> Couple of glossary items: when I say "interpreter" I mean "the most
+> conservative tier in the compilation stack" which can be an actual
+> interpreter, a "splat compiler" or even a regular JIT that doesn't
+> make optimistic assumptions.  By "bailing out to the interpreter" I
+> mean "side exit" as defined by Philip in
+> http://www.philipreames.com/Blog/2015/05/20/deoptimization-terminology/
+>
+>
+> # high level summary
+>
+> Guard intrinsics are intended to represent "if (!cond) leave();" like
+> control flow in a structured manner.  This kind of control flow is
+> abundant in IR coming from safe languages due to things like range
+> checks and null checks (and overflow checks, in some cases).  From a
+> high level, there are two distinct motivations for introducing guard
+> intrinsics:
+>
+>   - To keep control flow as simple and "straight line"-like as is
+>     reasonable
+>
+>   - To allow certain kinds of "widening" transforms that cannot be
+>     soundly done in an explicit "check-and-branch" control flow
+>     representation
+>
+> ## straw man specification
+>
+> Signature:
+>
+> ```
+> declare void @llvm.guard_on(i1 %predicate) ;; requires [ "deopt"(...) ]
+> ```
+>
+> Semantics:
+>
+> `@llvm.guard_on` bails out to the interpreter (i.e. "deoptimizes" the
+> currently execution function) if `%predicate` is `false`, meaning that
+> after `@llvm.guard_on(i1 %t)` has executed `%t` can be assumed to be
+> true.  In this way, it is close to `@llvm.assume` or an `assert`, with
+> one very important difference -- `@llvm.guard_on(i1 <false>)` is well
+> defined (and not UB).  `@llvm.guard_on` on a false predicate bails to
+> the interpreter and that is always safe (but slow), and so
+> `@llvm.guard_on(i1 false)` is basically a `noreturn` call that
+> unconditionally transitions the current compilation to the
+> interpreter.
+It's also worth noting that @llvm.guard_on(i1 true) is useful and well 
+defined as well.  When lowering, such a guard simply disappears, but it 
+can be useful to keep around in the IR during optimization.  It gives a 
+well defined point for widening transforms to apply with a well known 
+deoptimization state already available.
+
+I'd suggest a small change to Sanjoy's declaration.  I think we should 
+allow additional arguments to the guard, not just the condition.  What 
+exactly those arguments mean would be up to the runtime, but various 
+runtimes might want to provide additional arguments to the OSR mechanism.
+
+>
+> Bailing out to the interpreter involves re-creating the state of the
+> interpreter frames as-if the compilee had been executing in the
+> interpreter all along.  This state is represented and maintained using
+> a `"deopt"` operand bundle attached to the call to `@llvm.guard_on`.
+> The verifier will reject calls to `@llvm.guard_on` without a `"deopt"`
+> operand bundle.
+This introduces a very subtle point.  The side exit only effects the 
+*function* which contains the guard.  A caller of that function in the 
+same module may be returned to by either the function itself, or the 
+interpreter after running the continuation implied by the guard.  This 
+introduces a complication for IPA/IPO; any guard (really, any side exit, 
+of which guards are one form) has to be treated as a possible return 
+point from the callee with an unknowable return value and memory state.
+
+In our prototype implementation, we've implemented this by doing a 
+linear scan of the function in each IPO pass and bailing if we see a 
+side exit.  One approach we could consider upstream is to introduce a 
+function attribute which indicates "can exit via side exit or guard".  
+Any function containing a guard would be required to have the 
+attribute.  InlineFunction could propagate it to the caller when 
+inlining a callee with it.  FunctionAttrs could remove it if no guards 
+(or callees with guards) were found.  This would make the implementation 
+of the bail in our IPO passes much cheaper, but it wouldn't remove the 
+need for it.
+
+> `@llvm.guard_on` cannot be `invoke`ed (that would be
+> meaningless anyway, since the method it would've "thrown" into is
+> about to go away).
+I disagree with this bit.  It needlessly complicates the inliner. 
+Allowing an invoke of a guard which SimplifyCFG converts to calls just 
+like it would a nothrow function seems much cleaner.
+>
+>
+> Example:
+>
+> ```
+>    ...
+>    %rangeCheck0 = icmp ult i32 %arg0, 10
+>    call void @llvm.guard_on(i1 %rangeCheck0) [ "deopt"(/* deopt state 0 */) ]
+>    %rangeCheck1 = icmp ult i32 %arg0, 12
+>    call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt state 1 */) ]
+>    ...
+> ```
+>
+>
+> # details: motivation & alternatives
+>
+> As specified in the high level summary, there are two key motivations.
+>
+> The first, more obvious one is that we want the CFG to be less
+> complex, even if that involves "hiding" control flow in guard
+> intrinsics.  I expect this to benefit both compile time and
+> within-a-block optimization.
+I want to really emphasize this point.  I expect that using guard 
+intrinsics would be a major compile time win for higher level 
+languages.  (I can't say for sure, we currently use the explicit control 
+model.)
+
+Given many of our transforms are block-at-a-time, using guards might 
+also lead to better optimization.  I'm particularly interested in seeing 
+how this influences instruction selection.
+>
+> The second, somewhat less obvious motivation to use guard intrinsics
+> instead of explicit control flow is to allow check widening.
+>
+> ## check widening
+>
+> Consider:
+>
+> ```
+>    ...
+>    %rangeCheck0 = icmp ult i32 6, %len   ;; for a[6]
+>    call void @llvm.guard_on(i1 %rangeCheck0) [ "deopt"(/* deopt state 0 */) ]
+>    call void @printf("hello world")
+>    %rangeCheck1 = icmp ult i32 7, %len   ;; for a[7]
+>    call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt state 1 */) ]
+>    access a[6] and a[7]
+>    ...
+> ```
+>
+> we'd like to optimize it to
+>
+> ```
+>    ...
+>    %rangeCheckWide = icmp ult i32 7, %len
+>    call void @llvm.guard_on(i1 %rangeCheckWide) [ "deopt"(/* deopt state 0 */) ]
+>    call void @printf("hello world")
+>    ;; %rangeCheck1 = icmp ult i32 7, %len  ;; not needed anymore
+>    ;; call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt state 1 */) ]
+>    access a[6] and a[7]
+>    ...
+> ```
+>
+> This way we do a range check only on `7` -- if `7` is within bounds,
+> then we know `6` is too.  This transform is sound only because we know
+> that the guard on `7 ult %len` will not simply throw an exception if
+> the said predicate fails, but will bail out to the interpreter with
+> the abstract state `/* deopt state 0 */`.  In fact, if `%len` is `7`,
+> the pre-transform program is supposed to print `"hello world"` and
+> *then* throw an exception, and bailing out to the interpreter with `/*
+> deopt state 0 */` will do exactly that.
+>
+> In other words, we're allowed to do speculative and aggressive
+> transforms that make a guard fail that wouldn't have in the initial
+> program.  This is okay because a failed guard only bails to the
+> interpreter, and the interpreter always Does The Right Thing(TM).  In
+> fact, it is correct (though unwise) to replace every guard's predicate
+> with `false`.
+Another optimization this allows is a more code size friendly version of 
+IRCE.  Today, we have to generate pre and post loops when removing 
+bounds checks from an inner loop unless we can *prove* that no 
+iterations would run in those loops.  With a guard construct, we can 
+find a guard before the loop and "widen" it to account for the pre and 
+post iteration spaces.  This transformation is sometimes known as "loop 
+predication".
+>
+> ## the problem with check widening and explicit control flow
+>
+> Widening is difficult to get right in an explicit "check-and-branch"
+> representation.  For instance, the above example in a
+> "check-and-branch" representation would be (in pseudo C, and excluding
+> the printf):
+>
+> ```
+>    ...
+>    if (!(6 < %len)) { call @side_exit() [ "deopt"(P) ]; unreachable; }
+>    if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>    ...
+> ```
+>
+> The following transform is invalid:
+>
+> ```
+>    ...
+>    if (!(7 < %len)) { call @side_exit() [ "deopt"(P) ]; unreachable; }
+>    if (!(true)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>    ...
+> ```
+>
+> since we do not know if the first side exit had been optimized under
+> the assumption `!(6 < %len)` (via JumpThreading etc.).  E.g. the
+> "original" IR could have been
+>
+> ```
+>    ...
+>    if (!(6 < %len)) { call @side_exit() [ "deopt"(!(6 < %len)) ]; unreachable; }
+>    if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>    ...
+> ```
+>
+> which got optimized to
+>
+> ```
+>    ...
+>    if (!(6 < %len)) { call @side_exit() [ "deopt"(true) ]; unreachable; }
+>    if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>    ...
+> ```
+>
+> before the widening transform. The widening transform will now
+> effectively pass in an incorrect value for `!(6 < %len)`.
+>
+> This isn't to say it is impossible to do check widening in a explicit
+> control flow representation, just that is more natural to do it with
+> guards.
+>
+>
+> # details: semantics
+>
+> ## as-if control flow
+>
+> The observable behavior of `@llvm.guard_on` is specified as:
+>
+> ```
+>    void @llvm.guard_on(i1 %pred) {
+>    entry:
+>      %unknown_cond = < unknown source >
+>      %cond = and i1 %unknown_cond, %pred
+>      br i1 %cond, label %left, label %right
+>
+>    left:
+>      call void @bail_to_interpreter() [ "deopt"() ] noreturn
+>      unreachable
+>
+>    right:
+>      ret void
+>    }
+> ```
+>
+> So, precisely speaking, `@llvm.guard_on` is guaranteed to bail to the
+> interpreter if `%pred` is false, but it **may** bail to the
+> interpreter if `%pred` is true.  It is this bit that lets us soundly
+> widen `%pred`, since all we're doing is "refining" `< unknown source >`.
+Unless I'm misreading this, it looks like Sanjoy got the IR in the 
+specification wrong.  The intrinsic is specified to side exit if the 
+condition is false (so that it's true in the caller after the guard), 
+not the other way around.  The text description appears correct.
+>
+> `@bail_to_interpreter` does not return to the current compilation, but
+> it returns to the `"deopt"` continuation that is has been given (once
+> inlined, the empty "deopt"() continuation will be fixed up to have the right
+> continuation).
+This "bail_to_interpreter" is a the more general form of side exit I 
+mentioned above.
+>
+>
+> ## applicable optimizations
+>
+> Apart from widening, most of the optimizations we're interested in are
+> what's allowed by an equivalent `@llvm.assume`.  Any conditional
+> branches dominated by a guard on the same condition can be folded,
+> multiple guards on the same condition can be CSE'ed, loop invariant
+> guards can be hoisted out of loops etc.
+>
+> Ultimately, we'd like to recover the same quality of optimization as
+> we currently get from the "check-and-branch" representation.  With the
+> "check-and-branch" representation, the optimizer is able to sink
+> stores and computation into the slow path. This is something it cannot
+> do in the guard_on representation, and we'll have to lower the
+> guard_on representation to the "check-and-branch" representation at a
+> suitable point in the pipeline to get this kind of optimization.
+>
+> ## lowering
+>
+> At some point in the compilation pipeline, we will have to lower
+> `@llvm.guard_on` into explicit control flow, by "inlining" "an
+> implementation" of `@llvm.guard_on` (or by some other means).  I don't
+> have a good sense on when in the pipeline this should be done -- the
+> answer will depend on what we find as we make LLVM more aggressive
+> around optimizing guards.
+As a starting point, I'd likely do this just before code gen prep with 
+some custom sinking logic to pull instructions only used on the failing 
+path into the newly introduced block.  Long term, we'd probably want to 
+do the same thing over MI, but mucking with control flow at that layer 
+is a bit more complicated.
+
+Rather than framing this as inlining, I'd frame it as expansion to a 
+well known body (pretty much the one Sanjoy gives above).  The 
+@bail_to_interpreter construct could be lowered directly to a function 
+call to some well known symbol name (which JIT users can intercept and 
+bind to whatever they want.)  Something like __llvm_side_exit seems like 
+a reasonable choice.
+>
+> ## environments without support for bailing to the interpreter
+>
+> Our VM has deeply integrated support for deoptimizations, but not all
+> language runtimes do.  If there is a need for non deoptimizing guards, we
+> can consider introducing a variant of `@llvm.guard_on`:
+>
+> ```
+> declare void @llvm.exception_on(i1 %predicate, i32 %exceptionKind)
+> ```
+>
+> with this one having the semantics that it always throws an exception
+> if `%predicate` fails.  Only the non-widening optimizations for
+> `@llvm.guard_on` will apply to `@llvm.exception_on`.
+Not sure we actually need this.  A valid implementation of the side exit 
+handler (which would do the OSR for us) is to call a runtime routine 
+which generates and throws the exception.  The only bit we might need is 
+a distinction between widdenable and non-widenable guards.
+
+>
+> ## memory effects (unresolved)
+>
+> [I haven't come up with a good model for the memory effects of
+>   `@llvm.guard_on`, suggestions are very welcome.]
+>
+> I'd really like to model `@llvm.guard_on` as a readonly function,
+> since it does not write to memory if it returns; and e.g. forwarding
+> loads across a call to `@llvm.guard_on` should be legal.
+>
+> However, I'm in a quandary around representing the "may never return"
+> aspect of `@llvm.guard_on`: I have to make it illegal to, say, hoist a
+> load form `%ptr` across a guard on `%ptr != null`.
+Modeling this as memory dependence just seems wrong.  We already have to 
+model control dependence on functions which may throw.  I don't think 
+there's anything new here.
+
+The only unusual bit is that we're going to want to teach AliasAnalysis 
+that the guard does write to any memory location (to allow forwarding) 
+while still preserving the control dependence.
+> There are couple
+> of ways I can think of dealing with this, none of them are both easy
+> and neat:
+>
+>   - State that since `@llvm.guard_on` could have had an infinite loop
+>     in it, it may never return. Unfortunately, the LLVM IR has some
+>     rough edges on readonly infinite loops (since C++ disallows that),
+>     so LLVM will require some preparatory work before we can do this
+>     soundly.
+>
+>   - State that `@llvm.guard_on` can unwind, and thus has non-local
+>     control flow.  This can actually work (and is pretty close to
+>     the actual semantics), but is somewhat of hack since
+>     `@llvm.guard_on` doesn't _really_ throw an exception.
+Er, careful.  Semantically, the guard *might* throw an exception. It 
+could be that's what the interpreter does when evaluating the 
+continuation implied by the guard and any of our callers have to account 
+for the fact the function which contains the guard might throw.  The 
+easiest way to ensure that is to model the guard call as possibly throwing.
+>
+>    - Special case `@llvm.guard_on` (yuck!).
+>
+> What do you think?
+>
+> -- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Wed, 17 Feb 2016 21:59:48 -0800
+Message-ID: <CAMiUf7fqypji4c7pAb=GvOMkPHJqpoG6nUKKAw4gQBKVscrZXg@mail.gmail.com>
+
+On Wed, Feb 17, 2016 at 8:53 PM, Philip Reames
+<listmail at philipreames.com> wrote:
+
+> I think you're jumping ahead a bit here.  I'm not sure the semantics are
+> anywhere near as weird as you're framing them to be.  :)
+
+I now think this weirdness actually does not have to do anything with
+guard_on or bail_to_interpeter, but it has to do with deopt bundles
+itself.  Our notion of of "deopt bundles are readonly" is broken to
+begin with, and that is what's manifesting as the complication we're
+seeing here.
+
+Consider something like
+
+```
+declare @foo() readonly
+def @bar() { call @foo() [ "deopt"(XXX) ] }
+def @baz() { call @bar() [ "deopt"(YYY) ] }
+```
+
+Right now according to the semantics of "deopt" operand bundles as in
+the LangRef, every call site above is readonly.  However, it is
+possible for @baz() to write to memory if @bar is deoptimized at the
+call site with the call to @foo.
+
+You could say that it isn't legal to mark @foo as readonly, since the
+action of deoptimizing one's caller is not a readonly operation.  But
+that doesn't work in cases like this:
+
+```
+global *ptr
+declare @foo() readwrite
+def @bar() { call @foo() [ "deopt"(XXX) ]; *ptr = 42 }
+def @baz() { call @bar() [ "deopt"(YYY) ]; int v0 = *ptr }
+```
+
+Naively, it looks like an inter-proc CSE can forward 42 to v0, but
+that's unsound, since @bar could get deoptimized at the call to
+@foo(), and then who knows what'll get written to *ptr.
+
+My interpretation here is that we're not modeling the deopt
+continuations correctly.  Above, the XXX continuation is a delimited
+continuation that terminates at the boundary of @bar, and seen from
+its caller, the memory effect (and any other effect) of @bar has to
+take into account that the "remainder" of @bar() after @foo has
+returned is either what it can see in the IR, or the XXX continuation
+(which it //could// analyze in theory, but in practice is unlikely
+to).
+
+This is kind of a bummer since what I said above directly contradicts
+the "As long as the behavior of an operand bundle is describable
+within these restrictions, LLVM does not need to have special
+knowledge of the operand bundle to not miscompile programs containing
+it." bit in the LangRef.  :(
+
+> Essentially, we'd be introducing an aliasing rule along the following:
+> "reads nothing on normal path, reads/writes world if guard is taken (in
+> which case, does not return)."  Yes, implementing that will be a bit
+> complicated, but I don't see this as a fundamental issue.
+
+Yup, and this is a property of deopt operand bundles, not just guards.
+
+>> How is it more general?
+>
+> You can express a guard as a conditional branch to a @bail_to_interpreter
+> construct.  Without the @bail_to_interpreter (which is the thing which has
+> those weird aliasing properties we're talking about), you're stuck.
+
+I thought earlier you were suggesting bail_to_interpreter is more
+general than side_exit (when I thought they were one and the same
+thing), not that bail_to_interpreter is more general than guard.
+
+Aside: theoretically, if you have @guard() as a primitive then
+bail_to_interpreter is just @guard(false).
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Thu, 18 Feb 2016 12:23:25 -0800
+Message-ID: <CAMiUf7cN=J2idv-e-28Wu+1HLRUc2YuqSQFniyZEn286-7WC0w@mail.gmail.com>
+
+Hi Eric,
+
+(That's a very valid question, thanks for asking!)
+
+The key difference between stackmaps and operand bundles it is more
+natural to teach the optimizer to manipulate deopt operand bundles, as
+opposed to values live in to a stackmap.  This becomes a requirement[0]
+around inlining, since (say) we have:
+
+```
+void foo() {
+  if (ptr == null) bail_to_interpreter(); [ "deopt"(i32 101) ]
+}
+
+void bar() {
+  foo() [ "deopt"(i32 237) ]
+}
+```
+
+and we wish to inline foo into bar.  Then the inlined body has to look like
+
+```
+void bar() {
+  if (ptr == null)
+    bail_to_interpreter() [ "deopt"(i32 237, i32 101) ]
+}
+
+// definition of foo() is elided
+```
+
+This is because if ptr is null, and we do have to bail to the
+interpeter, we cannot just create one frame, but have to create *two*
+interpreter frames, the younger of which is in state "i32 101"
+(obviously a real deopt state will be more complex) and the older of
+which is in state "i32 237".  Once these frames have been created,
+execution will continue in the interpreter.
+
+(Just to be very explicit about it -- the deopt state "i32 237", when
+resumed to, will re-start interptered execution in the method @bar()
+"as if" foo() had just returned.)
+
+We want the inliner to do this kind of adjustment for us [1], and
+doing this over an intrinsic is awkward.  For instance, an
+intrinsified version of the above will look like:
+
+```
+void foo() {
+  if (ptr == null) call @call_with_deopt_state(bail_to_interpreter, i32 101)
+}
+
+void bar() {
+  call @call_with_deopt_state(foo, i32 237)
+}
+```
+
+and the inliner and other IPO passes will have to have special
+knowledge of the @call_with_deopt_state intrinsic.  Given how
+different the semantics of @call_with_deopt_state are from a normal
+call, it seemed more natural to make deoptimization state a first
+class citizen of LLVM IR.
+
+Secondly, the issues with deopt bundles and IPO this discussion
+uncovered are also applicable to stackmaps; and since deopt bundles
+are a distinct IR construct, phrasing the IPO / IPA restrictions will
+be easier.
+
+Does this answer your question?
+
+[0]: This isn't a problem clients who don't do much optimization
+within LLVM, but it is for us.
+
+[1]: https://github.com/llvm-mirror/llvm/blob/master/lib/Transforms/Utils/InlineFunction.cpp#L1486
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Philip Reames via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Thu, 18 Feb 2016 12:29:54 -0800
+Message-ID: <56C629C2.4060506@philipreames.com>
+
+Sanjoy gave the long answer, let me give the short one.  :)
+
+"deopt" argument bundles are used in the middle end, they are lowered 
+into a statepoint, and generate the existing stackmap format.  i.e. one 
+builds on the other.
+
+On 02/18/2016 11:43 AM, Eric Christopher wrote:
+> Hi Sanjoy,
+>
+> A quick question here. With the bailing to the interpreter support 
+> that you're envisioning ("deopt operand bundle"), it appears to 
+> overlap quite a bit with the existing stack maps. What's the 
+> story/interaction/etc here? I agree that a simpler control flow is 
+> great when bailing to the interpreter - doing it with phi nodes is a 
+> recipe for pain and long compile times.
+>
+> Thanks!
+>
+> -eric
+>
+> On Tue, Feb 16, 2016 at 6:06 PM Sanjoy Das via llvm-dev 
+> <llvm-dev at lists.llvm.org > wrote:
+>
+>     This is a proposal to add guard intrinsics to LLVM.
+>
+>     Couple of glossary items: when I say "interpreter" I mean "the most
+>     conservative tier in the compilation stack" which can be an actual
+>     interpreter, a "splat compiler" or even a regular JIT that doesn't
+>     make optimistic assumptions.  By "bailing out to the interpreter" I
+>     mean "side exit" as defined by Philip in
+>     http://www.philipreames.com/Blog/2015/05/20/deoptimization-terminology/
+>
+>
+>     # high level summary
+>
+>     Guard intrinsics are intended to represent "if (!cond) leave();" like
+>     control flow in a structured manner.  This kind of control flow is
+>     abundant in IR coming from safe languages due to things like range
+>     checks and null checks (and overflow checks, in some cases).  From a
+>     high level, there are two distinct motivations for introducing guard
+>     intrinsics:
+>
+>      - To keep control flow as simple and "straight line"-like as is
+>        reasonable
+>
+>      - To allow certain kinds of "widening" transforms that cannot be
+>        soundly done in an explicit "check-and-branch" control flow
+>        representation
+>
+>     ## straw man specification
+>
+>     Signature:
+>
+>     ```
+>     declare void @llvm.guard_on(i1 %predicate) ;; requires [
+>     "deopt"(...) ]
+>     ```
+>
+>     Semantics:
+>
+>     `@llvm.guard_on` bails out to the interpreter (i.e. "deoptimizes" the
+>     currently execution function) if `%predicate` is `false`, meaning that
+>     after `@llvm.guard_on(i1 %t)` has executed `%t` can be assumed to be
+>     true.  In this way, it is close to `@llvm.assume` or an `assert`, with
+>     one very important difference -- `@llvm.guard_on(i1 <false>)` is well
+>     defined (and not UB).  `@llvm.guard_on` on a false predicate bails to
+>     the interpreter and that is always safe (but slow), and so
+>     `@llvm.guard_on(i1 false)` is basically a `noreturn` call that
+>     unconditionally transitions the current compilation to the
+>     interpreter.
+>
+>     Bailing out to the interpreter involves re-creating the state of the
+>     interpreter frames as-if the compilee had been executing in the
+>     interpreter all along.  This state is represented and maintained using
+>     a `"deopt"` operand bundle attached to the call to `@llvm.guard_on`.
+>     The verifier will reject calls to `@llvm.guard_on` without a `"deopt"`
+>     operand bundle.  `@llvm.guard_on` cannot be `invoke`ed (that would be
+>     meaningless anyway, since the method it would've "thrown" into is
+>     about to go away).
+>
+>
+>     Example:
+>
+>     ```
+>       ...
+>       %rangeCheck0 = icmp ult i32 %arg0, 10
+>       call void @llvm.guard_on(i1 %rangeCheck0) [ "deopt"(/* deopt
+>     state 0 */) ]
+>       %rangeCheck1 = icmp ult i32 %arg0, 12
+>       call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt
+>     state 1 */) ]
+>       ...
+>     ```
+>
+>
+>     # details: motivation & alternatives
+>
+>     As specified in the high level summary, there are two key motivations.
+>
+>     The first, more obvious one is that we want the CFG to be less
+>     complex, even if that involves "hiding" control flow in guard
+>     intrinsics.  I expect this to benefit both compile time and
+>     within-a-block optimization.
+>
+>     The second, somewhat less obvious motivation to use guard intrinsics
+>     instead of explicit control flow is to allow check widening.
+>
+>     ## check widening
+>
+>     Consider:
+>
+>     ```
+>       ...
+>       %rangeCheck0 = icmp ult i32 6, %len   ;; for a[6]
+>       call void @llvm.guard_on(i1 %rangeCheck0) [ "deopt"(/* deopt
+>     state 0 */) ]
+>       call void @printf("hello world")
+>       %rangeCheck1 = icmp ult i32 7, %len   ;; for a[7]
+>       call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt
+>     state 1 */) ]
+>       access a[6] and a[7]
+>       ...
+>     ```
+>
+>     we'd like to optimize it to
+>
+>     ```
+>       ...
+>       %rangeCheckWide = icmp ult i32 7, %len
+>       call void @llvm.guard_on(i1 %rangeCheckWide) [ "deopt"(/* deopt
+>     state 0 */) ]
+>       call void @printf("hello world")
+>       ;; %rangeCheck1 = icmp ult i32 7, %len  ;; not needed anymore
+>       ;; call void @llvm.guard_on(i1 %rangeCheck1) [ "deopt"(/* deopt
+>     state 1 */) ]
+>       access a[6] and a[7]
+>       ...
+>     ```
+>
+>     This way we do a range check only on `7` -- if `7` is within bounds,
+>     then we know `6` is too.  This transform is sound only because we know
+>     that the guard on `7 ult %len` will not simply throw an exception if
+>     the said predicate fails, but will bail out to the interpreter with
+>     the abstract state `/* deopt state 0 */`.  In fact, if `%len` is `7`,
+>     the pre-transform program is supposed to print `"hello world"` and
+>     *then* throw an exception, and bailing out to the interpreter with `/*
+>     deopt state 0 */` will do exactly that.
+>
+>     In other words, we're allowed to do speculative and aggressive
+>     transforms that make a guard fail that wouldn't have in the initial
+>     program.  This is okay because a failed guard only bails to the
+>     interpreter, and the interpreter always Does The Right Thing(TM).  In
+>     fact, it is correct (though unwise) to replace every guard's predicate
+>     with `false`.
+>
+>     ## the problem with check widening and explicit control flow
+>
+>     Widening is difficult to get right in an explicit "check-and-branch"
+>     representation.  For instance, the above example in a
+>     "check-and-branch" representation would be (in pseudo C, and excluding
+>     the printf):
+>
+>     ```
+>       ...
+>       if (!(6 < %len)) { call @side_exit() [ "deopt"(P) ]; unreachable; }
+>       if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>       ...
+>     ```
+>
+>     The following transform is invalid:
+>
+>     ```
+>       ...
+>       if (!(7 < %len)) { call @side_exit() [ "deopt"(P) ]; unreachable; }
+>       if (!(true)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>       ...
+>     ```
+>
+>     since we do not know if the first side exit had been optimized under
+>     the assumption `!(6 < %len)` (via JumpThreading etc.). E.g. the
+>     "original" IR could have been
+>
+>     ```
+>       ...
+>       if (!(6 < %len)) { call @side_exit() [ "deopt"(!(6 < %len)) ];
+>     unreachable; }
+>       if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>       ...
+>     ```
+>
+>     which got optimized to
+>
+>     ```
+>       ...
+>       if (!(6 < %len)) { call @side_exit() [ "deopt"(true) ];
+>     unreachable; }
+>       if (!(7 < %len)) { call @side_exit() [ "deopt"(Q) ]; unreachable; }
+>       ...
+>     ```
+>
+>     before the widening transform. The widening transform will now
+>     effectively pass in an incorrect value for `!(6 < %len)`.
+>
+>     This isn't to say it is impossible to do check widening in a explicit
+>     control flow representation, just that is more natural to do it with
+>     guards.
+>
+>
+>     # details: semantics
+>
+>     ## as-if control flow
+>
+>     The observable behavior of `@llvm.guard_on` is specified as:
+>
+>     ```
+>       void @llvm.guard_on(i1 %pred) {
+>       entry:
+>         %unknown_cond = < unknown source >
+>         %cond = and i1 %unknown_cond, %pred
+>         br i1 %cond, label %left, label %right
+>
+>       left:
+>         call void @bail_to_interpreter() [ "deopt"() ] noreturn
+>         unreachable
+>
+>       right:
+>         ret void
+>       }
+>     ```
+>
+>     So, precisely speaking, `@llvm.guard_on` is guaranteed to bail to the
+>     interpreter if `%pred` is false, but it **may** bail to the
+>     interpreter if `%pred` is true.  It is this bit that lets us soundly
+>     widen `%pred`, since all we're doing is "refining" `< unknown
+>     source >`.
+>
+>     `@bail_to_interpreter` does not return to the current compilation, but
+>     it returns to the `"deopt"` continuation that is has been given (once
+>     inlined, the empty "deopt"() continuation will be fixed up to have
+>     the right
+>     continuation).
+>
+>
+>     ## applicable optimizations
+>
+>     Apart from widening, most of the optimizations we're interested in are
+>     what's allowed by an equivalent `@llvm.assume`.  Any conditional
+>     branches dominated by a guard on the same condition can be folded,
+>     multiple guards on the same condition can be CSE'ed, loop invariant
+>     guards can be hoisted out of loops etc.
+>
+>     Ultimately, we'd like to recover the same quality of optimization as
+>     we currently get from the "check-and-branch" representation.  With the
+>     "check-and-branch" representation, the optimizer is able to sink
+>     stores and computation into the slow path. This is something it cannot
+>     do in the guard_on representation, and we'll have to lower the
+>     guard_on representation to the "check-and-branch" representation at a
+>     suitable point in the pipeline to get this kind of optimization.
+>
+>     ## lowering
+>
+>     At some point in the compilation pipeline, we will have to lower
+>     `@llvm.guard_on` into explicit control flow, by "inlining" "an
+>     implementation" of `@llvm.guard_on` (or by some other means).  I don't
+>     have a good sense on when in the pipeline this should be done -- the
+>     answer will depend on what we find as we make LLVM more aggressive
+>     around optimizing guards.
+>
+>     ## environments without support for bailing to the interpreter
+>
+>     Our VM has deeply integrated support for deoptimizations, but not all
+>     language runtimes do.  If there is a need for non deoptimizing
+>     guards, we
+>     can consider introducing a variant of `@llvm.guard_on`:
+>
+>     ```
+>     declare void @llvm.exception_on(i1 %predicate, i32 %exceptionKind)
+>     ```
+>
+>     with this one having the semantics that it always throws an exception
+>     if `%predicate` fails.  Only the non-widening optimizations for
+>     `@llvm.guard_on` will apply to `@llvm.exception_on`.
+>
+>     ## memory effects (unresolved)
+>
+>     [I haven't come up with a good model for the memory effects of
+>      `@llvm.guard_on`, suggestions are very welcome.]
+>
+>     I'd really like to model `@llvm.guard_on` as a readonly function,
+>     since it does not write to memory if it returns; and e.g. forwarding
+>     loads across a call to `@llvm.guard_on` should be legal.
+>
+>     However, I'm in a quandary around representing the "may never return"
+>     aspect of `@llvm.guard_on`: I have to make it illegal to, say, hoist a
+>     load form `%ptr` across a guard on `%ptr != null`.  There are couple
+>     of ways I can think of dealing with this, none of them are both easy
+>     and neat:
+>
+>      - State that since `@llvm.guard_on` could have had an infinite loop
+>        in it, it may never return. Unfortunately, the LLVM IR has some
+>        rough edges on readonly infinite loops (since C++ disallows that),
+>        so LLVM will require some preparatory work before we can do this
+>        soundly.
+>
+>      - State that `@llvm.guard_on` can unwind, and thus has non-local
+>        control flow.  This can actually work (and is pretty close to
+>        the actual semantics), but is somewhat of hack since
+>        `@llvm.guard_on` doesn't _really_ throw an exception.
+>
+>       - Special case `@llvm.guard_on` (yuck!).
+>
+>     What do you think?
+>
+>     -- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Andrew Trick via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Fri, 19 Feb 2016 11:12:19 -0800
+Message-ID: <82B73B04-0B8D-4009-B402-3BB8DE716348@apple.com>
+
+> On Feb 16, 2016, at 6:06 PM, Sanjoy Das <sanjoy at playingwithpointers.com> wrote:
+> 
+> This is a proposal to add guard intrinsics to LLVM.
+> 
+> Couple of glossary items: when I say "interpreter" I mean "the most
+> conservative tier in the compilation stack" which can be an actual
+> interpreter, a "splat compiler" or even a regular JIT that doesn't
+> make optimistic assumptions.  By "bailing out to the interpreter" I
+> mean "side exit" as defined by Philip in
+> http://www.philipreames.com/Blog/2015/05/20/deoptimization-terminology/
+> 
+> 
+> # high level summary
+> 
+> Guard intrinsics are intended to represent "if (!cond) leave();" like
+> control flow in a structured manner.  This kind of control flow is
+> abundant in IR coming from safe languages due to things like range
+> checks and null checks (and overflow checks, in some cases).  From a
+> high level, there are two distinct motivations for introducing guard
+> intrinsics:
+> 
+> - To keep control flow as simple and "straight line"-like as is
+>   reasonable
+> 
+> - To allow certain kinds of "widening" transforms that cannot be
+>   soundly done in an explicit "check-and-branch" control flow
+>   representation
+> 
+> ## straw man specification
+> 
+> Signature:
+> 
+> ```
+> declare void @llvm.guard_on(i1 %predicate) ;; requires [ "deopt"(...) ]
+> ```
+
+Thanks Sanjoy. Sorry it took a couple days for me to read this.
+
+I like this approach a lot. I can envision multiple intrinsics leveraging the basic framework of operand bundles, but each with different semantics and lowering. I'm no longer considering extending the patchpoint design to cover these cases. Your semantics for @llvm.guard_on are perfect for managed runtimes.
+
+Just to give you the idea of a similar intrinsic we may want to introduce... I would also like to add a @llvm.trap_on(i1 %pred) intrinsic, with side effects and lowering as such:
+
+  br i1 %cond, label %succeed, label %fail
+
+fail:
+  call void @llvm.trap()
+  unreachable
+
+This clearly doesn't need operand bundles, but using an intrinsic would permit special code motion semantics. It could be hoisted and merged with other traps, but the condition could never be widened beyond the union of the original conditions. Unlike deoptimizing guards, it would need to be sequenced with memory barriers, but could otherwise be hoisted as readnone. The semantics of "non deoptimizing guards" are different enough that they should be a different intrinsic. @trap_on would essentially be halfway between @guard_on and @exception_on.
+
+> ## memory effects (unresolved)
+> 
+> [I haven't come up with a good model for the memory effects of
+> `@llvm.guard_on`, suggestions are very welcome.]
+> 
+> I'd really like to model `@llvm.guard_on` as a readonly function,
+> since it does not write to memory if it returns; and e.g. forwarding
+> loads across a call to `@llvm.guard_on` should be legal.
+
+Of course it would be nice to consider these intrinsics readonly. (One thing we never fixed with patchpoints is the memory effects and that was probably hurting performance.) But has this bug been fixed yet: http://llvm.org/pr18912 Optimizer should consider "maythrow" calls (those without "nounwind) as having side effects? I vaguely remember some work being done to improve the situation, but last I checked LICM was still violating it, and who knows what else?
+
+BTW, if you do want readonly semantics, why would you want readonly to be implicit instead of explicit?
+
+> However, I'm in a quandary around representing the "may never return"
+> aspect of `@llvm.guard_on`: I have to make it illegal to, say, hoist a
+> load form `%ptr` across a guard on `%ptr != null`.  There are couple
+> of ways I can think of dealing with this, none of them are both easy
+> and neat:
+> 
+> - State that since `@llvm.guard_on` could have had an infinite loop
+>   in it, it may never return. Unfortunately, the LLVM IR has some
+>   rough edges on readonly infinite loops (since C++ disallows that),
+>   so LLVM will require some preparatory work before we can do this
+>   soundly.
+> 
+> - State that `@llvm.guard_on` can unwind, and thus has non-local
+>   control flow.  This can actually work (and is pretty close to
+>   the actual semantics), but is somewhat of hack since
+>   `@llvm.guard_on` doesn't _really_ throw an exception.
+> 
+>  - Special case `@llvm.guard_on` (yuck!).
+> 
+> What do you think?
+
+
+I think you would need to mark @guard_on as may-unwind AND fix any lingering assumptions in LLVM that readonly calls are nounwind. (Loads can be CSE's across unwind calls but can't be hoisted across them).
+
+An alternative is to *not* mark them as readonly but rely on alias analysis. I think doing that would properly model the "unwind" path for the purpose of IPA/Inlining. Introducing TBAA on calls should be easy and sufficient to unblock the memory optimization you need.
+
+Of course, IPA still needs to know about side exits, which it really should with any may-unwind call. Other than that, I don't see the problem.
+
+Another good point mentioned later in the thread is that a readonly callee should *not* imply a readonly @guard_on or other "deopt" call site. The simple solution for this is to disallow "deopt" of readonly calls.
+
+-Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Sun, 21 Feb 2016 12:24:48 -0800
+Message-ID: <CAMiUf7dondZzC29vj4234VcOJEW_fd97OuGXvZnzxOC0Lx8bWA@mail.gmail.com>
+
+Hi Andy,
+
+Thanks for replying, responses inline below:
+
+On Fri, Feb 19, 2016 at 11:12 AM, Andrew Trick <atrick at apple.com> wrote:
+> This clearly doesn't need operand bundles, but using an intrinsic
+> would permit special code motion semantics. It could be hoisted and
+> merged with other traps, but the condition could never be widened
+> beyond the union of the original conditions. Unlike deoptimizing
+> guards, it would need to be sequenced with memory barriers, but could
+
+By memory barrier, do you mean things like fences?
+
+> otherwise be hoisted as readnone.
+
+Can you clarify this a little bit?  Are you talking about things like:
+
+  *ptr = 42
+  @trap_if(%foo)
+=>
+  @trap_if(%foo)
+  *ptr = 42
+
+?  I.e. if a failing guard postdominates a point "P" in the program,
+then the guard can be failed early at P.
+
+(We'd want a stronger condition than postdomination, since we won't
+ want to hoist
+
+    while (!*cond) { }
+    @trap_if(*cond)
+  =>
+    @trap_if(*cond)
+    while (!*cond) { }
+)
+
+[snip]
+
+> Of course it would be nice to consider these intrinsics
+> readonly. (One thing we never fixed with patchpoints is the memory
+> effects and that was probably hurting performance.) But has this bug
+> been fixed yet: http://llvm.org/pr18912 Optimizer should consider
+> "maythrow" calls (those without "nounwind) as having side effects? I
+> vaguely remember some work being done to improve the situation, but
+> last I checked LICM was still violating it, and who knows what else?
+
+The specific case in the bug was fixed by David in
+http://reviews.llvm.org/rL256728.  But I agree with your concern, that
+this notion of "readnone calls are always okay to remove" may have
+leaked into other parts of LLVM.
+
+> BTW, if you do want readonly semantics, why would you want readonly
+> to be implicit instead of explicit?
+
+I don't understand the question. :) What's explicit vs. implicit here?
+
+> I think you would need to mark @guard_on as may-unwind AND fix any
+> lingering assumptions in LLVM that readonly calls are nounwind. (Loads
+> can be CSE's across unwind calls but can't be hoisted across them).
+
+Yes, but a failed guard doesn't exactly "unwind".  I.e. if A invokes B
+and B fails a guard, then the guard may not always unwind to the A->B
+callsite's landingpad, but can also return to its normal no-exception
+successor; unless you inline B into A, in which case "B"s guard (now
+physically present in the A+B function) will return from A if it
+fails.  In other words, we'll have to re-purpose the term "unwind" to
+mean either "throwing an exception" or "failed a guard".  I'm fine
+with this, but it is a choice we need to make explicitly.
+
+> Another good point mentioned later in the thread is that a readonly
+> callee should *not* imply a readonly @guard_on or other "deopt" call
+> site. The simple solution for this is to disallow "deopt" of readonly
+> calls.
+
+Assuming we're talking about the same thing, the concern was more
+along the lines of: you cannot do IPA on a callsite that calls
+something that contains a potential deoptimization point, be it either
+for a @guard_on call, or a "normal" deoptimization safepoint.  This is
+because if you have:
+
+```
+void @something()
+
+void callee() {
+  call @something() [ "deopt"(state0) ]
+  *ptr = 100;
+}
+
+void caller() {
+  call @callee()  // whether this is a "deopt" call site or a
+                  // a normal call site doesn't matter
+  int k = *ptr;
+}
+```
+
+you cannot, say, fold `k` to `100` in @caller() because the deopt
+state, state0, if resumed to may actually write something else to
+*ptr.
+
+Making the call to @something() read/write/may unwind does not solve
+the problem -- even if the call to @something() wrote to *ptr (or
+threw an exception), we could still fold k to 100.  The novel control
+flow here is that `@caller`, if deoptimized with `state0`, will
+execute some arbitrary code, and **return** to @caller at the callsite
+to @callee.
+
+(Btw: things are a little different inside our JVM because of the way
+we register dependencies, but I'm trying to make a LLVM-centric
+argument here.)
+
+At this point, I think it is most straightforward to do a slight
+variant of what Philip suggested to me offline: if a function can
+deoptimize, it needs to be marked as "mayBeOverridden", preferably by
+introducing a new function attribute or by setting the linkage type to
+one of those checked by GlobalValue::mayBeOverridden.  This is the
+responsibility of the frontend, and resuming to the "deopt"
+continuation in a physical frame where the enclosing function was not
+marked mayBeOverridden is UB.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Andrew Trick via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Mon, 22 Feb 2016 10:08:56 -0800
+Message-ID: <27E2674F-9EA3-401F-9547-5A5C9CD464B8@apple.com>
+
+> On Feb 21, 2016, at 12:24 PM, Sanjoy Das via llvm-dev <llvm-dev at lists.llvm.org> wrote:
+> 
+> Hi Andy,
+> 
+> Thanks for replying, responses inline below:
+> 
+> On Fri, Feb 19, 2016 at 11:12 AM, Andrew Trick <atrick at apple.com> wrote:
+>> This clearly doesn't need operand bundles, but using an intrinsic
+>> would permit special code motion semantics. It could be hoisted and
+>> merged with other traps, but the condition could never be widened
+>> beyond the union of the original conditions. Unlike deoptimizing
+>> guards, it would need to be sequenced with memory barriers, but could
+> 
+> By memory barrier, do you mean things like fences?
+
+Yes, the ‘fence’ instruction (not to be confused with GC barriers)
+
+>> otherwise be hoisted as readnone.
+> 
+> Can you clarify this a little bit?  Are you talking about things like:
+> 
+>  *ptr = 42
+>  @trap_if(%foo)
+> =>
+>  @trap_if(%foo)
+>  *ptr = 42
+> 
+> ?  I.e. if a failing guard postdominates a point "P" in the program,
+> then the guard can be failed early at P.
+
+That’s right. Conservatively, I would not hoist at the LLVM level past 
+opaque non-readonly calls or fences.
+
+> (We'd want a stronger condition than postdomination, since we won't
+> want to hoist
+> 
+>    while (!*cond) { }
+>    @trap_if(*cond)
+>  =>
+>    @trap_if(*cond)
+>    while (!*cond) { }
+> )
+
+Sorry, if you need an infinite loop you need to hide it in an opaque call or perform a 
+volatile read.
+
+>> Of course it would be nice to consider these intrinsics
+>> readonly. (One thing we never fixed with patchpoints is the memory
+>> effects and that was probably hurting performance.) But has this bug
+>> been fixed yet: http://llvm.org/pr18912 Optimizer should consider
+>> "maythrow" calls (those without "nounwind) as having side effects? I
+>> vaguely remember some work being done to improve the situation, but
+>> last I checked LICM was still violating it, and who knows what else?
+> 
+> The specific case in the bug was fixed by David in
+> http://reviews.llvm.org/rL256728.  But I agree with your concern, that
+> this notion of "readnone calls are always okay to remove" may have
+> leaked into other parts of LLVM.
+
+I've begun to think that may-unwind (or may fail guard) and readonly
+should be mutually exclusive. readonly refers to all system memory,
+not just LLVM-visible memory. To achieve the effect of
+"aliases-with-nothing-in-llvm" it's cleaner to use alias analysis.
+
+>> BTW, if you do want readonly semantics, why would you want readonly
+>> to be implicit instead of explicit?
+> 
+> I don't understand the question. :) What's explicit vs. implicit here?
+
+I meant readonly can always be a property of the call site as opposed an intrinsic 
+property for more frontend control
+
+>> I think you would need to mark @guard_on as may-unwind AND fix any
+>> lingering assumptions in LLVM that readonly calls are nounwind. (Loads
+>> can be CSE's across unwind calls but can't be hoisted across them).
+> 
+> Yes, but a failed guard doesn't exactly "unwind".  I.e. if A invokes B
+> and B fails a guard, then the guard may not always unwind to the A->B
+> callsite's landingpad, but can also return to its normal no-exception
+> successor; unless you inline B into A, in which case "B"s guard (now
+> physically present in the A+B function) will return from A if it
+> fails.  In other words, we'll have to re-purpose the term "unwind" to
+> mean either "throwing an exception" or "failed a guard".  I'm fine
+> with this, but it is a choice we need to make explicitly.
+
+I was thinking that that "unwind" would be repurposed as you say. But
+after responding to your points below, I think that could be
+misleading. It's probably cleaner to adhere to the rule that unwinding
+can only resume in a landing pad.
+
+>> Another good point mentioned later in the thread is that a readonly
+>> callee should *not* imply a readonly @guard_on or other "deopt" call
+>> site. The simple solution for this is to disallow "deopt" of readonly
+>> calls.
+> 
+> Assuming we're talking about the same thing, the concern was more
+> along the lines of: you cannot do IPA on a callsite that calls
+> something that contains a potential deoptimization point, be it either
+> for a @guard_on call, or a "normal" deoptimization safepoint.  This is
+> because if you have:
+> 
+> ```
+> void @something()
+> 
+> void callee() {
+>  call @something() [ "deopt"(state0) ]
+>  *ptr = 100;
+> }
+> 
+> void caller() {
+>  call @callee()  // whether this is a "deopt" call site or a
+>                  // a normal call site doesn't matter
+>  int k = *ptr;
+> }
+> ```
+> 
+> you cannot, say, fold `k` to `100` in @caller() because the deopt
+> state, state0, if resumed to may actually write something else to
+> *ptr.
+> 
+> Making the call to @something() read/write/may unwind does not solve
+> the problem -- even if the call to @something() wrote to *ptr (or
+> threw an exception), we could still fold k to 100.  The novel control
+> flow here is that `@caller`, if deoptimized with `state0`, will
+> execute some arbitrary code, and **return** to @caller at the callsite
+> to @callee.
+> 
+> (Btw: things are a little different inside our JVM because of the way
+> we register dependencies, but I'm trying to make a LLVM-centric
+> argument here.)
+> 
+> At this point, I think it is most straightforward to do a slight
+> variant of what Philip suggested to me offline: if a function can
+> deoptimize, it needs to be marked as "mayBeOverridden", preferably by
+> introducing a new function attribute or by setting the linkage type to
+> one of those checked by GlobalValue::mayBeOverridden.  This is the
+> responsibility of the frontend, and resuming to the "deopt"
+> continuation in a physical frame where the enclosing function was not
+> marked mayBeOverridden is UB.
+
+I understand your problem. I was ignoring an aspect of analyzing the
+unwind path and the fact the LLVM could make assumptions about where
+control will resume.
+
+mayBeOverriden makes sense. I would think that the symbol at the deopt
+call site needs to be marked mayBeOverriden.
+
+-Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Mon, 22 Feb 2016 11:02:38 -0800
+Message-ID: <CAMiUf7cezDGEhHWEPmESw+n-qcfO7vXart5UjU+WzddCiLrhjA@mail.gmail.com>
+
+Hi Andy,
+
+Responses inline:
+
+On Mon, Feb 22, 2016 at 10:08 AM, Andrew Trick <atrick at apple.com> wrote:
+>> By memory barrier, do you mean things like fences?
+> That’s right. Conservatively, I would not hoist at the LLVM level past
+> opaque non-readonly calls or fences.
+
+Just for curiosity:  why do you care about memory fences specifically?
+
+> I've begun to think that may-unwind (or may fail guard) and readonly
+> should be mutually exclusive. readonly refers to all system memory,
+> not just LLVM-visible memory. To achieve the effect of
+> "aliases-with-nothing-in-llvm" it's cleaner to use alias analysis.
+
+(I've put this on the bug as well:)
+
+https://llvm.org/bugs/show_bug.cgi?id=18912#c3
+
+```
+(In reply to comment #2)
+> The test case in this bug report is fixed by
+> http://reviews.llvm.org/rL256728.
+>
+> I'm closing this because I don't have a test case and I no longer think it
+> makes much sense to mark may-unwind calls "readonly". An unwind path always
+> touches some memory. That fact that it doesn't alias with LLVM-visible
+
+I'm not sure about this -- why does an unwind path *have* to write
+some memory? Can't you implement unwind as "read the appropriate
+exception handler RPC from a table, and return to that RPC"?
+```
+
+> memory access can be handled by alias analysis.
+
+Btw, I think in this interpretation it is incorrect for -functionattrs
+to infer readnone for @foo in (which it does today):
+
+define void @foo({ i8*, i32 } %val) personality i8 8 {
+  resume { i8*, i32 } %val
+}
+
+> I meant readonly can always be a property of the call site as opposed an intrinsic
+> property for more frontend control
+
+Yes, I agree that if we decide that readonly semantics are fine, we
+can always explicitly mark these as readonly, and not have to worry
+about specifying the memory effects as part of the intrinsics
+definition.  Part of the discussion here has devolved to is "readonly"
+is correct.
+
+> I was thinking that that "unwind" would be repurposed as you say. But
+> after responding to your points below, I think that could be
+> misleading. It's probably cleaner to adhere to the rule that unwinding
+> can only resume in a landing pad.
+
+Ok.
+
+> I understand your problem. I was ignoring an aspect of analyzing the
+> unwind path and the fact the LLVM could make assumptions about where
+> control will resume.
+>
+> mayBeOverriden makes sense. I would think that the symbol at the deopt
+> call site needs to be marked mayBeOverriden.
+
+Ok.  I'll probably split off an "introduce a `interposable` function
+attribute" into an independent review (I think re-using a linkage type
+for this will be somewhat of a hack).
+
+Thanks!
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Mon, 22 Feb 2016 12:15:07 -0800
+Message-ID: <CAMiUf7dJRmB+Ym3PXZ1RKrA4GTverOBrJHSz4Ki=r02CtK_8pA@mail.gmail.com>
+
+On Mon, Feb 22, 2016 at 11:03 AM, Philip Reames
+<listmail at philipreames.com> wrote:
+>> ```
+>> global *ptr
+>> declare @foo() readwrite
+>> def @bar() { call @foo() [ "deopt"(XXX) ]; *ptr = 42 }
+>> def @baz() { call @bar() [ "deopt"(YYY) ]; int v0 = *ptr }
+>> ```
+>>
+>> Naively, it looks like an inter-proc CSE can forward 42 to v0, but
+>> that's unsound, since @bar could get deoptimized at the call to
+>> @foo(), and then who knows what'll get written to *ptr.
+>
+> Ok, I think this example does a good job of getting at the root issue.  You
+> claim this is not legal, I claim it is.  :) Specifically, because the use of
+> the inferred information will never be executed in baz.  (see below)
+>
+> Specifically, I think the problem here is that we're mixing a couple of
+> notions.  First, we've got the state required for the deoptimization to
+> occur (i.e. deopt information).  Second, we've got the actual deoptimization
+> mechanism.  Third, we've got the *policy* under which deoptimization occurs.
+>
+> The distinction between the later two is subtle and important.  The
+> *mechanism* of exiting the callee and replacing it with an arbitrary
+> alternate implementation could absolutely break the deopt semantics as
+> you've pointed out.  The policy we actually use does not. Specifically,
+> we've got the following restrictions:
+> 1) We only replace callees with more general versions of themselves.  Given
+> we might be invalidating a speculative assumption, this could be a *much*
+> more general version which includes actions and control flow invalidate any
+> attribute inference done over the callee.
+> 2) We invalidate all callers of @foo which could have observed the incorrect
+> inference.  (This is required to preserve correctness.)
+
+Yes.  I think I was too dramatic when I claimed that the
+deoptimization model in LLMV is "wrong" -- the real story is more on
+the lines of "frontend authors need to be aware of some subtleties".
+
+> I think we probably need to separate out something to represent the
+> interposition/replacement semantics implied by invalidation deoptimization.
+> In it's most generic form, this would model the full generality of the
+> mechanism and thus prevent nearly all inference.  We could then clearly
+> express our *policy* as a restriction over that full generality.
+
+Yes.  LLVM already has a "mayBeOverriden" flag, we should just add a
+function attribute, `interposable`, that makes `mayBeOverriden` return
+true.
+
+> Per above, I think we're fine for invalidation deoptimization.
+>
+> For side exits, the runtime function called can never be marked readonly (or
+> just about any other restricted semantics) precisely because it can execute
+> an arbitrary continuation.
+
+The problem is a little easier with side exits, since with side exits,
+we will either have them at the tail position, or have them follow an
+unreachable (so having them as read/write/may-unwind is not a problem).
+
+With guards, we have to solve a harder problem -- we don't want to
+mark the guard as "can read write all memory", since we'd like to
+forward `val` to `val1` in the example below:
+
+  int val = *ptr;
+  guard_on(arbitrary condition)
+  int val1 = *ptr;
+
+But, as discussed earlier, we're probably okay if we mark guard_on as
+read/write; and use alias analysis to sneakily make it "practically
+readonly".
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Andrew Trick via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Mon, 22 Feb 2016 21:40:19 -0800
+Message-ID: <A16B42D8-192C-4EBF-8856-E509757F3B39@apple.com>
+
+> On Feb 22, 2016, at 11:02 AM, Sanjoy Das <sanjoy at playingwithpointers.com> wrote:
+> 
+> Hi Andy,
+> 
+> Responses inline:
+> 
+> On Mon, Feb 22, 2016 at 10:08 AM, Andrew Trick <atrick at apple.com> wrote:
+>>> By memory barrier, do you mean things like fences?
+>> That’s right. Conservatively, I would not hoist at the LLVM level past
+>> opaque non-readonly calls or fences.
+> 
+> Just for curiosity:  why do you care about memory fences specifically?
+
+@trap_on would produce a side effect (crashing), and LLVM needs some
+limit on the extent to which side effects are reordered. I don't
+particulary care about fences, but if we don't respect them then what
+do we respect? Only the front end truly knows the semantics of traps
+and other side effects. To me fences are just an initial stand-in at
+LLVM level for those code motion boundaries. More precise intrinsics
+could be introduced eventually if need to move traps across fences.
+
+I actually see fences as a proxy for potential inter-process
+communication and I/O. It's important that any opaque library call
+could contain a fence.
+
+For example, you brought up the infinite loop case. In general, to
+make an infinite loop externally observable, it needs to read from a
+volatile. Doing that would naturally prevent traps from being hoisted
+above the loop.
+
+>> I've begun to think that may-unwind (or may fail guard) and readonly
+>> should be mutually exclusive. readonly refers to all system memory,
+>> not just LLVM-visible memory. To achieve the effect of
+>> "aliases-with-nothing-in-llvm" it's cleaner to use alias analysis.
+> 
+> (I've put this on the bug as well:)
+> 
+> https://llvm.org/bugs/show_bug.cgi?id=18912#c3
+> 
+> ```
+> (In reply to comment #2)
+>> The test case in this bug report is fixed by
+>> http://reviews.llvm.org/rL256728.
+>> 
+>> I'm closing this because I don't have a test case and I no longer think it
+>> makes much sense to mark may-unwind calls "readonly". An unwind path always
+>> touches some memory. That fact that it doesn't alias with LLVM-visible
+> 
+> I'm not sure about this -- why does an unwind path *have* to write
+> some memory? Can't you implement unwind as "read the appropriate
+> exception handler RPC from a table, and return to that RPC"?
+> ```
+
+Just for the record, since the discussion has moved away from “readonly”…
+
+I agree. As I said in the bug though, we should distinguish between
+system memory and the memory addresses visible to LLVM. If a
+personality function touches memory, the resume/unwind probably should not
+be marked readonly even if it doesn't alias with anything in LLVM. That said, I
+think the more important issue is whether the unwindable calls can be
+reordered. If not, I don't think they should be readonly.
+
+>> memory access can be handled by alias analysis.
+> 
+> Btw, I think in this interpretation it is incorrect for -functionattrs
+> to infer readnone for @foo in (which it does today):
+> 
+> define void @foo({ i8*, i32 } %val) personality i8 8 {
+>  resume { i8*, i32 } %val
+> }
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Mon, 22 Feb 2016 21:58:56 -0800
+Message-ID: <CAMiUf7deBSFxTvZoFkoAHkgwah5=+AtpA9pJR0Dv3xPGEaeF1g@mail.gmail.com>
+
+On Mon, Feb 22, 2016 at 9:40 PM, Andrew Trick <atrick at apple.com> wrote:
+> I actually see fences as a proxy for potential inter-process
+> communication and I/O. It's important that any opaque library call
+> could contain a fence.
+
+This makes perfect sense to me now, especially if you want to use
+@trap_on for safety checks.  Without re-ordering restrictions, a
+failed @trap_on will end up looking a lot like UB (since, say, you
+could reorder a failing range check across a call to fflush); and so
+that would be bad.  You'd still have to be careful around
+inaccessiblememonly and friends, though.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Mon, 22 Feb 2016 22:26:30 -0800
+Message-ID: <CAMiUf7dMbg9uaJRyYBjGo1YibyhgDNWWYZwQT_wysp+yaVWRTQ@mail.gmail.com>
+
+Assuming everyone is on the same page, here's a rough high level agenda:
+
+
+# step A: Introduce an `interposable` function attribute
+
+We can bike shed on the name and the exact specification, but the
+general idea is that you cannot do IPA / IPO over callsites calling
+`interposable` functions without inlining them.  This attribute will
+(usually) have to be used on function bodies that can deoptimize (e.g. has a
+side exit / guard it in); but also has more general use cases.
+
+
+# step B: Introduce a `side_exit` intrinsic
+
+Specify an `@llvm.experimental.side_exit` intrinsic, polymorphic on the
+return type:
+
+ - Consumes a "deopt" continuation, and replaces the current physical
+   stack frame with one or more interpreter frames (implementation
+   provided by the runtime).
+ - Calls to this intrinsic must be `musttail` (verifier will check this)
+ - We'll have some minor logic in the inliner such that when inlining @f into @g
+   in
+
+     define i32 @f() {
+       if (X) return side_exit() [ "deopt"(X) ];
+       return i32 20;
+     }
+
+     define i64 @g() {
+       if (Y) {
+         r = f() [ "deopt"(Y) ];
+         print(r);
+     }
+
+   We get
+
+     define i64 @g() {
+       if (Y) {
+         if (X) return side_exit() [ "deopt"(Y, X) ];
+         print(20);
+       }
+     }
+
+   and not
+
+     define i64 @g() {
+       if (Y) {
+         r = X ? (side_exit() [ "deopt"(Y, X) ]) : 20;
+         print(r);
+     }
+
+
+# step C: Introduce a `guard_on` intrinsic
+
+Will be based around what was discussed / is going to be discussed on
+this thread.
+
+
+(I think Philip was right in suggesting to split out a "step B" that
+only introduces a `side_exit` intrinsic.  We *will* have to specify
+them, since we'd like to optimize some after we've lowered guards into
+explicit control flow, and for that we need a specification of side
+exits.)
+
+
+# aside: non-managed languages and guards
+
+Chandler raised some points on IRC around making `guard_on` (and
+possibly `side_exit`?) more generally applicable to unmanaged
+languages; so we'd want to be careful to specify these in a way that
+allows for implementations in an unmanaged environments (by function
+cloning, for instance).
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Tue, 23 Feb 2016 07:18:04 +0000
+Message-ID: <CAAwGriGyHJQ6d8cT9HtFAWkjz+eBHqRdq1RC+rytTbG+RdvJrw@mail.gmail.com>
+
+I've not had time to really dig into all of this thread, but I wanted to
+point out:
+
+On Mon, Feb 22, 2016 at 10:27 PM Sanjoy Das via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> Assuming everyone is on the same page, here's a rough high level agenda:
+>
+>
+> # step A: Introduce an `interposable` function attribute
+>
+> We can bike shed on the name and the exact specification, but the
+> general idea is that you cannot do IPA / IPO over callsites calling
+> `interposable` functions without inlining them.  This attribute will
+> (usually) have to be used on function bodies that can deoptimize (e.g. has
+> a
+> side exit / guard it in); but also has more general use cases.
+>
+
+Note that we already have this *exact* concept in the IR via linkage for
+better or worse. I think it is really confusing as you are currently
+describing it because it seems deeply overlapping with linkage, which is
+where the whole interposition thing comes from, and yet you never mention
+how it interacts with linkage at all. What does it mean to have a common
+linkage function that lacks the interposable attribute? Or a LinkOnceODR
+function that does have that attribute?
+
+If the goal is to factor replaceability out of linkage, we should actually
+factor it out rather than adding yet one more way to talk about this.
+
+And generally, we need to be *really* careful adding function attributes.
+Look at the challenges we had figuring out norecurse. Adding attributes
+needs to be viewed as nearly as high cost as adding instructions,
+substantially higher cost than intrinsics.
+
+
+>
+>
+> # step B: Introduce a `side_exit` intrinsic
+>
+> Specify an `@llvm.experimental.side_exit` intrinsic, polymorphic on the
+> return type:
+>
+>  - Consumes a "deopt" continuation, and replaces the current physical
+>    stack frame with one or more interpreter frames (implementation
+>    provided by the runtime).
+>
+
+I think it would be really helpful to work to describe these things in
+terms of semantic contracts on the IR rather than in terms of
+implementation strategies. For example, not all IR interacts with an
+interpreter, and so I don't think we should use the term "interpreter" to
+specify the semantic model exposed by the IR.
+
+ - Calls to this intrinsic must be `musttail` (verifier will check this)
+>  - We'll have some minor logic in the inliner such that when inlining @f
+> into @g
+>    in
+>
+>      define i32 @f() {
+>        if (X) return side_exit() [ "deopt"(X) ];
+>        return i32 20;
+>      }
+>
+>      define i64 @g() {
+>        if (Y) {
+>          r = f() [ "deopt"(Y) ];
+>          print(r);
+>      }
+>
+>    We get
+>
+>      define i64 @g() {
+>        if (Y) {
+>          if (X) return side_exit() [ "deopt"(Y, X) ];
+>          print(20);
+>        }
+>      }
+>
+>    and not
+>
+>      define i64 @g() {
+>        if (Y) {
+>          r = X ? (side_exit() [ "deopt"(Y, X) ]) : 20;
+>          print(r);
+>      }
+>
+>
+> # step C: Introduce a `guard_on` intrinsic
+>
+> Will be based around what was discussed / is going to be discussed on
+> this thread.
+>
+>
+> (I think Philip was right in suggesting to split out a "step B" that
+> only introduces a `side_exit` intrinsic.  We *will* have to specify
+> them, since we'd like to optimize some after we've lowered guards into
+> explicit control flow, and for that we need a specification of side
+> exits.)
+>
+>
+> # aside: non-managed languages and guards
+>
+> Chandler raised some points on IRC around making `guard_on` (and
+> possibly `side_exit`?) more generally applicable to unmanaged
+> languages; so we'd want to be careful to specify these in a way that
+> allows for implementations in an unmanaged environments (by function
+> cloning, for instance).
+>
+> -- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Tue, 23 Feb 2016 08:51:21 -0800
+Message-ID: <CAMiUf7c7YDECzmW7Sy2hTNnEpxa6r74+Ga8zuz-J3YqBSX2c9w@mail.gmail.com>
+
+On Mon, Feb 22, 2016 at 11:05 PM, Andrew Trick <atrick at apple.com> wrote:
+>
+> I didn’t know intrinsics could be polymorphic on the return type.
+
+@llvm.experimental.gc.result is polymorphic on its return type, for
+instance.
+
+> I understand why you’re doing this: explicitly model the
+> resume-at-return path. But…
+>
+> - It’s a bit awkward vs. side_exit(); unreachable, as evidenced by
+> inlining.
+
+Part of the reason why we thought this scheme,
+return-result-of-side-exit, was better than the
+side-exit-then-unreachable scheme is that the former is more honest
+about data flow; and that would prevent some nastiness around IPA. But
+given that we're talking about introducing an `interposable` attribute
+that prevents IPA, the side-exit-then-unreachable approach sounds
+feasible now.  I need to see if there are other reasons for keeping
+the return-result-of-side-exit variant; if not, I'll use the
+side-exit-then-unreachable scheme.
+
+> - It would be nice to be able to model frequent OSR points as
+> branch-to-unreachable because it may lead to better optimization,
+> codegen, and compile time.
+
+Agreed.
+
+> I don’t think those are really fundamental
+> problems though aside from adding a large number of return block
+> users
+
+Return block users?  Does LLVM coalesce all `ret` instructions to a
+single `ret PHI`?  I couldn't reproduce this in a small example IR.
+
+> but it may be work to find all of the small performance issues.
+>
+> - Do you think this will make sense for all return argument
+> conventions, including sret?
+
+I'm not very familiar with sret, but skimming the docs I don't see why
+not.  But generally, the frontend will have to know to generate
+@side_exits that are legal.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Tue, 23 Feb 2016 09:32:39 -0800
+Message-ID: <CAMiUf7dEFKafpVNJ63wq7RkbaJYdgz=oNLOz=vfPVj8Jewpi9g@mail.gmail.com>
+
+On Mon, Feb 22, 2016 at 11:18 PM, Chandler Carruth <chandlerc at gmail.com> wrote:
+>> # step A: Introduce an `interposable` function attribute
+>>
+>> We can bike shed on the name and the exact specification, but the
+>> general idea is that you cannot do IPA / IPO over callsites calling
+>> `interposable` functions without inlining them.  This attribute will
+>> (usually) have to be used on function bodies that can deoptimize (e.g. has
+>> a
+>> side exit / guard it in); but also has more general use cases.
+>
+>
+> Note that we already have this *exact* concept in the IR via linkage for
+> better or worse. I think it is really confusing as you are currently
+
+I was going to have a more detailed discussion on this in the (yet to
+be started) review thread for `interposable`: we'd like to be able to
+inline `interposable` functions.  The "interposition" can only happen
+in physical function boundaries, so opt is allowed to do as much
+IPA/IPO it wants once it makes the physical function boundary go away
+via inlining.  None of linkage types seem to have this property.
+
+Part of the challenge here is to specify the attribute in a way that
+allows inlining, but not IPA without inlining.  In fact, maybe it is
+best to not call it "interposable" at all?
+
+Actually, I think one of the problems we're trying to solve with
+`interposable` is applicable to the available_externally linkage as
+well.  Say we have
+
+```
+void foo() available_externally {
+  %t0 = load atomic %ptr
+  %t1 = load atomic %ptr
+  if (%t0 != %t1) print("X");
+}
+void main() {
+  foo();
+  print("Y");
+}
+```
+
+Now the possible behaviors of the above program are {print("X"),
+print("Y")} or {print("Y")}.  But if we run opt then we have
+
+```
+void foo() available_externally readnone nounwind {
+  ;; After CSE'ing the two loads and folding the condition
+}
+void main() {
+  foo();
+  print("Y");
+}
+```
+
+and some generic reordering
+
+```
+void foo() available_externally readnone nounwind {
+  ;; After CSE'ing the two loads and folding the condition
+}
+void main() {
+  print("Y");
+  foo();  // legal since we're moving a readnone nounwind function that
+          // was guaranteed to execute (hence can't have UB)
+}
+```
+
+Now if we do not inline @foo(), and instead re-link the call site in
+@main to some non-optimized copy (or differently optimized copy) of
+foo, then it is possible for the program to have the behavior
+{print("Y"); print ("X")}, which was disallowed in the earlier
+program.
+
+In other words, opt refined the semantics of @foo() (i.e. reduced the
+set of behaviors it may have) in ways that would make later
+optimizations invalid if we de-refine the implementation of @foo().
+
+Given this, I'd say we don't need a new attribute / linkage type, and
+can add our restriction to the available_externally linkage.
+
+> describing it because it seems deeply overlapping with linkage, which is
+> where the whole interposition thing comes from, and yet you never mention
+> how it interacts with linkage at all. What does it mean to have a common
+> linkage function that lacks the interposable attribute? Or a LinkOnceODR
+> function that does have that attribute?
+
+What would you say about adding this as a new kind of linkage?  I was
+trying to avoid doing that since the intended semantics of,
+GlobalValue::InterposableLinkage don't just describe what a linker
+does, but also restricts what can be legally linked in (for the
+can-inline-but-can't-IPA property to hold), but perhaps that's the
+best way forward?
+
+[Edit: I wrote this section before I wrote the available_externally
+thing above.]
+
+> If the goal is to factor replaceability out of linkage, we should actually
+> factor it out rather than adding yet one more way to talk about this.
+>
+> And generally, we need to be *really* careful adding function attributes.
+> Look at the challenges we had figuring out norecurse. Adding attributes
+> needs to be viewed as nearly as high cost as adding instructions,
+> substantially higher cost than intrinsics.
+
+Only indirectly relevant to this discussion, but this is news to me --
+my mental cost model was "attributes are easy to add and maintain", so
+I didn't think too hard about alternatives.
+
+> I think it would be really helpful to work to describe these things in terms
+> of semantic contracts on the IR rather than in terms of implementation
+> strategies. For example, not all IR interacts with an interpreter, and so I
+> don't think we should use the term "interpreter" to specify the semantic
+> model exposed by the IR.
+
+That's what I was getting at by:
+
+>> Chandler raised some points on IRC around making `guard_on` (and
+>> possibly `side_exit`?) more generally applicable to unmanaged
+>> languages; so we'd want to be careful to specify these in a way that
+>> allows for implementations in an unmanaged environments (by function
+>> cloning, for instance).
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Tue, 23 Feb 2016 18:55:06 +0000
+Message-ID: <CAAwGriErtKXL3VDYb4-0JrofxxpvQ8NgLyKA5mnyznHfAncwOg@mail.gmail.com>
+
+On Tue, Feb 23, 2016 at 9:33 AM Sanjoy Das <sanjoy at playingwithpointers.com>
+wrote:
+
+> On Mon, Feb 22, 2016 at 11:18 PM, Chandler Carruth <chandlerc at gmail.com>
+> wrote:
+> >> # step A: Introduce an `interposable` function attribute
+> >>
+> >> We can bike shed on the name and the exact specification, but the
+> >> general idea is that you cannot do IPA / IPO over callsites calling
+> >> `interposable` functions without inlining them.  This attribute will
+> >> (usually) have to be used on function bodies that can deoptimize (e.g.
+> has
+> >> a
+> >> side exit / guard it in); but also has more general use cases.
+> >
+> >
+> > Note that we already have this *exact* concept in the IR via linkage for
+> > better or worse. I think it is really confusing as you are currently
+>
+> I was going to have a more detailed discussion on this in the (yet to
+> be started) review thread for `interposable`: we'd like to be able to
+> inline `interposable` functions.  The "interposition" can only happen
+> in physical function boundaries, so opt is allowed to do as much
+> IPA/IPO it wants once it makes the physical function boundary go away
+> via inlining.  None of linkage types seem to have this property.
+>
+> Part of the challenge here is to specify the attribute in a way that
+> allows inlining, but not IPA without inlining.  In fact, maybe it is
+> best to not call it "interposable" at all?
+>
+
+Yea, this is something *very* different from interposable. GCC and other
+compilers that work to support symbol interposition make specific efforts
+to not inline them in specific ways (that frankly I don't fully understand,
+as it doesn't seem to be always which is what the definition of
+interposable indicates to me...).
+
+
+>
+> Actually, I think one of the problems we're trying to solve with
+> `interposable` is applicable to the available_externally linkage as
+> well.  Say we have
+>
+> ```
+> void foo() available_externally {
+>   %t0 = load atomic %ptr
+>   %t1 = load atomic %ptr
+>   if (%t0 != %t1) print("X");
+> }
+> void main() {
+>   foo();
+>   print("Y");
+> }
+> ```
+>
+> Now the possible behaviors of the above program are {print("X"),
+> print("Y")} or {print("Y")}.  But if we run opt then we have
+>
+> ```
+> void foo() available_externally readnone nounwind {
+>   ;; After CSE'ing the two loads and folding the condition
+> }
+> void main() {
+>   foo();
+>   print("Y");
+> }
+> ```
+>
+> and some generic reordering
+>
+> ```
+> void foo() available_externally readnone nounwind {
+>   ;; After CSE'ing the two loads and folding the condition
+> }
+> void main() {
+>   print("Y");
+>   foo();  // legal since we're moving a readnone nounwind function that
+>           // was guaranteed to execute (hence can't have UB)
+> }
+> ```
+>
+> Now if we do not inline @foo(), and instead re-link the call site in
+> @main to some non-optimized copy (or differently optimized copy) of
+> foo, then it is possible for the program to have the behavior
+> {print("Y"); print ("X")}, which was disallowed in the earlier
+> program.
+>
+> In other words, opt refined the semantics of @foo() (i.e. reduced the
+> set of behaviors it may have) in ways that would make later
+> optimizations invalid if we de-refine the implementation of @foo().
+>
+> Given this, I'd say we don't need a new attribute / linkage type, and
+> can add our restriction to the available_externally linkage.
+>
+
+Interesting example, I agree it seems quite broken. Even more interesting,
+I can't see anything we do in LLVM that prevents this from breaking
+essentially everywhere. =[[[[[[
+
+link_once and link_once_odr at least seem equally broken because we don't
+put the caller and callee into a single comdat or anything to ensure that
+the optimized one is selected at link time.
+
+But there are also multiple different kinds of overriding we should think
+about:
+
+1) Can the definition get replaced at link time (or at runtime via an
+interpreter) with a differently *optimized* variant stemming from the same
+definition (thus it has the same behavior but not the same refinement).
+This is the "ODR" guarantee in some linkages (and vaguely implied for
+available_externally)
+
+2) Can the definition get replaced at link time (or at runtime via an
+interpreter) with a function that has fundamentally different behavior
+
+3) To support replacing the definition, the call edge must be preserved.
+
+To support interposition you need #3, the most restrictive model. LLVM (i
+think) actually does a decent job of modeling this as we say that the
+function is totally opaque. We don't do IPA or inlining. But I don't think
+that's what you're looking for.
+
+I'm curious whether your use case is actually in the #1 bucket or #2
+bucket. That is, I'm wondering if there is any way in which the "different
+implementation" would actually break in the face of optimizations on things
+like *non-deduced* function attributes, etc.
+
+If your use case looks more like #1, then I actually think this is what we
+want for link_once_odr and available_externally. You probably want the
+former rather than the latter as you don't want it to be discardable.
+
+If your use case looks more like #2, then I think its essentially
+"link_once" or "link_any", and it isn't clear that LLVM does a great job of
+modeling this today.
+
+I'd be mildly interested in factoring the discarding semantics from the
+"what do other definitions look like" semantics. The former are what I
+think fit cleanly into linkages, and the latter I think we wedged into them
+because they seemed to correspond in some cases and because attributes used
+to be very limited in number.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Tue, 23 Feb 2016 15:06:41 -0800
+Message-ID: <CAMiUf7c+tNC872ri1s0N25j5Ga7nifDDM6300DEke9wQ3eHtdA@mail.gmail.com>
+
+On Tue, Feb 23, 2016 at 10:55 AM, Chandler Carruth <chandlerc at gmail.com> wrote:
+>> Part of the challenge here is to specify the attribute in a way that
+>> allows inlining, but not IPA without inlining.  In fact, maybe it is
+>> best to not call it "interposable" at all?
+>
+>
+> Yea, this is something *very* different from interposable. GCC and other
+> compilers that work to support symbol interposition make specific efforts to
+> not inline them in specific ways (that frankly I don't fully understand, as
+> it doesn't seem to be always which is what the definition of interposable
+> indicates to me...).
+
+Sure, not calling it interposable is fine for me.  Credit where credit
+is due: Philip had warned me about this exact thing offline (that the
+term "interposable" is already taken).
+
+>> In other words, opt refined the semantics of @foo() (i.e. reduced the
+>> set of behaviors it may have) in ways that would make later
+>> optimizations invalid if we de-refine the implementation of @foo().
+>>
+>> Given this, I'd say we don't need a new attribute / linkage type, and
+>> can add our restriction to the available_externally linkage.
+>
+>
+> Interesting example, I agree it seems quite broken. Even more interesting, I
+> can't see anything we do in LLVM that prevents this from breaking
+> essentially everywhere. =[[[[[[
+>
+> link_once and link_once_odr at least seem equally broken because we don't
+> put the caller and callee into a single comdat or anything to ensure that
+> the optimized one is selected at link time.
+>
+> But there are also multiple different kinds of overriding we should think
+> about:
+>
+> 1) Can the definition get replaced at link time (or at runtime via an
+> interpreter) with a differently *optimized* variant stemming from the same
+> definition (thus it has the same behavior but not the same refinement). This
+> is the "ODR" guarantee in some linkages (and vaguely implied for
+> available_externally)
+>
+> 2) Can the definition get replaced at link time (or at runtime via an
+> interpreter) with a function that has fundamentally different behavior
+>
+> 3) To support replacing the definition, the call edge must be preserved.
+
+I'm working under context of a optimizer that does not know if its
+input has been previously optimized or if its input is "raw" IR.
+Realistically, I'd say deviating LLVM from this will be painful.
+Given that I don't see how (2) and (3) are different:
+
+Firstly, (1) and (2) are not _that_ different -- a differently
+optimized variant of a function can have completely different
+observable behavior (e.g. the "original" function could have started
+with "if (*ptr != *ptr) { call @unknown(); return; }").  The only
+practical difference I can see between (1) and (2) is that in (2)
+inlining is incorrect since it would be retroactively invalid on
+replacement.  In (1) we have the invariant that the function in
+question is always *a* valid implementation of what we started with,
+but this can not be used to infer anything about the function we'll
+actually call at runtime.  Thus, I don't understand the difference
+between (2) and (3); both of them seem to imply "don't do IPA/IPO,
+including inlining" while (1) implies "the only IPA/IPO you can do is
+inlining".
+
+
+> I'm curious whether your use case is actually in the #1 bucket or #2
+> bucket. That is, I'm wondering if there is any way in which the
+> "different implementation" would actually break in the face of
+> optimizations on things like *non-deduced* function attributes, etc.
+
+With the understanding I have at this time (that isn't complete, as I
+say above) I'd say we're (1).  We can replace a possibly inlined
+callee with another
+arbitrary function, but if that happens the runtime will deoptimize
+the caller.  I'm not sure if I understood your second statement -- but
+assuming I did -- we do "manually" attach attributes to some
+well-known functions (e.g. in the standard library), but they never
+get replaced.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Tue, 23 Feb 2016 15:59:12 -0800
+Message-ID: <CAMiUf7e-CyTqi8CoVvFSzkG1Aac-D0jBNh7JCkMF4rVjoN=Ahg@mail.gmail.com>
+
+On Tue, Feb 23, 2016 at 3:34 PM, Chandler Carruth <chandlerc at gmail.com> wrote:
+> I'm not suggesting that either. I think there is a happy middle ground, but
+> I'm probably not explaining it very effectively, sorry. Lemme just try
+> again.
+>
+> There are two conceptually separable aspects of IPO as it is commonly
+> performed within LLVM. One is to use attributes on a function to optimize
+> callers. The second is to use the definition of a function to deduce more
+> refined attributes.
+
+But we also have more aggressive opts like IPSCCP that don't fall in
+either category.
+
+> This separation is what I was trying to draw attention to between (1) and
+> (2) above. My idea is that with (1) it remains fine to optimize callers
+> based on a function's attributes, but not to deduce more refined attributes.
+> But with (2) I don't think you can do either.
+>
+> I think (3) differs from both (1) and (2) because in some cases the
+> restrictions only remain *if* the call edge remains. If you nuke (or rename)
+> the call edge, the restrictions go away completely. In other cases though
+> (my (3) example), the compiler is required to leave that exact call edge in
+> place.
+>
+> Currently, we clearly don't actually separate these conceptual sides of IPO.
+> We have a very all-or-nothing approach instead. So maybe this distinction
+> isn't interesting. But hopefully it explains how I'm thinking of it. And
+> because frontends can often directly specify *some* attributes that we know
+> a-priori, it doesn't seem a vacuous distinction to me in theory.
+>
+> Does that explain things any better?
+
+Yes, I think I see what you are going for (what I thought was (2)/(3)
+is really just (3) in your scheme).  Practically, I don't think it is
+useful to differentiate between (1) and (2).  To get (2)-like
+behavior, the frontend can always emit a function definition without
+any pre-defined attributes; annotated with (1)'s linkage type
+(available_externally or linkonce_odr).
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Add guard intrinsics to LLVM
+Date: Mon, 29 Feb 2016 13:48:41 -0800
+Message-ID: <CAMiUf7dWjL+POf=ZcHtc63TTUpj23oxhm7kTA+vRW24mZ-z4yg@mail.gmail.com>
+
+The "introduce a side exit intrinsic" part of the plan is out for
+review: http://reviews.llvm.org/D17732  (it does not require us to
+solve the issue with linkage / interposability).
+
+I decided to not call it a side_exit, since "side exit" can be
+confused to mean "side exit from a superblock".
+
+On Tue, Feb 23, 2016 at 3:59 PM, Sanjoy Das
+<sanjoy at playingwithpointers.com> wrote:
+> On Tue, Feb 23, 2016 at 3:34 PM, Chandler Carruth <chandlerc at gmail.com> wrote:
+>> I'm not suggesting that either. I think there is a happy middle ground, but
+>> I'm probably not explaining it very effectively, sorry. Lemme just try
+>> again.
+>>
+>> There are two conceptually separable aspects of IPO as it is commonly
+>> performed within LLVM. One is to use attributes on a function to optimize
+>> callers. The second is to use the definition of a function to deduce more
+>> refined attributes.
+>
+> But we also have more aggressive opts like IPSCCP that don't fall in
+> either category.
+>
+>> This separation is what I was trying to draw attention to between (1) and
+>> (2) above. My idea is that with (1) it remains fine to optimize callers
+>> based on a function's attributes, but not to deduce more refined attributes.
+>> But with (2) I don't think you can do either.
+>>
+>> I think (3) differs from both (1) and (2) because in some cases the
+>> restrictions only remain *if* the call edge remains. If you nuke (or rename)
+>> the call edge, the restrictions go away completely. In other cases though
+>> (my (3) example), the compiler is required to leave that exact call edge in
+>> place.
+>>
+>> Currently, we clearly don't actually separate these conceptual sides of IPO.
+>> We have a very all-or-nothing approach instead. So maybe this distinction
+>> isn't interesting. But hopefully it explains how I'm thinking of it. And
+>> because frontends can often directly specify *some* attributes that we know
+>> a-priori, it doesn't seem a vacuous distinction to me in theory.
+>>
+>> Does that explain things any better?
+>
+> Yes, I think I see what you are going for (what I thought was (2)/(3)
+> is really just (3) in your scheme).  Practically, I don't think it is
+> useful to differentiate between (1) and (2).  To get (2)-like
+> behavior, the frontend can always emit a function definition without
+> any pre-defined attributes; annotated with (1)'s linkage type
+> (available_externally or linkonce_odr).
+>
+> -- Sanjoy

@@ -1,0 +1,3662 @@
+---
+title: LLVM’s Freeze Instruction and the Semantics of Poison
+topic: Compilers
+author: 13 participants
+origin: llvm-dev
+---
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 13:06:31 +0100
+Message-ID: <002b01d22938$1124af90$336e0eb0$@ist.utl.pt>
+
+Hi,
+
+Over the past few years we've been trying to kill poison somehow. There have
+been a few proposals, but they've all failed to pass the bar and/or to
+gather significant support (my own proposals included).
+We (David, Gil, John, Juneyoung, Sanjoy, Youngju, Yoonseung, and myself)
+have a new proposal to kill undef instead and replace it with poison + a new
+'freeze' instruction.  We believe this proposal simplifies things at the IR
+level, allows us to fix long-standing bugs in LLVM, and is roughly
+performance-neutral for now (and can enable further optimizations in the
+future).
+
+Sorry for the longish email.  We will give a talk about this proposal at the
+LLVM dev meeting in November, so hopefully we'll be able to discuss this
+further in person.
+
+We would appreciate any comments, feedback, suggestions, etc.  If you have
+questions let me know as well (not everything below is super detailed, so
+please ask where things are not explicit enough).
+(I've CC'ed a few people that have been involved in discussions re semantics
+of LLVM IR in the past year or so.  Apologies in advance if I forgot someone
+-- which probably I did.  I've also CC'ed some CodeGen folks, from which we
+would appreciate input on how this proposal fits within the current and the
+future pipeline)
+
+Thanks,
+Nuno
+
+
+---------------------------------------------------------
+
+
+Motivation for undef & poison
+=============================
+There were a few motivations behind the creation of undef and poison:
+ 1) There was a desire to exploit certain undefined behaviors without
+hurting optimization opportunities.  This led to the creation of weaker
+forms of undefined behavior (UB), while leaving "full" UB to operations that
+can trap the CPU, like division by zero.  Weaker UB operations include, for
+example, signed integer overflow, say 'a + b'.  If signed overflow was full
+UB, then we couldn't speculatively execute these operations without proving
+that they could not overflow, otherwise the compiler would be introducing UB
+in a perfectly fine program. E.g., the compiler couldn't hoist signed
+additions out of loops.  In weaker forms of UB, the triggering of full UB is
+delayed so that the compiler can speculatively execute these operations and
+there's only full UB if the result is somehow "consumed".
+
+ 2) Undef was created to represent uninitialized memory reads. For example,
+it's very useful in conjunction with PHI nodes:
+int a;
+if (foo)
+  a_0 = 42;
+a_1 = phi(a_0, undef)
+
+By using undef, we don't have to materialize some arbitrary constant on a
+branch where a variable is not initialized.
+
+3) And then people realized that undef wasn't enough.  For example, we'd
+also like to be able to optimize expressions like "((a + 1) >s a)" to
+"true", which isn't possible with "undef" as defined in (1), since there's
+no value for `%x` that makes `%x > INT_MAX` true.  This was important for
+loop analyses and certain InstCombine patterns, and so we needed a stronger
+version of UB which was still not full UB. And poison was born. For example,
+on 64-bit platforms, poison is very handy for widening induction variables
+to 64 bits.
+
+
+
+Problems with undef & poison
+============================
+The interactions between undef and poison are particularly complicated and
+they inhibit innocent-looking optimizations.  For example, the following is
+wrong:
+%v = select %c, %x, undef
+  =>
+%v = %x
+
+If %x is poison and %c = false, then we've just replaced undef with poison
+which is bad, since poison is stronger than undef.  So, this is an example
+of something we want to do but we can't at the moment (even if we still do
+it anyway, risking miscompilations!)
+
+
+
+Goal
+====
+Our goal was to propose minimal changes to the IR semantics such that 1) we
+could keep most of the optimizations we do today, 2) would require minimal
+code changes, 3) compilation time, run time, and memory consumption would
+stay roughly the same, and 4) we could fix all the longstanding bugs due to
+undef/poison semantics and interactions.
+We believe this proposal fulfills the goals, and can even enable future
+optimizations.
+
+
+
+Proposal
+========
+ 1) Kill undef
+ 2) Create a new poison value (representable in IR, inheriting from
+llvm::Constant)
+ 3) Create a new instruction, '%y = freeze %x', that stops propagation of
+poison.  If the input is poison, then it returns an arbitrary, but fixed,
+value. (like old undef, but each use gets the *same* value), otherwise it
+just returns its input value.
+ 4) All operations over poison return poison.
+For example:
+and %x, poison   ->  poison  ; just like before
+and 0, poison    ->  poison  ; just like before
+
+%y = freeze poison
+%z = and %y, 1  --- 000..0x   ; just like old undef
+%w = xor %y, %y                    ; 0 -- not undef: both uses of %y have
+the same value
+
+Instruction-specific semantics:
+ - br poison -> UB
+ - select poison, %a, %b -> poison   (some InstCombine patterns will need
+freeze, but they are wrong right now already!)
+ - if %c is not poison, select %c, %a, %b is poison  if %c = 1 and %a is
+poison, or %c = 0 and %b is poison  (see discussion below)
+ - bitcast between types of different bitwidth can return poison if when
+concatenating adjacent values one of these values is poison. For example:
+%x = bitcast <3 x i2>  <2, poison, 2> to <2 x i3>
+  ->
+%x = <poison, poison>
+
+%x = bitcast <6 x i2>  <2, poison, 2, 2, 2, 2> to <4 x i3>
+  ->
+%x = <poison, poison, 5, 2>
+
+
+
+Purpose of Freeze
+=================
+Poison is propagated aggressively throughout. However, there are cases where
+this breaks certain optimizations, and therefore freeze is used to
+selectively stop poison from being propagated.
+
+A use of freeze is to enable speculative execution.  For example, loop
+switching does the following transformation:
+while (C) {
+  if (C2) {
+   A
+  } else {
+   B
+  }
+}
+=>
+if (C2) {
+   while (C)
+      A
+} else {
+    while (C)
+       B
+}
+
+Here we are evaluating C2 before C.  If the original loop never executed
+then we had never evaluated C2, while now we do.  So we need to make sure
+there's no UB for branching on C2.  Freeze ensures that so we would actually
+have 'if (freeze(C2))' instead.
+Note that having branch on poison not trigger UB has its own problems.  We
+believe this is a good tradeoff.
+
+
+Another use is, for example, to implement bit-fields:
+a.x = 2
+becomes:
+%v = load %a
+%v2 = freeze %v  ; %v could be uninitialized data (poison)
+%v3 = ... bitmasking...
+store %a, %v3
+
+
+
+Performance
+===========
+We measured compile time, running time, memory consumption, and object/IR
+size of a few benchmarks (-O3 vs -O3 w/ freeze).  They should give a rough
+picture of the overhead involved.
+Benchmarks were run on 2 machines (server1 and server2), both x86_64 running
+Ubuntu 16.04.
+
+Summary:
+ - Memory consumption: there's generally a 1% increase, with the max of 8%
+in oggenc
+ - Running time on SPEC: mostly in the noise (about 1% up or down)
+ - Compile time: mostly in the noise (about 1% up or down, but usually no
+difference)
+ - LNT shows 0.5% average slowdown, but with wider swings both ways. We are
+aware of a few things that would need tweaking to recover perf like loop
+unrolling (likely because of SCEV not knowing what freeze is).
+
+You can see the raw data we have collected in the links below:
+
+Memory consumption:
+https://docs.google.com/spreadsheets/d/1ycJaMPLzh_4YV7RQmVaLR-vHzd7ZlYiV2iES
+G-lBRbk/edit#gid=0
+SPEC running time:
+https://docs.google.com/spreadsheets/d/1tAwj-Q5raI4rYD7EEg-tJd-Ex533fy9DezIV
+rbfeIns/edit#gid=0
+Compilation time:
+https://docs.google.com/spreadsheets/d/1_xj6o_ANGcR8xD5Y9rN5VjWbsJaS-GeYKzeW
+WAR9O2c/edit#gid=0
+Statistics on number of Freeze Instructions (up to 5% in total in gcc):
+https://docs.google.com/spreadsheets/d/1mbOpduooEetIR5i9Db07GHbu72a6mLUmkRIF
+1SmZ-6Q/edit#gid=0
+LNT raw data:
+https://github.com/aqjune/freezescript/tree/master/resultcsv-mailinglist/LNT
+
+Server1: Intel Core i7 CPU 870 @ 2.93GHz, 8 GBs RAM
+Server2: Intel Core i5-6600 CPU @ 3.30GHz, 8 GBs RAM
+
+
+
+Implementation
+==============
+A prototype is available at:
+ - https://github.com/snu-sf/llvm-freeze/tree/x86jmp
+ - https://github.com/snu-sf/clang-freeze
+
+This implementation includes:
+ - Make clang emit freeze for bit-field codegen
+ - Add freeze instruction to IR, plus a few instcombine patterns to simply
+freeze(freeze(x)), for example
+ - Fix a few instcombine select patterns to introduce freeze when needed
+(these were wrong with current semantics already)
+ - Add a freeze node to selection DAG and add codegen support.  For codegen,
+it uses CopyFromReg+CopyToReg to lower the freeze node, and so it assumes
+that from that point on LLVM will not propagate undef anymore (to ensure
+that 'freeze undef' always returns the same value for all uses, which is not
+what happens with 'undef' on its own). This needs further discussion.
+ - Fix loop unswitch to freeze condition
+ - Change GVN's load widening to load as vector of bits+bitcast (gvload
+branch only; this was not included in the tests above)
+
+(this implementation still uses undef value, but that should be replaced
+with poison)
+
+
+
+Deployment
+==========
+A proposal for incremental deployment of the proposed changed:
+ 1) Add freeze instruction + CodeGen support
+ 2) Change clang to start emitting freeze for bit-field reads
+ 3) Add auto-upgrade to convert undef to 'freeze poison' (undef and 'freeze
+poison' with one use are equivalent)
+ 4) Fix InstCombine, Loop unswitching, etc to use freeze
+ 5) Replace references to undef in the code with either poison or 'freeze
+poison'
+ 7) Kill undef
+ 8) Investigate any perf regressions
+ 9) Run John's LLVM IR fuzzer with Alive to find leftover bugs
+
+Regarding perf, at least PR30615 needs fixing to enable efficient load
+widening at IR level (which seems it's still undecided whether GVN will
+continue doing it or not).
+
+
+
+Discussion on select
+====================
+Select is a tricky instruction to define semantics for.  There are multiple
+views of select's purpose that are contradictory:
+ 1) Select should be equivalent to arithmetic (e.g., allow  'select %c,
+true, %x' -> 'or %c, %x' and arithmetic -> select)
+ 2) br + phi -> select should be allowed (simplifyCFG)
+ 3) Select -> br + phi should be allowed
+
+To have 1), we need to make select poison if either of its arguments is
+poison. This disallows 2), since there we need to have select being poison
+only if the dynamically-chosen value is poison.
+2) and 3) are orthogonal and do not conflict, though.
+
+3) is hard because it requires select to be stronger than branching
+(UB-wise), meaning that we would need select to be UB if the condition was
+poison. This blocks a bunch of instcombine patterns, like:
+Pre: C < 0
+%r = udiv %a, C
+  =>
+%c = icmp ult %a, C
+%r = select %c, 0, 1
+
+If %a is poison, then we would be introducing UB. Adding freeze(%c) would
+fix the problem, though.
+
+
+Since we really want to have 2) since that's simplifyCFG, we propose to make
+'select %c, %a, %b' poison if any of the following holds:
+ - %c is poison
+ - %c = true and %a is poison
+ - %c = false and %b is poison
+
+This disallows 3) and some transformations of 1). Since 3) is only performed
+in CodeGenPrepare, we can safely ignore it (no aggressive optimizations are
+run afterwards). For 1), we will have to restrict InstCombine patterns for
+the cases when we are sure a given variable is non-poisonous (which is only
+when it came from a 'freeze' instruction or it's the result of a
+non-poison-producing instruction).
+This semantics also allows arithmetic -> select, but not select ->
+arithmetic (without use of freeze).
+
+
+
+Acknowledgements
+================
+I would personally like to thank David, John, and Sanjoy for embarking on
+this trip over a year ago and spending a lot of time on this project; Gil
+and his students (Juneyoung, Yoonseung, and Youngju) for prototyping and
+testing several ideas (and fixing them!); and everybody else that has
+contributed in the form of off-line and on-line discussions.
+
+
+
+Future work
+===========
+This proposal only handles integers.  It's a good step forward, but we are
+still missing pointers and floats; we are aware of problems (err,
+possibilities for improvement) there.  We will work on these next. They are
+orthogonal problems, so what we are proposing today won't require further
+changes (hopefully).
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 16:10:41 +0100
+Message-ID: <004e01d22951$cb7c81b0$62758510$@ist.utl.pt>
+
+>> A use of freeze is to enable speculative execution.  For example, loop 
+>> switching does the following transformation:
+>> while (C) {
+>>   if (C2) {
+>>    A
+>>   } else {
+>>    B
+>>   }
+>> }
+>> =>
+>> if (C2) {
+>>    while (C)
+>>       A
+>> } else {
+>>     while (C)
+>>        B
+>> }
+>> 
+>> Here we are evaluating C2 before C.  If the original loop never 
+>> executed then we had never evaluated C2, while now we do.  So we need 
+>> to make sure there's no UB for branching on C2.  Freeze ensures that 
+>> so we would actually have 'if (freeze(C2))' instead.
+>> Note that having branch on poison not trigger UB has its own problems.
+> 
+> Can you please elaborate on these problems?
+
+Sure! For example, the following transformation would be wrong if branch on poison was a non-deterministic branch instead of UB:
+
+    %a = add i32 %x, 1
+    %c = icmp eq i32 %a, %poison
+    br i1 %c, label %bb1, label %bb2
+bb1:
+    %b = add i32 %x, 1
+    %d = call i32 @bar(i32 %b)
+->
+bb1:
+    %d = call i32 @bar(i32 % poison)
+
+GVN will perform this kind of transformation: it concludes that %a, %b, and %poison are all equal and picks one representative value. However, these values are equal only when they are not poison.  If %poison is indeed poison, then the transformation is wrong because before it was passing an ok value to bar() and after the transformation it is passing poison.
+On the other hand, if branching on poison is UB, the original program was executing UB already because %poison (and therefore %c) were poison. So the transformation is ok.
+
+
+>> Discussion on select
+>> ====================
+>> Select is a tricky instruction to define semantics for.  There are 
+>> multiple views of select's purpose that are contradictory:
+>>  1) Select should be equivalent to arithmetic (e.g., allow  'select  
+>> %c, true, %x' -> 'or %c, %x' and arithmetic -> select)
+>>  2) br + phi -> select should be allowed (simplifyCFG)
+>>  3) Select -> br + phi should be allowed
+>> 
+>> Since we really want to have 2) since that's simplifyCFG, we propose 
+>> to make 'select %c, %a, %b' poison if any of the following holds:
+>>  - %c is poison
+>>  - %c = true and %a is poison
+>>  - %c = false and %b is poison
+>> 
+>> This disallows 3) and some transformations of 1). Since 3) is only 
+>> performed in CodeGenPrepare, we can safely ignore it (no aggressive 
+>> optimizations are run afterwards).
+>
+> This strikes me as a dangerous game to play. CGP's transformations need to be semantically sound (even if they are anti-canonical). In part, this is because our IR-level analyses are used by CGP. Moreover, targets after CGP run IR-level transformations, and having different semantic rules there is going to make code reuse hard in subtle ways. Which brings up another issue: We currently have undef at the MI level; do you propose changing that, and if so, how?
+
+It is sound to do the transformation at IR level if you freeze the condition.
+My suggestion was to avoid introducing overhead in CGP.  This is the current state of affairs and it seems to work right now.  I'm not shocked to see the IR changing the semantics throughout the pipeline, since while the compiler proceeds, the type of transformations done also change.
+But I have to say that my understanding of LLVM after CGP is very limited. I was not aware of the code reuse from IR-level analyses.  I agree this needs to be scrutinized carefully.  Alternatively, we can just introduce freeze and pay the price (likely low anyway).
+
+Regarding undef at MI level, we are not proposing any change.  I don't see any reason right now to change it since it seems that optimizations at MI level are fine with just having undef. There's no nsw/nuw stuff there and undef seems very useful.
+Poison is lowered into undef. And freeze is lowered into this pair of copy nodes that seems to stop propagation of undef (to ensure all uses see the same value).  I don't know enough about MI to know if there's a better way to lower freeze, though.
+
+Thanks,
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Friedman, Eli via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 11:18:26 -0700
+Message-ID: <ce027769-a097-81ff-cd85-9ddce30cefa8@codeaurora.org>
+
+On 10/18/2016 5:06 AM, Nuno Lopes via llvm-dev wrote:
+> Another use is, for example, to implement bit-fields:
+> a.x = 2
+> becomes:
+> %v = load %a
+> %v2 = freeze %v  ; %v could be uninitialized data (poison)
+> %v3 = ... bitmasking...
+> store %a, %v3
+
+It seems like you're saying that an integer load which touches any 
+uninitialized byte of memory results in poison.  Therefore, load %a 
+simplifies to "poison", and your proposed lowering of a bitfield write 
+throws away the value of every other adjacent bitfield.  Am I missing 
+something?
+
+-Eli
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 20:25:37 +0100
+Message-ID: <95FB8CF2012A48E79B69F9B23F49E348@PC07655>
+
+> On 10/18/2016 5:06 AM, Nuno Lopes via llvm-dev wrote:
+>> Another use is, for example, to implement bit-fields:
+>> a.x = 2
+>> becomes:
+>> %v = load %a
+>> %v2 = freeze %v  ; %v could be uninitialized data (poison)
+>> %v3 = ... bitmasking...
+>> store %a, %v3
+>
+> It seems like you're saying that an integer load which touches any 
+> uninitialized byte of memory results in poison.  Therefore, load %a 
+> simplifies to "poison", and your proposed lowering of a bitfield write 
+> throws away the value of every other adjacent bitfield.  Am I missing 
+> something?
+
+Right, a load touching a single uninitialized bit results in poison.
+The trick is that on the first bitfield write, all the remaining untouched 
+fields become initialized (with an arbitrary value, though). Essentially we 
+are making the adjacent bitfields undef.
+
+So if you have:
+struct foo a;
+a.x = 2;
+a.y = 3;
+
+IR becomes:
+%a = alloca foo
+%x = load %a
+%x2 = freeze %v  ; %x2 not poison
+%x3 = bitmasking  ; %x3 not poison
+store %a, %x3
+
+%y = load %a
+%y2 = freeze %y  ;  not needed; %y is not poison
+etc..
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 12:44:38 -0700
+Message-ID: <58067BA6.9000603@playingwithpointers.com>
+
+Hi,
+
+Nuno Lopes wrote:
+
+>> Okay; so the problem is that an instruction that is value-equivalent
+>> to a poison value is not itself necessarily poison?
+>
+> Right.
+> I think there were other examples, but I don't have them here handy. But
+> at least this one is very problematic for GVN.
+
+Another example is this:
+
+void f(int k) {
+   if (k != 0) {
+     for (< finite loop >) {
+       if (always_false_at_runtime) {
+         print(1 / k);
+       }
+     }
+   }
+}
+
+We'd like to hoist the `1 / k` computation to the preheader.  However, 
+we can't do that today if `k` is undef, and we've defined branching on 
+undef to be a non-deterministic choice.
+
+I have some more details at: 
+http://www.playingwithpointers.com/problem-with-undef.html
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 13:12:29 -0700
+Message-ID: <5806822D.3070206@playingwithpointers.com>
+
+Hi Krzysztof,
+
+freeze(poison) is different from undef today, in the sense that it is an 
+instruction that produces some random, but fixed bit pattern.
+
+E.g. today in
+
+   %x = undef
+   %y = xor %x, %x
+
+we can fold %y to undef since each use of %x can independently see some 
+arbitrary (up to the compiler / environment) bit pattern.
+
+But in the new proposal, in:
+
+   %x = freeze(poison)
+   %y = xor %x, %x
+
+that is no longer allowed (%y _has_ to be 0) -- all uses of %x will see 
+some garbage, but fixed bit pattern.
+
+-- Sanjoy
+
+
+Krzysztof Parzyszek via llvm-dev wrote:
+> On 10/18/2016 2:25 PM, Nuno Lopes via llvm-dev wrote:
+>> Right, a load touching a single uninitialized bit results in poison.
+>> The trick is that on the first bitfield write, all the remaining
+>> untouched fields become initialized (with an arbitrary value, though).
+>> Essentially we are making the adjacent bitfields undef.
+>
+> So "undef" still exists, except now it's obtainable via "freeze(poison)"?
+>
+> -Krzysztof
+>
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Krzysztof Parzyszek via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 15:22:23 -0500
+Message-ID: <9c0f55a0-83b0-5e30-c521-6c231ea9cea6@codeaurora.org>
+
+On 10/18/2016 3:12 PM, Sanjoy Das wrote:
+> But in the new proposal, in:
+>
+>   %x = freeze(poison)
+>   %y = xor %x, %x
+>
+> that is no longer allowed (%y _has_ to be 0) -- all uses of %x will see
+> some garbage, but fixed bit pattern.
+
+What about this:
+   %x = phi poison, poison  (I'm simplifying the syntax here)
+Can this be simplified to "%x = poison", i.e. can we rauw(%x, poison)?
+
+Or
+   %x = load %uninitialized_var
+   %y = load %uninitialized_var
+   // are %x and %y equal (i.e. is "cmp eq %x, %y" == true)?
+   // is freeze(%x) equal to freeze(%y)?
+
+I'm wary about such rules. I have a feeling that this is going to create 
+its own set of problems.
+
+-Krzysztof
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 22:29:07 +0100
+Message-ID: <F943914F525A43A7943311DCDD570706@PC07655>
+
+> On 10/18/2016 3:12 PM, Sanjoy Das wrote:
+>> But in the new proposal, in:
+>>
+>>   %x = freeze(poison)
+>>   %y = xor %x, %x
+>>
+>> that is no longer allowed (%y _has_ to be 0) -- all uses of %x will see
+>> some garbage, but fixed bit pattern.
+>
+> What about this:
+>    %x = phi poison, poison  (I'm simplifying the syntax here)
+> Can this be simplified to "%x = poison", i.e. can we rauw(%x, poison)?
+
+Yes, that's ok.
+
+
+>    %x = load %uninitialized_var
+>    %y = load %uninitialized_var
+>    // are %x and %y equal (i.e. is "cmp eq %x, %y" == true)?
+>    // is freeze(%x) equal to freeze(%y)?
+
+"icmp %x, %y" would be poison (so you can chose true or false if you wish). 
+There's no change here with respect to current poison semantics.
+freeze(%x) is not necessarily the same as freeze(%y).  Even %a and %b might 
+not be the same in "%a = freeze(%x), %b = freeze(%x)"  (each freeze returns 
+an arbitrary, but fixed, value).
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] Killing undef and spreading poison
+Date: Tue, 18 Oct 2016 22:42:47 +0100
+Message-ID: <199F70B093484E528857D4E481E05D93@PC07655>
+
+>>>> Okay; so the problem is that an instruction that is value-equivalent
+>>>> to a poison value is not itself necessarily poison?
+>>>
+>>> Right.
+>>> I think there were other examples, but I don't have them here handy. But
+>>> at least this one is very problematic for GVN.
+>>
+>> Another example is this:
+>>
+>> void f(int k) {
+>>  if (k != 0) {
+>>    for (< finite loop >) {
+>>      if (always_false_at_runtime) {
+>>        print(1 / k);
+>>      }
+>>    }
+>>  }
+>> }
+>>
+>> We'd like to hoist the `1 / k` computation to the preheader.  However, we 
+>> can't do that today if `k` is undef, and we've defined branching on undef 
+>> to be a non-deterministic choice.
+>
+> This one isn’t clear to me: you can fold 1/k -> 1 when k is undef. And 
+> then it is a constant which makes no point to hoist?
+
+Imagine that k is not a constant. Then you would like to hoist it to outside 
+of the loop.
+It seems safe to hoist it since we know k != 0 by the enclosing 'if'.  And 
+so we transform the function into:
+
+if (k != 0) {
+   int t = 1 / k;
+   for (< finite loop >) {
+      if (always_false_at_runtime) {
+         print(t);
+      }
+   }
+}
+
+Now you realize that k is undef and you get:
+if (<non-deterministic branch>) {
+   int t = 1 / undef;
+   for (< finite loop >) {
+      if (always_false_at_runtime) {
+         print(t);
+      }
+   }
+}
+
+We can know chose to change the if condition to true and the undef in the 
+division to zero (remember each use of undef can yield a different result).
+Now we have undefined behavior (UB) because we've introduced a division by 
+zero (which would not happen in the original program).
+If branching on poison was UB instead then the original program was already 
+executing UB so the transformation was fine.
+
+This example can be fixed by freezing k instead. That way we ensure that k 
+is actually non-zero within the 'if' statement.
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 10:30:59 +0000
+Message-ID: <CAGCO0KgoA0GQzffdhFq8DGGt0sOt5pe-Yax7oqg7Oppm0Go0MA@mail.gmail.com>
+
+I'm still digesting the proposal in its entirety, but one point I want to
+call out here:
+
+On Tue, Oct 18, 2016 at 1:39 PM Friedman, Eli via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> Instcombine currently transforms "memcpy(dst, src, 4)" to "load i32 src;
+> store i32 dst".  I guess that's illegal under this model?  How about the
+> related transform "memcpy(dst, src, 4)" to "load <4 x i8> src; store <4
+> x i8> dst"?  (SROA also performs similar transforms.)
+>
+
+I think it is really important that memcpy and load/store pair be
+equivalent. If this is in fact true about the proposal, I would want to
+really dig into why and whether anything could be done to make them
+equivalent.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 10:33:31 +0000
+Message-ID: <CAGCO0Kg9Zh8Bv-q2yRdJo0-W+EZtKeM4ifPjjP1nDuRJoichpw@mail.gmail.com>
+
+On Tue, Oct 18, 2016 at 3:46 PM Hubert Tong via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> Can IR (with/without your proposal) differentiate between C's "trap
+> representations" and "unspecified values"?
+>
+
+Poison, with and without this proposal, is a good model for C's "trap
+representations" IMO. If there is a discrepancy there, I would be surprised
+and suspect an error somewhere.
+
+Without the proposal, an "unspecified value" is hard or impossible to
+produce in LLVM. Best idea I have is a volatile store of undef followed by
+a load. The problem is precisely what "freeze" in the proposal fixes -- we
+need some way to pick a *single* unspecified value. So with the proposal
+"freeze(poison)" will produce an unspecified value.
+
+-Chandler
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 12:52:24 +0100
+Message-ID: <006e01d229ff$42440900$c6cc1b00$@ist.utl.pt>
+
+> I'm still digesting the proposal in its entirety, but one point I want to call out here:
+>
+>> On Tue, Oct 18, 2016 at 1:39 PM Friedman, Eli via llvm-dev wrote:
+>> Instcombine currently transforms "memcpy(dst, src, 4)" to "load i32 src;
+>> store i32 dst".  I guess that's illegal under this model?  How about the
+>> related transform "memcpy(dst, src, 4)" to "load <4 x i8> src; store <4
+>> x i8> dst"?  (SROA also performs similar transforms.)
+> 
+> I think it is really important that memcpy and load/store pair be equivalent. If this is in fact true about the proposal, I would want to really dig into why and whether anything could be done to make them equivalent.
+
+Memcpy does a byte-by-byte copy. So if one of the bits is poison then only the byte containing that bit becomes poison.
+Therefore, memcpy(x, y, 1) is equivalent to load i8.  But memcpy(x,y,4) is not equivalent to "load i32" since load makes the whole value poison if any of the bits is poison.
+The alternative as given by Eli is to use "load <4 x i8>".  Since now we are loading 4 separate values, poison does not extend past the byte boundary.  When load is lowered, you should get exactly the same code as with "load i32", though.
+So the hope is that there's no diff at assembly level.
+
+We were supposed to be doing this already btw; there's no change regarding poison semantics for load/store. LLVM is risking miscompilation ATM (when doing this memcpy -> load/store transformation).
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 14:08:13 +0100
+Message-ID: <008101d22a09$da1d9610$8e58c230$@ist.utl.pt>
+
+> On Wed, Oct 19, 2016 at 2:52 PM, Nuno Lopes via llvm-dev  wrote:
+>> Memcpy does a byte-by-byte copy. So if one of the bits is poison then only the byte containing that bit becomes poison.
+>> Therefore, memcpy(x, y, 1) is equivalent to load i8.  But memcpy(x,y,4) is not equivalent to "load i32" since load makes the whole value poison if any of the bits is poison.
+>> The alternative as given by Eli is to use "load <4 x i8>".  Since now we are loading 4 separate values, poison does not extend past the byte boundary.  When load is lowered, you should get exactly the same code as with "load i32", though.
+>> So the hope is that there's no diff at assembly level.
+> 
+> I'm curious. Where is it defined that memcpy is byte by byte not, for example, bit by bit? Why is the destination not identical to the source, with exactly the same bits poison?
+
+I don't think it's written explicitly anywhere, but the C++ standard says the following:
+"The fundamental storage unit in the C++ memory model is the byte."
+[intro.memory - 1.7]
+
+And then:
+"most derived object shall have a non-zero size and shall occupy one or more bytes of storage."
+"An object of trivially copyable or standard-layout type (3.9) shall occupy contiguous bytes of storage."
+[intro.object - 1.8]
+
+I'm not a language lawyer, but it seems that for C/C++, defining memcpy in terms of byte copying is sufficient. Even for bit-fields, since these are lowered into words with a multiple-of-a-byte size.
+
+However, just because for C is fine to do something, it's true that we may choose to do something else at the IR level.  It's easy to make memcpy a bit-wise copy; the question is whether there's a client that cares or not.  Please let us know if you are aware of such a client.
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Dan Gohman via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 13:04:45 -0700
+Message-ID: <CACcSVPFDdtw_MNAQuhP1EOJ_YR7yxMEVmcJFNPPb861a+fK+Ng@mail.gmail.com>
+
+Hi Nuno,
+
+This is an interesting proposal. Here are some high-level thoughts.
+
+> br poison -> UB
+
+What impact does this have on API contracts? Some library functions might
+currently tolerate being passed an uninitialized value (at the LLVM level;
+C's semantics are different). However, with the new poison, if the
+implementation of a function happens to do a branch on the input, the code
+has UB if passed an uninitialized value.
+
+> and 0, poison -> poison
+
+This is similar to the existing poison, and it raises similar questions.
+Consider the following code:
+
+  %x = call i32 @foo()
+  %y = or i32 %x, 1
+  %c = call i1 @some_condition()
+  br i1 %c, label %true, label %false
+true:
+  %d = udiv i32 -1, %y
+false:
+  %z = phi i32 [ %true, %d ], [ %false, 0 ]
+
+Is it safe to turn the phi into a select? (ignoring profitability)
+
+KnownBits can tell us that %y always has at least one bit set, so it's
+never zero, so the udiv can never divide by zero, so it's safe to
+speculate, so the transform is safe. However, if %x is poison and %c is 0,
+the original program has no UB, and the transformed program does. It would
+then execute the udiv unconditionally, with a divisor of poison.
+
+Inserting a freeze could fix this. However, where does the freeze go? %y is
+an input to the if-conversion pattern as SimpifyCFG knows it, however
+freezing %y doesn't help. Instead, the thing that needs to be frozen is %x,
+because that was the input to the KnownBits analysis that said it was safe.
+It would seem that either KnownBits would need to record the values it
+looked at, or there'd have to be a way to recompute the set on demand, so
+that these values could be frozen if needed. These might be manageable for
+KnownBits, though more complicated analyses (perhaps an Andersen's-style
+points-to system?) could be more awkward.
+
+
+Auto-vectorization, converting adjacent scalar memory accesses into vector
+accesses, or into wider combined scalar accesses is a concern. If widening
+a load causes it to read a poison that it didn't previously read, and if
+the value is subsequently stored, this would put poison in more
+individually addressable places than in the original program, so it could
+inject UB into a program that didn't previously have it. This is related to
+the memcpy topic that's been raised.
+
+It's also related to the bitfield assignment topic. The solution where the
+first initialization writes a frozen poison over the adjacent bytes,
+thereby protecting subsequent assignments from unfrozen poison, is clever.
+However, it also raises some questions: Is the width at which any given
+bitfield field is initialized to be an ABI-exposed detail (all front-ends
+must emit the same width accesses for a given bitfield)? And, does this
+constrain the optimizer's ability to shrink such stores?
+
+Dan
+
+
+On Tue, Oct 18, 2016 at 5:06 AM, Nuno Lopes <nuno.lopes at ist.utl.pt> wrote:
+
+> Hi,
+>
+> Over the past few years we've been trying to kill poison somehow. There
+> have
+> been a few proposals, but they've all failed to pass the bar and/or to
+> gather significant support (my own proposals included).
+> We (David, Gil, John, Juneyoung, Sanjoy, Youngju, Yoonseung, and myself)
+> have a new proposal to kill undef instead and replace it with poison + a
+> new
+> 'freeze' instruction.  We believe this proposal simplifies things at the IR
+> level, allows us to fix long-standing bugs in LLVM, and is roughly
+> performance-neutral for now (and can enable further optimizations in the
+> future).
+>
+> Sorry for the longish email.  We will give a talk about this proposal at
+> the
+> LLVM dev meeting in November, so hopefully we'll be able to discuss this
+> further in person.
+>
+> We would appreciate any comments, feedback, suggestions, etc.  If you have
+> questions let me know as well (not everything below is super detailed, so
+> please ask where things are not explicit enough).
+> (I've CC'ed a few people that have been involved in discussions re
+> semantics
+> of LLVM IR in the past year or so.  Apologies in advance if I forgot
+> someone
+> -- which probably I did.  I've also CC'ed some CodeGen folks, from which we
+> would appreciate input on how this proposal fits within the current and the
+> future pipeline)
+>
+> Thanks,
+> Nuno
+>
+>
+> ---------------------------------------------------------
+>
+>
+> Motivation for undef & poison
+> =============================
+> There were a few motivations behind the creation of undef and poison:
+>  1) There was a desire to exploit certain undefined behaviors without
+> hurting optimization opportunities.  This led to the creation of weaker
+> forms of undefined behavior (UB), while leaving "full" UB to operations
+> that
+> can trap the CPU, like division by zero.  Weaker UB operations include, for
+> example, signed integer overflow, say 'a + b'.  If signed overflow was full
+> UB, then we couldn't speculatively execute these operations without proving
+> that they could not overflow, otherwise the compiler would be introducing
+> UB
+> in a perfectly fine program. E.g., the compiler couldn't hoist signed
+> additions out of loops.  In weaker forms of UB, the triggering of full UB
+> is
+> delayed so that the compiler can speculatively execute these operations and
+> there's only full UB if the result is somehow "consumed".
+>
+>  2) Undef was created to represent uninitialized memory reads. For example,
+> it's very useful in conjunction with PHI nodes:
+> int a;
+> if (foo)
+>   a_0 = 42;
+> a_1 = phi(a_0, undef)
+>
+> By using undef, we don't have to materialize some arbitrary constant on a
+> branch where a variable is not initialized.
+>
+> 3) And then people realized that undef wasn't enough.  For example, we'd
+> also like to be able to optimize expressions like "((a + 1) >s a)" to
+> "true", which isn't possible with "undef" as defined in (1), since there's
+> no value for `%x` that makes `%x > INT_MAX` true.  This was important for
+> loop analyses and certain InstCombine patterns, and so we needed a stronger
+> version of UB which was still not full UB. And poison was born. For
+> example,
+> on 64-bit platforms, poison is very handy for widening induction variables
+> to 64 bits.
+>
+>
+>
+> Problems with undef & poison
+> ============================
+> The interactions between undef and poison are particularly complicated and
+> they inhibit innocent-looking optimizations.  For example, the following is
+> wrong:
+> %v = select %c, %x, undef
+>   =>
+> %v = %x
+>
+> If %x is poison and %c = false, then we've just replaced undef with poison
+> which is bad, since poison is stronger than undef.  So, this is an example
+> of something we want to do but we can't at the moment (even if we still do
+> it anyway, risking miscompilations!)
+>
+>
+>
+> Goal
+> ====
+> Our goal was to propose minimal changes to the IR semantics such that 1) we
+> could keep most of the optimizations we do today, 2) would require minimal
+> code changes, 3) compilation time, run time, and memory consumption would
+> stay roughly the same, and 4) we could fix all the longstanding bugs due to
+> undef/poison semantics and interactions.
+> We believe this proposal fulfills the goals, and can even enable future
+> optimizations.
+>
+>
+>
+> Proposal
+> ========
+>  1) Kill undef
+>  2) Create a new poison value (representable in IR, inheriting from
+> llvm::Constant)
+>  3) Create a new instruction, '%y = freeze %x', that stops propagation of
+> poison.  If the input is poison, then it returns an arbitrary, but fixed,
+> value. (like old undef, but each use gets the *same* value), otherwise it
+> just returns its input value.
+>  4) All operations over poison return poison.
+> For example:
+> and %x, poison   ->  poison  ; just like before
+> and 0, poison    ->  poison  ; just like before
+>
+> %y = freeze poison
+> %z = and %y, 1  --- 000..0x   ; just like old undef
+> %w = xor %y, %y                    ; 0 -- not undef: both uses of %y have
+> the same value
+>
+> Instruction-specific semantics:
+>  - br poison -> UB
+>  - select poison, %a, %b -> poison   (some InstCombine patterns will need
+> freeze, but they are wrong right now already!)
+>  - if %c is not poison, select %c, %a, %b is poison  if %c = 1 and %a is
+> poison, or %c = 0 and %b is poison  (see discussion below)
+>  - bitcast between types of different bitwidth can return poison if when
+> concatenating adjacent values one of these values is poison. For example:
+> %x = bitcast <3 x i2>  <2, poison, 2> to <2 x i3>
+>   ->
+> %x = <poison, poison>
+>
+> %x = bitcast <6 x i2>  <2, poison, 2, 2, 2, 2> to <4 x i3>
+>   ->
+> %x = <poison, poison, 5, 2>
+>
+>
+>
+> Purpose of Freeze
+> =================
+> Poison is propagated aggressively throughout. However, there are cases
+> where
+> this breaks certain optimizations, and therefore freeze is used to
+> selectively stop poison from being propagated.
+>
+> A use of freeze is to enable speculative execution.  For example, loop
+> switching does the following transformation:
+> while (C) {
+>   if (C2) {
+>    A
+>   } else {
+>    B
+>   }
+> }
+> =>
+> if (C2) {
+>    while (C)
+>       A
+> } else {
+>     while (C)
+>        B
+> }
+>
+> Here we are evaluating C2 before C.  If the original loop never executed
+> then we had never evaluated C2, while now we do.  So we need to make sure
+> there's no UB for branching on C2.  Freeze ensures that so we would
+> actually
+> have 'if (freeze(C2))' instead.
+> Note that having branch on poison not trigger UB has its own problems.  We
+> believe this is a good tradeoff.
+>
+>
+> Another use is, for example, to implement bit-fields:
+> a.x = 2
+> becomes:
+> %v = load %a
+> %v2 = freeze %v  ; %v could be uninitialized data (poison)
+> %v3 = ... bitmasking...
+> store %a, %v3
+>
+>
+>
+> Performance
+> ===========
+> We measured compile time, running time, memory consumption, and object/IR
+> size of a few benchmarks (-O3 vs -O3 w/ freeze).  They should give a rough
+> picture of the overhead involved.
+> Benchmarks were run on 2 machines (server1 and server2), both x86_64
+> running
+> Ubuntu 16.04.
+>
+> Summary:
+>  - Memory consumption: there's generally a 1% increase, with the max of 8%
+> in oggenc
+>  - Running time on SPEC: mostly in the noise (about 1% up or down)
+>  - Compile time: mostly in the noise (about 1% up or down, but usually no
+> difference)
+>  - LNT shows 0.5% average slowdown, but with wider swings both ways. We are
+> aware of a few things that would need tweaking to recover perf like loop
+> unrolling (likely because of SCEV not knowing what freeze is).
+>
+> You can see the raw data we have collected in the links below:
+>
+> Memory consumption:
+> https://docs.google.com/spreadsheets/d/1ycJaMPLzh_
+> 4YV7RQmVaLR-vHzd7ZlYiV2iES
+> G-lBRbk/edit#gid=0
+> SPEC running time:
+> https://docs.google.com/spreadsheets/d/1tAwj-Q5raI4rYD7EEg-tJd-
+> Ex533fy9DezIV
+> rbfeIns/edit#gid=0
+> Compilation time:
+> https://docs.google.com/spreadsheets/d/1_xj6o_
+> ANGcR8xD5Y9rN5VjWbsJaS-GeYKzeW
+> WAR9O2c/edit#gid=0
+> Statistics on number of Freeze Instructions (up to 5% in total in gcc):
+> https://docs.google.com/spreadsheets/d/1mbOpduooEetIR5i9Db07GHbu72a6m
+> LUmkRIF
+> 1SmZ-6Q/edit#gid=0
+> LNT raw data:
+> https://github.com/aqjune/freezescript/tree/master/
+> resultcsv-mailinglist/LNT
+>
+> Server1: Intel Core i7 CPU 870 @ 2.93GHz, 8 GBs RAM
+> Server2: Intel Core i5-6600 CPU @ 3.30GHz, 8 GBs RAM
+>
+>
+>
+> Implementation
+> ==============
+> A prototype is available at:
+>  - https://github.com/snu-sf/llvm-freeze/tree/x86jmp
+>  - https://github.com/snu-sf/clang-freeze
+>
+> This implementation includes:
+>  - Make clang emit freeze for bit-field codegen
+>  - Add freeze instruction to IR, plus a few instcombine patterns to simply
+> freeze(freeze(x)), for example
+>  - Fix a few instcombine select patterns to introduce freeze when needed
+> (these were wrong with current semantics already)
+>  - Add a freeze node to selection DAG and add codegen support.  For
+> codegen,
+> it uses CopyFromReg+CopyToReg to lower the freeze node, and so it assumes
+> that from that point on LLVM will not propagate undef anymore (to ensure
+> that 'freeze undef' always returns the same value for all uses, which is
+> not
+> what happens with 'undef' on its own). This needs further discussion.
+>  - Fix loop unswitch to freeze condition
+>  - Change GVN's load widening to load as vector of bits+bitcast (gvload
+> branch only; this was not included in the tests above)
+>
+> (this implementation still uses undef value, but that should be replaced
+> with poison)
+>
+>
+>
+> Deployment
+> ==========
+> A proposal for incremental deployment of the proposed changed:
+>  1) Add freeze instruction + CodeGen support
+>  2) Change clang to start emitting freeze for bit-field reads
+>  3) Add auto-upgrade to convert undef to 'freeze poison' (undef and 'freeze
+> poison' with one use are equivalent)
+>  4) Fix InstCombine, Loop unswitching, etc to use freeze
+>  5) Replace references to undef in the code with either poison or 'freeze
+> poison'
+>  7) Kill undef
+>  8) Investigate any perf regressions
+>  9) Run John's LLVM IR fuzzer with Alive to find leftover bugs
+>
+> Regarding perf, at least PR30615 needs fixing to enable efficient load
+> widening at IR level (which seems it's still undecided whether GVN will
+> continue doing it or not).
+>
+>
+>
+> Discussion on select
+> ====================
+> Select is a tricky instruction to define semantics for.  There are multiple
+> views of select's purpose that are contradictory:
+>  1) Select should be equivalent to arithmetic (e.g., allow  'select %c,
+> true, %x' -> 'or %c, %x' and arithmetic -> select)
+>  2) br + phi -> select should be allowed (simplifyCFG)
+>  3) Select -> br + phi should be allowed
+>
+> To have 1), we need to make select poison if either of its arguments is
+> poison. This disallows 2), since there we need to have select being poison
+> only if the dynamically-chosen value is poison.
+> 2) and 3) are orthogonal and do not conflict, though.
+>
+> 3) is hard because it requires select to be stronger than branching
+> (UB-wise), meaning that we would need select to be UB if the condition was
+> poison. This blocks a bunch of instcombine patterns, like:
+> Pre: C < 0
+> %r = udiv %a, C
+>   =>
+> %c = icmp ult %a, C
+> %r = select %c, 0, 1
+>
+> If %a is poison, then we would be introducing UB. Adding freeze(%c) would
+> fix the problem, though.
+>
+>
+> Since we really want to have 2) since that's simplifyCFG, we propose to
+> make
+> 'select %c, %a, %b' poison if any of the following holds:
+>  - %c is poison
+>  - %c = true and %a is poison
+>  - %c = false and %b is poison
+>
+> This disallows 3) and some transformations of 1). Since 3) is only
+> performed
+> in CodeGenPrepare, we can safely ignore it (no aggressive optimizations are
+> run afterwards). For 1), we will have to restrict InstCombine patterns for
+> the cases when we are sure a given variable is non-poisonous (which is only
+> when it came from a 'freeze' instruction or it's the result of a
+> non-poison-producing instruction).
+> This semantics also allows arithmetic -> select, but not select ->
+> arithmetic (without use of freeze).
+>
+>
+>
+> Acknowledgements
+> ================
+> I would personally like to thank David, John, and Sanjoy for embarking on
+> this trip over a year ago and spending a lot of time on this project; Gil
+> and his students (Juneyoung, Yoonseung, and Youngju) for prototyping and
+> testing several ideas (and fixing them!); and everybody else that has
+> contributed in the form of off-line and on-line discussions.
+>
+>
+>
+> Future work
+> ===========
+> This proposal only handles integers.  It's a good step forward, but we are
+> still missing pointers and floats; we are aware of problems (err,
+> possibilities for improvement) there.  We will work on these next. They are
+> orthogonal problems, so what we are proposing today won't require further
+> changes (hopefully).
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 18:55:56 -0700
+Message-ID: <CAMiUf7fGRjH5_KjDVStULV9_HPVHUdkfgi4jU_0eqS_w8=Tq7Q@mail.gmail.com>
+
+Hi Alexandre,
+
+On Wed, Oct 19, 2016 at 6:27 PM, Alexandre Isoard
+<alexandre.isoard at gmail.com> wrote:
+> Really interesting read. I am perplexed now, and am not even sure what is
+> the meaning of undef anymore.
+
+Welcome aboard. :)
+
+> Example (unrelated to your blog post, but still weird):
+> %x = sext i1 undef to i2
+>
+> I understand that I can replace it by either of:
+> %x = i2 0
+> %x = i2 -1
+>
+> But can I replace it by:
+> %x = i2 undef
+>
+> I would have said no, at first sight, because -2 and 1 should not be
+> possible values.
+> But if I look at each bit, independently, each one can be either 0 or 1.
+> Then, if we
+> forget their "entanglement" (like we do shamelessly with xor %x, %x), and
+> then
+> concatenate them back together, we get the i2 undef...
+
+Yes.
+
+If your definition of sext is:
+
+sext(x):
+  if x == 0 then 0 else -1
+
+then things are fine.  However, if your definition of sext is something like:
+
+sext(x):
+  t = zext x
+  result = 0
+  for i = 0 to bitwidth:
+    result |= t << i;
+  return result
+
+then sext(undef) is, in fact, undef for the reason you highlighted.
+In general, you cannot increase the number of uses of undef and
+preserve semantics.
+
+You could say that the "zext x" above is "either 0 or 1" (i.e. it
+implicitly freezes its input), but then e.g. (in todays scheme)
+"trunc(zext(x))" cannot be replaced by "x".
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Mehdi Amini via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 20:29:14 -0700
+Message-ID: <56F71E1F-EE90-460A-8725-407B5C11DCC0@apple.com>
+
+> On Oct 19, 2016, at 6:55 PM, Sanjoy Das <sanjoy at playingwithpointers.com> wrote:
+> 
+> Hi Alexandre,
+> 
+> On Wed, Oct 19, 2016 at 6:27 PM, Alexandre Isoard
+> <alexandre.isoard at gmail.com> wrote:
+>> Really interesting read. I am perplexed now, and am not even sure what is
+>> the meaning of undef anymore.
+> 
+> Welcome aboard. :)
+> 
+>> Example (unrelated to your blog post, but still weird):
+>> %x = sext i1 undef to i2
+>> 
+>> I understand that I can replace it by either of:
+>> %x = i2 0
+>> %x = i2 -1
+>> 
+>> But can I replace it by:
+>> %x = i2 undef
+
+My understanding has always been: you can pick whatever value for undef, but you have to pick one.
+
+Sext is defined by LangRef as:
+
+  The ‘sext‘ instruction performs a sign extension by copying the sign bit (highest order bit) of the value until it reaches the bit size of the type ty2. When sign extending from i1, the extension always results in -1 or 0.
+
+So whatever value you pick for `%x = sext i1 undef to i2`, you can only produce -1 and 0, replacing with `%x = i2 undef` seems to be invalid as I read LangRef.
+
+
+
+>> I would have said no, at first sight, because -2 and 1 should not be
+>> possible values.
+>> But if I look at each bit, independently, each one can be either 0 or 1.
+>> Then, if we
+>> forget their "entanglement" (like we do shamelessly with xor %x, %x), and
+>> then
+>> concatenate them back together, we get the i2 undef...
+> 
+> Yes.
+> 
+> If your definition of sext is:
+> 
+> sext(x):
+>  if x == 0 then 0 else -1
+> 
+> then things are fine.  However, if your definition of sext is something like:
+> 
+> sext(x):
+>  t = zext x
+>  result = 0
+>  for i = 0 to bitwidth:
+>    result |= t << i;
+>  return result
+
+I don’t understand this definition of sext?
+Are you trying to express that we will copy the sign one bit at a time, and so every `new` bit is a new “read” of the undef sign? 
+
+
+> 
+> then sext(undef) is, in fact, undef for the reason you highlighted.
+> In general, you cannot increase the number of uses of undef and
+> preserve semantics.
+> 
+> You could say that the "zext x" above is "either 0 or 1" (i.e. it
+> implicitly freezes its input), but then e.g. (in todays scheme)
+> "trunc(zext(x))" cannot be replaced by "x”.
+
+I didn’t get this last part?
+
+— 
+Mehdi
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 19 Oct 2016 20:40:03 -0700
+Message-ID: <CAMiUf7dC0gFi-y2s+9nrtZt3Tuvfx9DRjU6KzvoDd7FKK5wJJw@mail.gmail.com>
+
+Hi Mehdi,
+
+On Wed, Oct 19, 2016 at 8:29 PM, Mehdi Amini <mehdi.amini at apple.com> wrote:
+>> sext(x):
+>>  t = zext x
+>>  result = 0
+>>  for i = 0 to bitwidth:
+>>    result |= t << i;
+>>  return result
+>
+> I don’t understand this definition of sext?
+> Are you trying to express that we will copy the sign one bit at a time, and so every `new` bit is a new “read” of the undef sign?
+
+Yes, that's what I was trying to express.  But, as you pointed out,
+that isn't the actual definition of sext as specified in the lang ref.
+
+>> then sext(undef) is, in fact, undef for the reason you highlighted.
+>> In general, you cannot increase the number of uses of undef and
+>> preserve semantics.
+>>
+>> You could say that the "zext x" above is "either 0 or 1" (i.e. it
+>> implicitly freezes its input), but then e.g. (in todays scheme)
+>> "trunc(zext(x))" cannot be replaced by "x”.
+>
+> I didn’t get this last part?
+
+If zext(x) is defined to always produce a concrete value (that is,
+zext(undef) is either 0 or 1), then this program can never fail the
+assert:
+
+  %t = zext i1 %some_val to i2
+  %t.trunc = trunc(%t) to i1
+  assert(%t.trunc == %t.trunc)
+
+even if %some_val is undef.
+
+However, if you get rid of the trunc/zext pair, and transform this to:
+
+  assert(%some_val == %some_val)
+
+then it can fail the assert if %some_val is undef.
+
+
+For the transform above to be allowed, zext(undef) needs to retain the
+"undefness" in its result (that is, it needs to be a non-deterministic
+choice between 0 and 1 at each use site).
+
+Does that answer your question, or were you asking something else?
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Krzysztof Parzyszek via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Thu, 20 Oct 2016 10:18:16 -0500
+Message-ID: <ecc2ed89-c2a9-6433-47e8-ad3788bf5e17@codeaurora.org>
+
+On 10/18/2016 4:29 PM, Nuno Lopes wrote:
+> Even %a and %b might not be the same in "%a = freeze(%x), %b =
+> freeze(%x)"  (each freeze returns an arbitrary, but fixed, value).
+
+Assume that %x is known to be a poison value and have:
+   %a = freeze(%x)
+   %b = freeze(%x)
+
+Is %a == %a true?
+Is %a == %b true?
+
+-Krzysztof
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Thu, 20 Oct 2016 13:36:01 -0700
+Message-ID: <58092AB1.3050104@playingwithpointers.com>
+
+Hi Krzysztof,
+
+Krzysztof Parzyszek wrote:
+> On 10/18/2016 4:29 PM, Nuno Lopes wrote:
+>> Even %a and %b might not be the same in "%a = freeze(%x), %b =
+>> freeze(%x)" (each freeze returns an arbitrary, but fixed, value).
+>
+> Assume that %x is known to be a poison value and have:
+> %a = freeze(%x)
+> %b = freeze(%x)
+>
+> Is %a == %a true?
+
+Yes, %a is always == %a.  It is a normal SSA value with some unspecific 
+content.
+
+> Is %a == %b true?
+
+Not necessarily; but the compiler can make it true by (consistently) 
+choosing equal values for %a and %b.
+
+By consistently I mean it can't fold one instance of %a == %b to true 
+and fold another instance of %a == %b to false.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Krzysztof Parzyszek via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Thu, 20 Oct 2016 15:58:39 -0500
+Message-ID: <f26ad858-be00-a935-524c-7dafa6a5e3f7@codeaurora.org>
+
+In both of these cases, the expression tree in the IR is going to look like
+   == (freeze(%x), freeze(%x))
+
+The %a and %b are just labels on values, which are defined in the exact 
+same way. How do you differentiate these two?
+
+If %a = freeze(%x), is %a+1 == %a+1?
+
+-Krzysztof
+
+
+
+On 10/20/2016 3:36 PM, Sanjoy Das wrote:
+> Hi Krzysztof,
+>
+> Krzysztof Parzyszek wrote:
+>> On 10/18/2016 4:29 PM, Nuno Lopes wrote:
+>>> Even %a and %b might not be the same in "%a = freeze(%x), %b =
+>>> freeze(%x)" (each freeze returns an arbitrary, but fixed, value).
+>>
+>> Assume that %x is known to be a poison value and have:
+>> %a = freeze(%x)
+>> %b = freeze(%x)
+>>
+>> Is %a == %a true?
+>
+> Yes, %a is always == %a.  It is a normal SSA value with some unspecific
+> content.
+>
+>> Is %a == %b true?
+>
+> Not necessarily; but the compiler can make it true by (consistently)
+> choosing equal values for %a and %b.
+>
+> By consistently I mean it can't fold one instance of %a == %b to true
+> and fold another instance of %a == %b to false.
+>
+> -- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Michael Kuperstein via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Thu, 20 Oct 2016 14:05:46 -0700
+Message-ID: <CAL_y90mEoQm1trVYOYdvA_sZmbAuSabwtJDSMJdBYjwcruy74A@mail.gmail.com>
+
+The fact two IR values are defined the same way doesn't necessarily imply
+they are actually the same value.
+e.g.
+
+%a = load volatile i32, i32* %p
+%b = load volatile i32, i32* %p
+
+As Sanjoy said, though, it should always be legal to optimize all uses of
+different "freeze(%x)" values to use the same def - this is equivalent to
+choosing the same value for all freezes. It's just not necessary to do so.
+
+On Thu, Oct 20, 2016 at 1:58 PM, Krzysztof Parzyszek via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> In both of these cases, the expression tree in the IR is going to look like
+>   == (freeze(%x), freeze(%x))
+>
+> The %a and %b are just labels on values, which are defined in the exact
+> same way. How do you differentiate these two?
+>
+> If %a = freeze(%x), is %a+1 == %a+1?
+>
+> -Krzysztof
+>
+>
+>
+> On 10/20/2016 3:36 PM, Sanjoy Das wrote:
+>
+>> Hi Krzysztof,
+>>
+>> Krzysztof Parzyszek wrote:
+>>
+>>> On 10/18/2016 4:29 PM, Nuno Lopes wrote:
+>>>
+>>>> Even %a and %b might not be the same in "%a = freeze(%x), %b =
+>>>> freeze(%x)" (each freeze returns an arbitrary, but fixed, value).
+>>>>
+>>>
+>>> Assume that %x is known to be a poison value and have:
+>>> %a = freeze(%x)
+>>> %b = freeze(%x)
+>>>
+>>> Is %a == %a true?
+>>>
+>>
+>> Yes, %a is always == %a.  It is a normal SSA value with some unspecific
+>> content.
+>>
+>> Is %a == %b true?
+>>>
+>>
+>> Not necessarily; but the compiler can make it true by (consistently)
+>> choosing equal values for %a and %b.
+>>
+>> By consistently I mean it can't fold one instance of %a == %b to true
+>> and fold another instance of %a == %b to false.
+>>
+>> -- Sanjoy
+>>
+>
+> --
+> Qualcomm Innovation Center, Inc. is a member of Code Aurora Forum, hosted
+> by The Linux Foundation
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Thu, 20 Oct 2016 14:05:57 -0700
+Message-ID: <580931B5.9070809@playingwithpointers.com>
+
+Hi Krzysztof,
+
+Krzysztof Parzyszek wrote:
+> In both of these cases, the expression tree in the IR is going to look like
+> == (freeze(%x), freeze(%x))
+>
+> The %a and %b are just labels on values, which are defined in the exact
+> same way. How do you differentiate these two?
+
+freeze is an llvm::Instruction.  You'd differentiate them the same way 
+you'd differentiate
+
+   %a = load i32, i32* @global
+   call void @foo()
+   %b = load i32, i32* @global
+   print(%a == %b)
+
+from
+
+   %a = load i32, i32* @global
+   %b = %a ;; alias these somehow
+   call void @foo()
+   print(%a == %b)
+
+
+
+freeze won't be a operator, so you won't have a FreezeConstantExpr etc.
+
+> If %a = freeze(%x), is %a+1 == %a+1?
+
+Yes.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Thu, 20 Oct 2016 23:33:45 -0700
+Message-ID: <CAMiUf7eRdJs7hr_uk+6ZvBs=54adnfu0C=ba2OEJTntQDUENzw@mail.gmail.com>
+
+Hi Daniel,
+
+On Thu, Oct 20, 2016 at 2:20 PM, Daniel Berlin via llvm-dev
+<llvm-dev at lists.llvm.org> wrote:
+>
+>
+> On Thu, Oct 20, 2016 at 2:05 PM, Michael Kuperstein via llvm-dev
+> <llvm-dev at lists.llvm.org> wrote:
+>>
+>> The fact two IR values are defined the same way doesn't necessarily imply
+>> they are actually the same value.
+>
+>
+> Is this true for anything other than memory (mainly curious) ?
+
+Memory, and everything we pretend is memory. :) E.g. inline assembly,
+IO, @llvm.read_register.
+
+>>As Sanjoy said, though, it should always be legal to optimize all uses of
+>> different "freeze(%x)" values to use the same def - this is equivalent to
+>> >choosing the same value for all freezes. It's just not necessary to do so.
+>
+> So just to be clear (mainly so i can go back to letting y'all hash this
+> out), in value numbering:
+>
+> 1. I can value number all freeze operations on the same operand to the same
+> value
+>  *as long as*
+> 2. I  replace all freeze values of the same operand with a single one.
+>
+> Or am i misunderstanding?
+
+I have to think a bit more before committing to this, but to merely be
+*correct* I think optimizations should be able to pretend the
+"implementation" of freeze is:
+
+freeze(x):
+  if x is not poison: ;; This check is actually impossible to write in IR
+    return x
+  val = load atomic <ty>, <ty>* @global, unordered
+  return val
+
+where @global is not clobbered / written to by anything in the IR (so
+no stores/calls etc. alias the location), but is being concurrently
+written to by some other thread not visible to LLVM (so every load
+from @global is racing with that other thread).
+
+This means while two instances of freeze(A) are not guaranteed to
+return the same value, they _can_ be CSE'ed (since that only decreases
+or "refines" the set of available behaviors).
+
+In that respect, freeze is somewhat like a memory operation.
+
+> If i've got it right, the issue i see with #2 is whether i can hoist freezes
+> or not.
+>
+> If not, it may not be possible to cover all uses.
+>
+> IE
+>
+> if (a)  {
+>   %1 = freeze (%x)
+> } else if (b) {
+>   %2 = freeze (%x)
+> } else if (c){
+>   %3 = freeze (%x)
+> }
+>
+> I cannot replace these with a single freeze def without placing a freeze
+> above the if block.
+
+I don't think there is any problem with hoisting freezes, so you
+should be able to hoist the freeze out and CSE %1, %2 and %3 to the
+same instance of freeze.
+
+(@Nuno: does that sound right ^?)
+
+Let me know if that answers your question.
+
+-- Sanjoy
+
+
+> *If* i need to replace them all with the same freeze def in order to be able
+> to consider them the same value, either i need to be able to hoist them, or
+> i have to assume the freezes have different values, or  this makes value
+> numbering much harder (I basically have to make some implicit state explicit
+> like we do for memoryssa, where the implicit state is "state of the heap".
+> In this case, i would associate each freeze with a version based on the SSA
+> renaming algorithm, so i knew which freezes i could *ever* replace with
+> other existing freezes).
+>
+> Normally the *value* doesn't depend on the location in the IR, and to the
+> degree it does, we try to make that explicit.
+>
+> Again, just trying to understand, mainly so i know if i have to care or not.
+>
+>
+> On Thu, Oct 20, 2016 at 1:58 PM, Krzysztof Parzyszek via llvm-dev
+> <llvm-dev at lists.llvm.org> wrote:
+>>
+>> In both of these cases, the expression tree in the IR is going to look
+>> like
+>>   == (freeze(%x), freeze(%x))
+>>
+>> The %a and %b are just labels on values, which are defined in the exact
+>> same way. How do you differentiate these two?
+>>
+>> If %a = freeze(%x), is %a+1 == %a+1?
+>>
+>> -Krzysztof
+>>
+>>
+>>
+>> On 10/20/2016 3:36 PM, Sanjoy Das wrote:
+>>>
+>>> Hi Krzysztof,
+>>>
+>>> Krzysztof Parzyszek wrote:
+>>>>
+>>>> On 10/18/2016 4:29 PM, Nuno Lopes wrote:
+>>>>>
+>>>>> Even %a and %b might not be the same in "%a = freeze(%x), %b =
+>>>>> freeze(%x)" (each freeze returns an arbitrary, but fixed, value).
+>>>>
+>>>>
+>>>> Assume that %x is known to be a poison value and have:
+>>>> %a = freeze(%x)
+>>>> %b = freeze(%x)
+>>>>
+>>>> Is %a == %a true?
+>>>
+>>>
+>>> Yes, %a is always == %a.  It is a normal SSA value with some unspecific
+>>> content.
+>>>
+>>>> Is %a == %b true?
+>>>
+>>>
+>>> Not necessarily; but the compiler can make it true by (consistently)
+>>> choosing equal values for %a and %b.
+>>>
+>>> By consistently I mean it can't fold one instance of %a == %b to true
+>>> and fold another instance of %a == %b to false.
+>>>
+>>> -- Sanjoy
+>>
+>>
+>> --
+>> Qualcomm Innovation Center, Inc. is a member of Code Aurora Forum, hosted
+>> by The Linux Foundation
+>
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 21 Oct 2016 21:53:47 +0100
+Message-ID: <018201d22bdd$3b74c1c0$b25e4540$@ist.utl.pt>
+
+Hi Dan,
+
+Thanks a lot for the feedback and apologies for the delay!
+
+>> br poison -> UB
+> What impact does this have on API contracts? Some library functions might currently tolerate being passed an uninitialized value (at the LLVM level; C's semantics are different). However, with the new poison, if the implementation of a function happens to do a branch on the input, the code has UB if passed an uninitialized value.
+
+Right, I guess any LLVM-IR-level API would have to be upgraded to take the new semantics into account.
+I'm not sure that 'br poison -> UB' is new rather than a clarification, but it's true that there were multiple interpretations for 'br poison'.
+I'm curious, btw: did you have any concrete API in mind?
+
+
+>> and 0, poison -> poison
+>
+> This is similar to the existing poison, and it raises similar questions. Consider the following code:
+> 
+>   %x = call i32 @foo()
+>   %y = or i32 %x, 1
+>   %c = call i1 @some_condition()
+>   br i1 %c, label %true, label %false
+> true:
+>   %d = udiv i32 -1, %y
+> false:
+>   %z = phi i32 [ %true, %d ], [ %false, 0 ]
+> 
+> Is it safe to turn the phi into a select? (ignoring profitability)
+> 
+> KnownBits can tell us that %y always has at least one bit set, so it's never zero, so the udiv can never divide by zero, so it's safe to speculate, so the transform is safe. However, if %x is poison and %c is 0, the original program has no UB, and the transformed program does. It would then execute the udiv unconditionally, with a divisor of poison.
+> 
+> Inserting a freeze could fix this. However, where does the freeze go? %y is an input to the if-conversion pattern as SimpifyCFG knows it, however freezing %y doesn't help. Instead, the thing that needs to be frozen is %x, because that was the input to the KnownBits analysis that said it was safe. It would seem that either KnownBits would need to record the values it looked at, or there'd have to be a way to recompute the set on demand, so that these values could be frozen if needed. These might be manageable for KnownBits, though more complicated analyses (perhaps an Andersen's-style points-to system?) could be more awkward.
+
+Right, that's a very good point. We already have this problem today as well, though.
+We can translate this into a select by using freeze, as you say (that's exactly for these cases why we are proposing to introduce freeze).
+What we need to settle on, and we didn't touch this on our proposal, is how LLVM's analyses API will look like. Most (if not all) LLVM analyses today report a result that doesn't exclude that the value might be poison.  That's because if you report %v to be non-null and it's actually poison it's fine since poison can be restricted to be non-null.  We will need to introduce a isNotPoison() analysis and a ensureIsNonPoison() utility (that needs to be used by all transformations doing speculation).
+I would freeze %y. What's the argument against?
+
+
+> Auto-vectorization, converting adjacent scalar memory accesses into vector accesses, or into wider combined scalar accesses is a concern. If widening a load causes it to read a poison that it didn't previously read, and if the value is subsequently stored, this would put poison in more individually addressable places than in the original program, so it could inject UB into a program that didn't previously have it. This is related to the memcpy topic that's been raised.
+
+The problem with widening Is already there today. We are not really changing the semantics of poison, just creating more opportunities for it to appear.
+We have a solution for widening, which is to use vectors. Since we define poison at value-level, we can widen, say, a "load i32" into "load <2 x i32>" (but not to "load i64").  One may argue that this representation is even better, since it actually exposes the fact that we are loading multiple, independent values.  But we need to make sure the rest of LLVM pipeline is fine with increased usage of vectors throughout.
+
+
+> It's also related to the bitfield assignment topic. The solution where the first initialization writes a frozen poison over the adjacent bytes, thereby protecting subsequent assignments from unfrozen poison, is clever. However, it also raises some questions: Is the width at which any given bitfield field is initialized to be an ABI-exposed detail (all front-ends must emit the same width accesses for a given bitfield)? And, does this constrain the optimizer's ability to shrink such stores?
+
+That's an interesting point; didn't think about it before.  You're right that all frontends manipulating a given bitfield would have to agree on the access size (at IR level; at assembly level it shouldn't matter).
+Regarding store shrinking, I feel it's something better suited to SDAG/MI level.  There if we stick with undef, we can support shrinking.  If we introduce poison up to (and including) MI, then things become tricky.
+
+Thanks,
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 21 Oct 2016 15:01:28 -0700
+Message-ID: <580A9038.4060107@playingwithpointers.com>
+
+Hi Nuno,
+
+Nuno Lopes wrote:
+  > Right, that's a very good point. We already have this problem today 
+as well, though.
+ > We can translate this into a select by using freeze, as you say 
+(that's exactly for these cases why we are proposing to introduce freeze).
+ > What we need to settle on, and we didn't touch this on our proposal, 
+is how LLVM's analyses API will look like. Most (if not all) LLVM 
+analyses today report a result that doesn't exclude that the value might 
+be poison.  That's because if you report %v to be non-null and it's 
+actually poison it's fine since poison can be restricted to be non-null. 
+  We will need to introduce a isNotPoison() analysis and a 
+ensureIsNonPoison() utility (that needs to be used by all 
+transformations doing speculation).
+ > I would freeze %y. What's the argument against?
+
+frozen %y can be zero if %x (and thus %y) is poison.
+
+ensureIsNonPoison will have to work in concert with whatever inferred
+%y to be non-zero.
+
+
+
+What follows is rather vague, so take with a pinch of salt:
+
+However, I don't think there is an easy way to solve the problem Dan
+pointed out (beyond "freeze the right things") as long as both of
+these hold:
+
+  1. We infer properties for values based on how they're computed (i.e.
+     (or X 1) != 0).
+
+  2. We allow behavior that cannot be explained by assigning to each
+     SSA register a value that is legal in the type of the SSA
+     register.
+
+What I mean by this is, say you have:
+
+   %val0 = load ...
+   %val1 = load ...
+   %result = add nsw i32 %val0, %val1
+   %result.sext = sext %result to i64
+
+The high 32 bits of %result.sext have to be 0 or -1 because it is
+computed via a sext (by (1)).  However if we commute the sext through
+the addition (because %result is nsw, and you want to exploit (2))
+then that is no longer true.  That is, Once you've assumed that the
+high 32 bits of %result.sext are 0 or -1, then you fundamentally
+_need_ an optimization barrier to prevent (2) from occurring.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Krzysztof Parzyszek via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 21 Oct 2016 18:18:15 -0500
+Message-ID: <d0556040-6034-f5a5-0f86-c36baeb4b878@codeaurora.org>
+
+On 10/20/2016 4:05 PM, Michael Kuperstein wrote:
+> As Sanjoy said, though, it should always be legal to optimize all uses
+> of different "freeze(%x)" values to use the same def - this is
+> equivalent to choosing the same value for all freezes. It's just not
+> necessary to do so.
+
+The problem is that once such choice occurs, it takes effect for all 
+occurrences of of that value.  For example:
+
+   %x = freeze(provably-poison)
+   %y = freeze(provably-poison)
+   ...
+
+   if (%x == %y) {
+     // lots of code
+   }
+
+   ...
+
+   if (%x < %y) {
+     // lots of code
+   }
+
+   ...
+
+   if (2*%x < %y*(%y+1)) {
+     // even more code
+   }
+
+If we want to fold the first comparison to save on code size, what 
+effects does it have on the other comparisons?  To remain consistent, 
+the compiler will need to pick concrete values for %x and %y and fold 
+the other two comparisons according to what the corresponding conditions 
+turn out to be.  If we are ambitious, we could solve the system of 
+inequalities and pick values that eliminate all of the conditional code, 
+but that isn't always feasible. Of course, we could fold the first one 
+and then leave the other two alone, but after the first folding, we 
+would have to know that we are no longer allowed to arbitrarily fold the 
+remaining ones.
+
+
+If the "strong UB" corresponds to cases that could cause the hardware to 
+crash (unaligned load or indirect branch to an undefined address), then 
+maybe we should have "unspecified behavior" as a counterpart of 
+"unspecified value"? There is no reason to treat a conditional branch 
+(if-then-else) on an unspecified condition in the same way as an 
+indirect branch to an unspecified address. The freeze kind of sort of 
+does that, but it carries the "unspecifiness" forward allowing it to 
+accumulate into a complex networks of dependencies.
+
+-Krzysztof
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 21 Oct 2016 16:42:50 -0700
+Message-ID: <580AA7FA.1090905@playingwithpointers.com>
+
+Hi Krzysztof,
+
+Krzysztof Parzyszek wrote:
+ > On 10/20/2016 4:05 PM, Michael Kuperstein wrote:
+ >> As Sanjoy said, though, it should always be legal to optimize all uses
+ >> of different "freeze(%x)" values to use the same def - this is
+ >> equivalent to choosing the same value for all freezes. It's just not
+ >> necessary to do so.
+ >
+ > The problem is that once such choice occurs, it takes effect for all
+ > occurrences of of that value. For example:
+ >
+ > %x = freeze(provably-poison)
+ > %y = freeze(provably-poison)
+ > ...
+ >
+ > if (%x == %y) {
+ > // lots of code
+ > }
+ >
+ > ...
+ >
+ > if (%x < %y) {
+ > // lots of code
+ > }
+ >
+ > ...
+ >
+ > if (2*%x < %y*(%y+1)) {
+ > // even more code
+ > }
+
+I don't really see the complexity here.  If you want to fold "%x ==
+%y" to true, then you basically have to %y->rauw(%x).  This could lead
+to lost opportunities down the line, but that's already the case with
+transforms we do today e.g.
+
+   if (x == y)
+     f(x)
+
+=>
+
+   if (x == y)
+     f(y)
+
+The former would have been better for optimization if x is undef and y
+isn't.  We just take a local best guess and go ahead with it.
+
+However, there are cases where the consistency requirement will
+prevent us from simplifying away freezes:
+
+   %t = freeze <poison>
+   store volatile %t to loc
+   %x = load volatile other_loc
+   %xor = xor %x, %t
+
+We can't fold %xor to 0 because that would require us to %t->RAUW(%x)
+which would break SSA.
+
+
+ > If we want to fold the first comparison to save on code size, what
+ > effects does it have on the other comparisons? To remain consistent, the
+ > compiler will need to pick concrete values for %x and %y and fold the
+
+Yes, it needs to take steps to avoid inconsistency down the line.
+
+ > other two comparisons according to what the corresponding conditions
+ > turn out to be. If we are ambitious, we could solve the system of
+ > inequalities and pick values that eliminate all of the conditional code,
+ > but that isn't always feasible. Of course, we could fold the first one
+ > and then leave the other two alone, but after the first folding, we
+ > would have to know that we are no longer allowed to arbitrarily fold the
+ > remaining ones.
+
+Agreed.
+
+ > If the "strong UB" corresponds to cases that could cause the hardware to
+ > crash (unaligned load or indirect branch to an undefined address), then
+ > maybe we should have "unspecified behavior" as a counterpart of
+ > "unspecified value"? There is no reason to treat a conditional branch
+ > (if-then-else) on an unspecified condition in the same way as an
+ > indirect branch to an unspecified address. The freeze kind of sort of
+
+However, we need to justify control flow based correlated value
+analysis.  That is:
+
+   if (x != 0) {
+     if (...)
+       1/x; // safe to speculate
+   }
+
+ > does that, but it carries the "unspecifiness" forward allowing it to
+ > accumulate into a complex networks of dependencies.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Sun, 23 Oct 2016 17:30:03 +0100
+Message-ID: <001b01d22d4a$b6c63ac0$2452b040$@ist.utl.pt>
+
+> So just to be clear (mainly so i can go back to letting y'all hash this out), in value numbering:
+> 1. I can value number all freeze operations on the same operand to the same value
+>  *as long as*
+> 2. I  replace all freeze values of the same operand with a single one.
+> 
+> Or am i misunderstanding?
+> If i've got it right, the issue i see with #2 is whether i can hoist freezes or not.
+> 
+> If not, it may not be possible to cover all uses.
+> 
+> IE
+> if (a)  {
+>   %1 = freeze (%x)
+> } else if (b) {
+>   %2 = freeze (%x)
+> } else if (c){ 
+>   %3 = freeze (%x)
+> }
+> 
+> I cannot replace these with a single freeze def without placing a freeze above the if block.
+
+As Sanjoy said, hoisting freeze is fine, but movement is not without constraints.  For example, you cannot duplicate execution of freeze.
+e.g. the following is wrong (assuming loop body may execute multiple times):
+
+%x = freeze %y
+while(...) { use %x }
+=>
+while(...) {
+   %x = freeze %y
+   use %x
+}
+
+So Sanjoy saying that freeze can be thought as an atomic/volatile operation seems like a good intuition.
+
+
+> *If* i need to replace them all with the same freeze def in order to be able to consider them the same value,  (...)
+
+Right, so just to make it very clear, the following would be wrong:
+%x = freeze %y
+%w = freeze %y
+use_1 %x
+use_2 %w
+use_3 %x
+=>
+%x = freeze %y
+%w = freeze %y
+use_1 %w
+use_2 %w
+use_3 %x
+
+If you replace one use of %x, all uses have to be replaced, since different freezes of the same operand *may* return different values.
+I guess that since we are never (err, most of the times) sure of whether a value may come out of freeze, this rule needs to be applied to any value.
+Daniel: is that fine for GVN, or would it make things too complicated?
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chris Lattner via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Mon, 24 Oct 2016 12:57:40 -0700
+Message-ID: <483E9E1D-166F-4F80-AA1B-95720924A8F4@apple.com>
+
+> On Oct 19, 2016, at 6:12 AM, Joerg Sonnenberger via llvm-dev <llvm-dev at lists.llvm.org> wrote:
+> 
+> On Wed, Oct 19, 2016 at 03:44:05PM +0300, Bruce Hoult via llvm-dev wrote:
+>> I'm curious. Where is it defined that memcpy is byte by byte not, for
+>> example, bit by bit? Why is the destination not identical to the source,
+>> with exactly the same bits poison?
+> 
+> The fundamental unit in C is a char.
+
+This approach won’t work for LLVM thought.  It is perfectly fine in C to have an initialized bitfield in an otherwise uninitialized object.  Use of the initialized part is acceptable, and the initialized aspect of it needs to propagate through memcpy.
+
+-Chris
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 25 Oct 2016 18:10:43 +0100
+Message-ID: <005e01d22ee2$b8c1c940$2a455bc0$@ist.utl.pt>
+
+>> On Oct 18, 2016, at 1:12 PM, Sanjoy Das via llvm-dev <llvm-dev at lists.llvm.org> wrote:
+>> 
+>> Hi Krzysztof,
+>> 
+>> freeze(poison) is different from undef today, in the sense that it is an instruction that produces some random, but fixed bit pattern.
+>> 
+>> E.g. today in
+>> 
+>>  %x = undef
+>>  %y = xor %x, %x
+>> 
+>> we can fold %y to undef since each use of %x can independently see some arbitrary (up to the compiler / environment) bit pattern.
+>> 
+>> But in the new proposal, in:
+>> 
+>>  %x = freeze(poison)
+>>  %y = xor %x, %x
+>
+> 
+> What is 
+> 
+>  %x = freeze(poison)
+>  %y = freeze(poison)
+>  %z = xor %x, %y
+> 
+> going to result into?
+
+%x and %y will be arbitrary, and possibly distinct values.
+Therefore you can replace %z with a new "freeze poison" instruction (assuming %x and %y have no other uses).
+If %x and %y have other uses, no similar rewrite can be done without taking all other uses into account.
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Reid Kleckner via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 25 Oct 2016 11:16:28 -0700
+Message-ID: <CACs=tyLEFLUesa=T41mSbS-A_CpWOss9UUHhWQJPsBi8CK_6Gw@mail.gmail.com>
+
+On Tue, Oct 25, 2016 at 10:44 AM, Daniel Berlin via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> Easier is a relative term.
+> I expect optimally choosing  which freezes to eliminate where, etc,
+>  reduces to a covering problem variant (or just straight ILP) :)
+>
+
+I think it's fine for GVN to fold them all to the same thing. The only
+difference between freeze(poison) and zero is that you can use a
+pre-existing register like RBP or RSP that says constant across the
+lifetime of the function so you don't need to materialize a zero if you
+don't have one already.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Daniel Berlin via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 25 Oct 2016 15:24:19 -0700
+Message-ID: <CAF4BwTWDGZ6CLxaND9c6OC3tXTP4Y8Tv1SM46KQgQz7MBAkhJQ@mail.gmail.com>
+
+On Tue, Oct 25, 2016 at 11:16 AM, Reid Kleckner <rnk at google.com> wrote:
+
+> On Tue, Oct 25, 2016 at 10:44 AM, Daniel Berlin via llvm-dev <
+> llvm-dev at lists.llvm.org> wrote:
+>
+>> Easier is a relative term.
+>> I expect optimally choosing  which freezes to eliminate where, etc,
+>>  reduces to a covering problem variant (or just straight ILP) :)
+>>
+>
+> I think it's fine for GVN to fold them all to the same thing.
+>
+
+Right, but folding them all to the same thing may be non-optimal compared
+to folding them all to different things.
+
+For example.
+
+%y = freeze (%x)
+%z = freeze (%x)
+
+if (%y == %z)
+{
+}
+
+Folding them all to the same keeps the branch, folding them all different
+gets rid of it.
+
+
+> The only difference between freeze(poison) and zero is that you can use a
+> pre-existing register like RBP or RSP that says constant across the
+> lifetime of the function so you don't need to materialize a zero if you
+> don't have one already.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Michael Kuperstein via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 25 Oct 2016 15:27:25 -0700
+Message-ID: <CAL_y90nGfCt3_tvgwAUQih=DdmHZyFeO2Vq1GSnYjqX66Z1Mwg@mail.gmail.com>
+
+Just a reminder - neither rsp nor rbp are actually guaranteed to stay
+constant.
+E.g. with -fomit-frame-pointer on 32-bit, both are decidedly non-constant
+(ebp because of FP omission, esp because it moves back and forth around
+call sites.)
+
+On Tue, Oct 25, 2016 at 3:12 PM, Nuno Lopes via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> On Tue, Oct 25, 2016 at 10:44 AM, Daniel Berlin via llvm-dev <
+>> llvm-dev at lists.llvm.org> wrote:
+>>
+>>> Easier is a relative term.
+>>> I expect optimally choosing  which freezes to eliminate where, etc,
+>>> reduces to a covering problem variant (or just straight ILP) :)
+>>>
+>>
+>>
+>> I think it's fine for GVN to fold them all to the same thing. The only
+>> difference between freeze(poison) and zero is that you can use a
+>> pre-existing register like RBP or RSP that says constant across the
+>> lifetime of the function so you don't need to materialize a zero if you
+>> don't have one already.
+>>
+>
+> That's clever! :)
+> In our prototype we do the naive thing: reserve an arbitrary register for
+> each freeze (without materializing anything). Your solution neatly reduces
+> register pressure.
+> Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Philip Reames via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Wed, 2 Nov 2016 17:55:09 -0700
+Message-ID: <c212c3a2-b2fe-cc08-a2b6-70b7431c017d@philipreames.com>
+
+On 10/21/2016 01:53 PM, Nuno Lopes via llvm-dev wrote:
+>> Auto-vectorization, converting adjacent scalar memory accesses into vector accesses, or into wider combined scalar accesses is a concern. If widening a load causes it to read a poison that it didn't previously read, and if the value is subsequently stored, this would put poison in more individually addressable places than in the original program, so it could inject UB into a program that didn't previously have it. This is related to the memcpy topic that's been raised.
+> The problem with widening Is already there today. We are not really changing the semantics of poison, just creating more opportunities for it to appear.
+> We have a solution for widening, which is to use vectors. Since we define poison at value-level, we can widen, say, a "load i32" into "load <2 x i32>" (but not to "load i64").  One may argue that this representation is even better, since it actually exposes the fact that we are loading multiple, independent values.  But we need to make sure the rest of LLVM pipeline is fine with increased usage of vectors throughout.
+Specifically to this point, we have independent reasons to prefer a 
+vector representation for a set of widened loads.  Specifically, if the 
+loads in question are atomic, we need to be able to represent the 
+individual elements' atomicity (as opposed to the widened widths 
+atomicity), if we want a chance to reverse the transformation later.  If 
+widening is to be a canonicalization at the IR level, being able to 
+reverse it is a must.
+
+Worth noting though is that this doesn't stop with vectors.  It might 
+very well be worthwhile to widen a pair of adjacent i8 loads with a 
+adjacent i16 load.  The same argument which leads us to wanting to 
+preserve the elements of the vector, would now lead us directly to 
+structs being a first class IR construct.  And we do love FCAs don't we?  :)
+
+Philip
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 04 Nov 2016 17:34:47 +0000
+Message-ID: <CAGCO0Kg-aXBFCZbKbYa-HFn_B5_PJiY9697RcRzZzPQcVMRaCQ@mail.gmail.com>
+
+On Wed, Oct 19, 2016 at 4:52 AM Nuno Lopes <nuno.lopes at ist.utl.pt> wrote:
+
+> > I'm still digesting the proposal in its entirety, but one point I want
+> to call out here:
+> >
+> >> On Tue, Oct 18, 2016 at 1:39 PM Friedman, Eli via llvm-dev wrote:
+> >> Instcombine currently transforms "memcpy(dst, src, 4)" to "load i32 src;
+> >> store i32 dst".  I guess that's illegal under this model?  How about the
+> >> related transform "memcpy(dst, src, 4)" to "load <4 x i8> src; store <4
+> >> x i8> dst"?  (SROA also performs similar transforms.)
+> >
+> > I think it is really important that memcpy and load/store pair be
+> equivalent. If this is in fact true about the proposal, I would want to
+> really dig into why and whether anything could be done to make them
+> equivalent.
+>
+> Memcpy does a byte-by-byte copy. So if one of the bits is poison then only
+> the byte containing that bit becomes poison.
+> Therefore, memcpy(x, y, 1) is equivalent to load i8.  But memcpy(x,y,4) is
+> not equivalent to "load i32" since load makes the whole value poison if any
+> of the bits is poison.
+>
+
+That is not the semantic model that LLVM uses today. Your proposal is
+changing this, and it is an *incredibly* fundamental part of the optimizer.
+
+LLVM, very fundamentally, models an integer, a vector of bytes, and a
+vector of bits as absolutely identical to the underlying storage in memory.
+Changing this would completely break SROA, various parts of mem2reg and
+reg2mem, and all load widening.
+
+I understand you have reasons here, but this is a much bigger change than
+the undef vs. poison part. ;] I'm currently deeply concerned by this change
+and would strongly prefer looking at alternatives.
+
+
+> The alternative as given by Eli is to use "load <4 x i8>".  Since now we
+> are loading 4 separate values, poison does not extend past the byte
+> boundary.  When load is lowered, you should get exactly the same code as
+> with "load i32", though.
+> So the hope is that there's no diff at assembly level.
+>
+
+Note that vectors in LLVM are both quite limited and will have likely very
+different representations in the assembly.
+
+You're essentially conferring a *type* onto *memory*. That is not currently
+LLVM's model. Instead, the types in LLVM are tied to *operations*.
+
+As a consequence, when LLVM sees a vector type, it canonicalizes,
+optimizes, and code generates to facilitate vector operations on values of
+vector type. So for example, a vector of 32 i1s is likely to be put into a
+vector mask register.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 04 Nov 2016 17:35:48 +0000
+Message-ID: <CAGCO0KjaREWgBWh_NeXFhdTF6a8w77jy2zrDXwYpf6KmXB5AYA@mail.gmail.com>
+
+On Wed, Nov 2, 2016 at 5:55 PM Philip Reames via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+>
+>
+> On 10/21/2016 01:53 PM, Nuno Lopes via llvm-dev wrote:
+>
+> Auto-vectorization, converting adjacent scalar memory accesses into vector accesses, or into wider combined scalar accesses is a concern. If widening a load causes it to read a poison that it didn't previously read, and if the value is subsequently stored, this would put poison in more individually addressable places than in the original program, so it could inject UB into a program that didn't previously have it. This is related to the memcpy topic that's been raised.
+>
+> The problem with widening Is already there today. We are not really changing the semantics of poison, just creating more opportunities for it to appear.
+> We have a solution for widening, which is to use vectors. Since we define poison at value-level, we can widen, say, a "load i32" into "load <2 x i32>" (but not to "load i64").  One may argue that this representation is even better, since it actually exposes the fact that we are loading multiple, independent values.  But we need to make sure the rest of LLVM pipeline is fine with increased usage of vectors throughout.
+>
+> Specifically to this point, we have independent reasons to prefer a vector
+> representation for a set of widened loads.  Specifically, if the loads in
+> question are atomic, we need to be able to represent the individual
+> elements' atomicity (as opposed to the widened widths atomicity),
+>
+
+But that's not how atomic vectors work -- they're atomic for the *vector*
+and not for the elements!
+
+Put differently, the atomicity is on the *operation*.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 8 Nov 2016 18:47:32 -0000
+Message-ID: <003c01d239f0$9126f770$b374e650$@ist.utl.pt>
+
+Hi Chandler,
+
+ 
+
+Thanks for your feedback!
+
+I’m still trying to get to the bottom of your concerns and how to best address them.
+
+ 
+
+As far as I understand, your main concern is that the following should be equivalent to a no-op (thanks Sanjoy for the example!):
+
+i32* ptr = ...
+
+%tmp = load i32, i32* %ptr
+
+store i32 %tmp, i32* %ptr
+
+ 
+
+So introducing a store of the loaded value should be ok, but under our proposal it’s not.  Just to clarify: is this actually your main concern?
+
+ 
+
+I believe many parts of LLVM already interpret poison as a per-value attribute, including when it comes to loads.  Take the following function as an example:
+
+define i16 @g(i8 %in) {
+
+  %a = alloca i32
+
+  %v = add nsw i8 127, %in
+
+  %ptr = bitcast i32* %a to i8*
+
+  %ptr1 = getelementptr i8, i8* %ptr, i32 1
+
+  store i8 %v, i8* %ptr1
+
+  %ptr16 = bitcast i32* %a to i16*
+
+  %load = load i16, i16* %ptr16
+
+  ret i16 %load
+
+}
+
+ 
+
+This program stores 8 bits, and leaves the remaining 24 bits uninitialized. It then loads 16 bits, half initialized to %v, half uninitialized. SROA transforms the above function to:
+
+define i16 @g(i8 %in) {
+
+  %v = add nsw i8 127, %in
+
+  %1 = zext i8 %v to i16
+
+  %2 = shl i16 %1, 8
+
+  %3 = and i16 undef, 255
+
+  %4 = or i16 %3, %2
+
+  ret i16 %4
+
+}
+
+ 
+
+SROA gets rid of the alloca/store/load instructions and replaces those with an OR of undef and shifted %v.
+
+If I call g() with %in=1, then the addition overflows and %v is poison.  Under LLVM semantics, all instructions return poison if given poison as input. Therefore the whole function can be folded to “ret i16 poison”  (if we had a poison value in IR, or otherwise fold to “add nsw i16 INT_MAX, 1”).
+
+So, to justify the correctness of SROA, the load in the original program had to be widening the poison from the stored i8 value and return a i16 poison (i.e., %load had to be poison if %v was poison).  Therefore, we can conclude that in current semantics, loads already widen poison from bit-representation into value-wise representation, which makes the insertion of a load-store round-trip illegal in general.
+
+ 
+
+Please let me know what you think. I may be missing some important detail.
+
+ 
+
+Thanks,
+
+Nuno
+
+ 
+
+ 
+
+From: Chandler Carruth [mailto:chandlerc at google.com] 
+Sent: 4 de novembro de 2016 17:35
+Subject: Re: [llvm-dev] RFC: Killing undef and spreading poison
+
+ 
+
+On Wed, Oct 19, 2016 at 4:52 AM Nuno Lopes <nuno.lopes at ist.utl.pt  > wrote:
+
+> I'm still digesting the proposal in its entirety, but one point I want to call out here:
+>
+>> On Tue, Oct 18, 2016 at 1:39 PM Friedman, Eli via llvm-dev wrote:
+>> Instcombine currently transforms "memcpy(dst, src, 4)" to "load i32 src;
+>> store i32 dst".  I guess that's illegal under this model?  How about the
+>> related transform "memcpy(dst, src, 4)" to "load <4 x i8> src; store <4
+>> x i8> dst"?  (SROA also performs similar transforms.)
+>
+> I think it is really important that memcpy and load/store pair be equivalent. If this is in fact true about the proposal, I would want to really dig into why and whether anything could be done to make them equivalent.
+
+Memcpy does a byte-by-byte copy. So if one of the bits is poison then only the byte containing that bit becomes poison.
+Therefore, memcpy(x, y, 1) is equivalent to load i8.  But memcpy(x,y,4) is not equivalent to "load i32" since load makes the whole value poison if any of the bits is poison.
+
+ 
+
+That is not the semantic model that LLVM uses today. Your proposal is changing this, and it is an *incredibly* fundamental part of the optimizer.
+
+ 
+
+LLVM, very fundamentally, models an integer, a vector of bytes, and a vector of bits as absolutely identical to the underlying storage in memory. Changing this would completely break SROA, various parts of mem2reg and reg2mem, and all load widening.
+
+ 
+
+I understand you have reasons here, but this is a much bigger change than the undef vs. poison part. ;] I'm currently deeply concerned by this change and would strongly prefer looking at alternatives.
+
+ 
+
+The alternative as given by Eli is to use "load <4 x i8>".  Since now we are loading 4 separate values, poison does not extend past the byte boundary.  When load is lowered, you should get exactly the same code as with "load i32", though.
+So the hope is that there's no diff at assembly level.
+
+ 
+
+Note that vectors in LLVM are both quite limited and will have likely very different representations in the assembly.
+
+ 
+
+You're essentially conferring a *type* onto *memory*. That is not currently LLVM's model. Instead, the types in LLVM are tied to *operations*.
+
+ 
+
+As a consequence, when LLVM sees a vector type, it canonicalizes, optimizes, and code generates to facilitate vector operations on values of vector type. So for example, a vector of 32 i1s is likely to be put into a vector mask register.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Alexandre Isoard via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 8 Nov 2016 12:58:45 -0800
+Message-ID: <CANLM5LcUKvzABQ5KG0V39uOmVXC0JH5Wfh+UJaBw8XoHYfB4AA@mail.gmail.com>
+
+On Tue, Nov 8, 2016 at 12:48 PM, Friedman, Eli via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+>
+> It's possible we could tweak your model a little to make poison a bit-wise
+> property, so an i32 can be partially poison, sort of like how undef
+> currently works.  Then we can consider on an operation by operation basis
+> how it propagates poison bits.  In other words, let's pretend every Value
+> has type <n x i1> for the purpose of poison until we actually do math on it.
+>
+> Under this model, we can say a non-vector icmp with any poisoned bit as
+> input returns poison, but a load produces a value whose bits are poison
+> only where the input is poison.  We can say "freeze(load i32)" does the
+> same thing as "bitcast(freeze(load <32 x i1>) to i32)".  We can define lshr
+> and trunc to allow merging two i8 loads into an i16 load.  Not sure what
+> the rules for arithmetic and logic operations would be off the top of my
+> head; there are some tradeoffs here.
+>
+This seems ok for bit-wise operations but what about more complex ones like
+multiplication?
+We probably want to keep the fact that multiplying by a power of two is
+equivalent to a shift, no?
+
+Anyway, I didn't follow the discussion. I understand that we want an undef
+with a proper semantic (it can be substituted by any value but only at it's
+definition and not at every use).
+But I don't understand what is the semantic of poison, isn't poison a value
+that we can assume never arise? That is, if there are necessary constraints
+on the input of a function for poison to not happen,
+then we can safely assume those constraints.
+
+I don't understand why we want to mixup the semantic of poison and undef.
+But then, I am lost anyway, you can safely disregard my comments on the
+subject. :-)
+
+I'm not sure this is the right approach (this model is more complicated,
+> and we probably lose a bit of optimization power in some cases), but it's
+> definitely nicer from the perspective of SROA and GVN.
+>
+> -Eli
+>
+> --
+> Employee of Qualcomm Innovation Center, Inc.
+> Qualcomm Innovation Center, Inc. is a member of Code Aurora Forum, a Linux Foundation Collaborative Project
+>
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 08 Nov 2016 15:32:10 -0800
+Message-ID: <5822607A.2060808@playingwithpointers.com>
+
+Hi Nuno, Chandler,
+
+Nuno Lopes via llvm-dev wrote:
+ > This program stores 8 bits, and leaves the remaining 24 bits
+ > uninitialized. It then loads 16 bits, half initialized to %v, half
+ > uninitialized. SROA transforms the above function to:
+ >
+ > define i16 @g(i8 %in) {
+ >    %v = add nsw i8 127, %in
+ >    %1 = zext i8 %v to i16
+ >    %2 = shl i16 %1, 8
+ >    %3 = and i16 undef, 255
+ >    %4 = or i16 %3, %2
+ >    ret i16 %4
+ > }
+
+This program above returns i16 poison only if "shl i16 poison, 8" is a
+full value poison.  Whether that is the case today or not is anybody's
+guess (as Eli says, we should not rely too much on semantics that are
+known to be broken), so the important question is whether "shl i16
+poison, 8" _can_ be defined to be poison only on the higher 8 bits in
+a world with bitwise poison.  If we could make that happen, we'd also
+get some other fringe benefits, like ComputeKnownBits would be able to
+fearlessly return "the low 8 bits of `shl i16 %val, 8` are 0" as
+opposed to "the low 8 bits of `shl i16 %val, 8` are 0 or poison".
+
+One problem with shl always generating non-poison zeroes in the lower
+bits is that it then is not equivalent to multiplication.  This breaks
+optimizations like:
+
+   %t = ...
+   %q = shl i32 %t, 6
+
+=/=>
+
+   %t = ...
+   %q = mul i32 %t, 64
+
+and (probably more meaningful)
+
+   %t = ...
+   %q0 = shl i32 %t, 6
+   %q1 = mul i32 %q0, 3
+
+=/=>
+
+   %t = ...
+   ;; %q0 = shl i32 %t, 6
+   %q1 = mul i32 %q0, (3 * 64)
+
+
+and (probably even worse) it also breaks reassociation:
+
+   %t = ...
+   %q0 = shl i32 %t, %P
+   %q1 = mul i32 %q0, %Q
+
+(No other uses of %q0, but there are uses of %q1)
+
+=/=>
+
+   %t = ...
+   %q0 = mul i32 %t, %Q
+   %q1 = shl i32 %q1, %P
+
+
+I'm especially worried about this last re-association example since
+SCEV does things like this internally when canonicalizing expressions,
+and I'm not convinced that we can change it to tiptoe around these
+problematic cases.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Thu, 10 Nov 2016 22:37:51 -0800
+Message-ID: <CAMiUf7cagJKMtLc2XJWnAMtZyREoPBif=rfpDHXUot0M=CcPpg@mail.gmail.com>
+
+Hi John,
+
+John McCall wrote:
+>>> Well, we could say non-nsw add and mul are actually "bitwise" operations, so "mul i32 poison, 2" is guaranteed to have its bottom bit zero (but "mul nsw i32 poison, 2" is poison).  Of course, there's a limit to how far we can go in that direction, or we just end up with the old notion of undef.  Off the top of my head, I'm not exactly sure where that line is.
+>> Right, we could try to make it work.  I don't have a good model for bit-wise poison yet, but it might be possible.  One of the things it will break is rewrites into comparisons, since at least comparisons will need to return poison if any bit of the inputs is poison. So the direction of "arithmetic ->  comparison" gets broken (InstCombine has a few of these).
+>>
+>> But before we try to make bit-wise poison work, I would like to understand what are the deficiencies of value-wise poison. Is there any major issue?  I'm asking because value-wise poison seems to be a much simpler concept, so if it works ok it seems to be preferable.
+>>
+>> During the meeting last week, Richard Smith proposed that instead we add a "load not_poison %ptr" (like load atomic) instruction that would be equivalent to load+freeze+bitcast, because he is concerned that some C++ stuff needs to be lowered to such a load. This load then becomes tricky to move around (e.g., cannot be sank to inside loops), but there are options to attenuate that problem if necessary.
+>> Perhaps this construct would make John McCall happy as well (re. his question during the talk last week)?
+>
+> I think the source of evil here is the existence of inconsistent values in the representation.  So no, if I understand your suggestion correctly, I don't think I'd be happy because it still admits the existence of an unfrozen poison value.
+>
+> It seems to me that the problem is that people are trying to specify the behavior of operations using the template "the operation succeeds normally if the conditions are met, and otherwise<something>".  I don't think it works.  I think the right template is simply "the result may be analyzed assuming that the conditions will be met", and we aren't really interested in what happens if the conditions aren't met.  Undefined behavior is valuable to a compiler when it allows us to simplify some operation assuming that the bad conditions never happen.
+
+I don't think we can get away without assigning some sort of meaning
+to the operations in the "abnormal case" for operations that don't
+have immediate UB in abnormal cases.  Since the program can legally
+continue executing after doing the "abnormal" thing, we still need
+some sort of sane semantics for the values these abnormal operations
+produce.
+
+As a concrete example, say we have:
+
+i32 sum = x *nsw y
+i64 sum.sext = sext sum to i64
+...
+some use of sum.sext
+
+
+Pretending "x +nsw 1" does not sign-overflow, we can commute the sext
+into the arithmetic, but we still somehow need to capture the fact
+that, depending on the optimizer's whims and fancies (i.e. whether it
+does the commute or not), the high 32 bits of sum.sext can now be
+something other than all zeroes or all ones.
+
+> Actually optimizing code that we've proven has undefined behavior, in contrast, is basically uninteresting and leads us into these silly philosophical problems.
+
+I don't think we care about optimizing code that we've _proven_ has
+undefined behavior.  We care about optimizing code in ways that is
+correct in the face of *other* transforms that we ourselves want to
+do, where these "other transforms" pretend certain abnormal cases do
+not exist.  Poison is a "stand-in" for these transforms, which are
+sometimes non-local.
+
+For instance, continuing the previous example, say we're interested in
+the speculatibility of
+
+t = K `udiv` (-1 + (sum.sext >> 32))
+
+We don't _really_ care about doing something intelligent when sum.sext
+is provably poison.  However, we do care about taking into the
+_possibility_ of sum.sext being poison, which is really just a more
+precise way of saying that we care about taking into the possibility
+of sum.sext being commuted into (sext(x) * sext(y)) (in which case the
+division is not speculatable).
+
+And we want to do this with enough formalism in place so that we can
+write correct checking interpreters, fuzzers etc.
+
+> I would suggest:
+> 1. Make undef an instruction which produces an arbitrary but consistent result of its type.
+> 2. Revisit most of the transformations that actually try to introduce undef.  The consistency rule may make may of them questionable.  In particular, sinking undef into a loop may change semantics.
+> 3. Understand that folding something to undef may actually lose information.  It's possible to prove that %x<  %x +nsw 1.  It's not possible to prove that %x<  undef.  Accept that this is ok because optimizing undefined behavior is not actually interesting.
+
+As I said above, we don't really care about folding cases that we've
+proved to have UB.
+
+Moreover, in your scheme, we still won't be able to do optimizations
+like:
+
+  %y = ...
+  %undef.0 = undefinst
+  %val = select i1 %cond, %undef.0, %y
+  print(%val)
+
+  to
+
+  %y = ...
+  print(%val)
+
+since it could have been that
+
+  %x = INT_MAX at runtime, but unknown at compile time
+  %y = %x +nsw 1
+  %undef.0 = undefinst
+  %val = select i1 %cond, %undef.0, %y
+  print(%val) == %x s< %val
+
+Folding %val to %y will cause us to go always printing false to
+printing either true or false, depending on the will of the compiler.
+
+
+I have to think a bit about this, but in your scheme I think we will
+generally be only able to fold `undefinst` to constants since
+non-constant values could have expressions like `<INT_MAX at
+runtime> +nsw 1` as their source which would justify non-local
+transforms that `undefinst` would not.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 11 Nov 2016 13:58:49 -0800
+Message-ID: <58263F19.5070202@playingwithpointers.com>
+
+Hi John,
+
+John McCall wrote:
+>> On Nov 10, 2016, at 10:37 PM, Sanjoy Das<sanjoy at playingwithpointers.com>  wrote:
+>> As a concrete example, say we have:
+>>
+>> i32 sum = x *nsw y
+>> i64 sum.sext = sext sum to i64
+>> ...
+>> some use of sum.sext
+>>
+>>
+>> Pretending "x +nsw 1" does not sign-overflow, we can commute the sext
+>> into the arithmetic, but we still somehow need to capture the fact
+>> that, depending on the optimizer's whims and fancies (i.e. whether it
+>> does the commute or not), the high 32 bits of sum.sext can now be
+>> something other than all zeroes or all ones.
+>
+> Well, but you can assume it can't, though, because the counter-factual still applies.
+>
+>>> Actually optimizing code that we've proven has undefined behavior, in contrast, is basically uninteresting and leads us into these silly philosophical problems.
+>> I don't think we care about optimizing code that we've _proven_ has
+>> undefined behavior.  We care about optimizing code in ways that is
+>> correct in the face of *other* transforms that we ourselves want to
+>> do, where these "other transforms" pretend certain abnormal cases do
+>> not exist.  Poison is a "stand-in" for these transforms, which are
+>> sometimes non-local.
+>
+> I'm saying that you still get reasonable behavior from reasoning about
+> counterfactuals for these things, and I haven't been convinced that you
+> lose optimization power except in code that actually exhibits undefined
+> behavior.
+
+I'm not sure I understood your concern fully, but you could have cases like:
+
+for (...) {
+   if (condition){
+     i32 prod = x *nsw y
+     i64 prod.sext = sext prod to i64
+     i64 t = K `udiv` (-1 + (sum.prod >> 32))
+     use(t)
+   }
+}
+
+The C program this came from is well defined in two cases (that are 
+relevant here):
+
+  1. condition is false
+  2. condition is true and x * y does not sign overflow
+
+We'd like to LICM the entire expression tree out of control flow in a 
+way that it helps the well defined case (2) without introducing a fault 
+in the well defined case (1).
+
+I'm also not very clear on what you mean by "counterfactual".  The way 
+you're using it seems a lot like "we have UB if such and such a thing 
+happens", which is something we're trying to avoid.
+
+Does this address your point?
+
+>> For instance, continuing the previous example, say we're interested in
+>> the speculatibility of
+>>
+>> t = K `udiv` (-1 + (sum.sext>>  32))
+>>
+>> We don't _really_ care about doing something intelligent when sum.sext
+>> is provably poison.  However, we do care about taking into the
+>> _possibility_ of sum.sext being poison, which is really just a more
+>> precise way of saying that we care about taking into the possibility
+>> of sum.sext being commuted into (sext(x) * sext(y)) (in which case the
+>> division is not speculatable).
+>
+> It seems to me that counterfactuals are fine for reasoning about this.
+>
+>> And we want to do this with enough formalism in place so that we can
+>> write correct checking interpreters, fuzzers etc.
+>
+> I will happily admit that a pure counterfactual-reasoning model does not
+> admit the ability to write checking interpreters in the face of speculation.
+>
+>>> I would suggest:
+>>> 1. Make undef an instruction which produces an arbitrary but consistent result of its type.
+>>> 2. Revisit most of the transformations that actually try to introduce undef.  The consistency rule may make may of them questionable.  In particular, sinking undef into a loop may change semantics.
+>>> 3. Understand that folding something to undef may actually lose information.  It's possible to prove that %x<   %x +nsw 1.  It's not possible to prove that %x<   undef.  Accept that this is ok because optimizing undefined behavior is not actually interesting.
+>> As I said above, we don't really care about folding cases that we've
+>> proved to have UB.
+>>
+>> Moreover, in your scheme, we still won't be able to do optimizations
+>> like:
+>>
+>>   %y = ...
+>>   %undef.0 = undefinst
+>>   %val = select i1 %cond, %undef.0, %y
+>>   print(%val)
+>>
+>>   to
+>>
+>>   %y = ...
+>>   print(%val)
+>>
+>> since it could have been that
+>>
+>>   %x = INT_MAX at runtime, but unknown at compile time
+>>   %y = %x +nsw 1
+>>   %undef.0 = undefinst
+>>   %val = select i1 %cond, %undef.0, %y
+>>   print(%val) == %x s<  %val
+>>
+>> Folding %val to %y will cause us to go always printing false to
+>> printing either true or false, depending on the will of the compiler.
+>
+> I think you *can* do these optimizations, you just have to do them very late
+> at a point where you're not going to do certain kinds of downstream optimization.
+> This kind of phase ordering, where certain high-level optimizations are only
+> permitted in earlier passes, is a pretty standard technique in optimizers, and
+> we use it for plenty of other things.
+
+I'm not aware of transforms that would be _incorrect_ (by design, that 
+is -- I'm sure we have bugs here :) ) if we got the pass ordering wrong. 
+  I thought we only relied on ordering for canonicalization -- "don't 
+introduce vector types too early, since that will confuse later 
+optimizations and they won't do a very good job (but would still be 
+correct)" and things like that.
+
+However, your point about pass ordering is interesting since that is 
+similar to how I see freeze: as an optimization barrier that that we use 
+to block these non-local optimizations on a case by case basis if we've 
+made a transform that relied on them not happening.  But getting the 
+pass order wrong won't miscompile your program, the worst that'll happen 
+is you'll introduce too many freezes, and that'll unnecessarily block 
+optimizations.
+
+-- Sanjoy
+
+> A more prominent example is that my model doesn't allow the middle-end to
+> freely eliminate "store undef, %x".  That store does have the effect of initializing
+> the memory to a consistent value, and that difference can be detected by
+> subsequent load/store optimizations.  But the code generator can still trivially
+> peephole this (when the undef has only one use) because there won't be any
+> subsequent load/store optimizations.
+>
+> John.
+>
+>>
+>> I have to think a bit about this, but in your scheme I think we will
+>> generally be only able to fold `undefinst` to constants since
+>> non-constant values could have expressions like `<INT_MAX at
+>> runtime>  +nsw 1` as their source which would justify non-local
+>> transforms that `undefinst` would not.
+>>
+>> -- Sanjoy
+>
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Fri, 11 Nov 2016 23:55:32 -0800
+Message-ID: <5826CAF4.9000409@playingwithpointers.com>
+
+Hi John,
+
+On 11/11/16, 1:58 PM, Sanjoy Das wrote:
+ >> I'm saying that you still get reasonable behavior from reasoning about
+ >> counterfactuals for these things, and I haven't been convinced that you
+ >> lose optimization power except in code that actually exhibits undefined
+ >> behavior.
+ >
+ > I'm not sure I understood your concern fully, but you could have cases like:
+ >
+ > for (...) {
+ > if (condition){
+ > i32 prod = x *nsw y
+ > i64 prod.sext = sext prod to i64
+ > i64 t = K `udiv` (-1 + (sum.prod >> 32))
+ > use(t)
+ > }
+ > }
+
+I'm sure it is obvious to you, but there's a typo here -- it should
+have been "i64 t = K `udiv` (-1 + (prod.sext >> 32))"
+
+ > The C program this came from is well defined in two cases (that are relevant here):
+ >
+ > 1. condition is false
+ > 2. condition is true and x * y does not sign overflow
+ >
+ > We'd like to LICM the entire expression tree out of control flow in a way that it helps the well defined case (2)
+ > without introducing a fault in the well defined case (1).
+
+To be a 100% explicit, by (1) I mean a situation where:
+
+   a. condition is false
+   b. (say) x is 1 << 20, and y is 1 << 12 so "x *nsw y" does sign
+      overflow, and ((sext(x) * sext(y)) >> 32) is 1
+
+I'll also spell out what I was trying to say more explicitly, since we
+can easily sink too much time talking about subtly different things
+otherwise (has happened in the past :) ):
+
+Firstly consider this sequence of transforms:
+
+   for (...) {
+     if (condition){
+       i32 prod = x *nsw y
+       i64 prod.sext = sext prod to i64
+       i64 t = K `udiv` (-1 + (sum.prod >> 32))
+       use(t)
+     }
+   }
+
+==> (step 1) multiplication and sext can be speculated
+
+   i32 prod = x *nsw y
+   i64 prod.sext = sext prod to i64
+   for (...) {
+     if (condition){
+       i64 t = K `udiv` (-1 + (prod.sext >> 32))
+       use(t)
+     }
+   }
+
+==> (step 2) known bits analysis on sext to prove divisor is non-zero
+
+   i32 prod = x *nsw y
+   i64 prod.sext = sext prod to i64
+   i64 t = K `udiv` (-1 + (prod.sext >> 32))
+   for (...) {
+     if (condition){
+       use(t)
+     }
+   }
+
+==> (step 3) commute sext through nsw multiplicationa
+
+   ;; i32 prod = x *nsw y
+   i64 prod.sext = (sext x) *nsw (sext y)
+   i64 t = K `udiv` (-1 + (prod.sext >> 32))
+   for (...) {
+     if (condition){
+       use(t)
+     }
+   }
+
+
+Now we've managed to introduce a fault if we were in case 1 -- the
+source program was well defined but the target program divides by
+zero.
+
+This means whatever scheme / semantics / "rule book" LLVM implements
+has to outlaw at least one of the steps above.
+
+For the freeze/poison scheme that step is "step 2".  Under the
+freeze/poison scheme step 2 will be
+
+   i32 prod = x *nsw y
+   i64 prod.sext = sext prod to i64
+   for (...) {
+     if (condition){
+       i64 t = K `udiv` (-1 + (prod.sext >> 32))
+       use(t)
+     }
+   }
+
+==> (step 2) known bits analysis on sext to prove divisor is non-zero
+
+   i32 prod = x *nsw y
+   i32 prod.frozen = freeze(prod)
+   i64 prod.sext = sext prod.frozen to i64
+   i64 t = K `udiv` (-1 + (prod.sext >> 32))
+   for (...) {
+     if (condition){
+       use(t)
+     }
+   }
+
+Which would further outlaw step 3.
+
+If we go with counterfactual reasoning, then what is that step above
+that is illegal?
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] RFC: Killing undef and spreading poison
+Date: Tue, 6 Dec 2016 18:38:26 -0000
+Message-ID: <004a01d24fef$ef1c8f10$cd55ad30$@ist.utl.pt>
+
+Hi,
+
+Thanks everybody that showed up in our talk at the LLVM dev meeting and to
+those that provided feedback so far.
+The slides are already online:
+http://llvm.org/devmtg/2016-11/Slides/Lopes-LongLivePoison.pdf
+
+The main question that some people raised was whether we could have bitwise
+poison instead of value-wise poison, since that semantics seems to be more
+natural as values continue to be just a bag of bits.
+During the talk I didn't have a good answer to this question.  We've now
+studied this option more thoroughly. Apologies for the delay, but I think
+now we have a good handle on the subject.
+
+Ok, so bitwise poison is not a well-defined concept in itself; we still to
+define the semantics of the individual operations themselves. We studied two
+different options:
+
+ 1) a bit in the output is poison if flipping any set of poison bits in the
+input may yield different values for the output bit.
+For example (bitwise notation):
+ppp * 000 == 000 (since flipping any of the poison bits cannot yield a
+result other than zero)
+00p + 00p == 0pp
+ppp << 2 == p00
+icmp ugt ppp, uint_max  == p  (special case)
+
+2) (thanks to Sanjoy):  for an operation R = A op B, bit R[i] is poison if
+bit i of 'A op undef' may yield 0 and 1  (same for 'undef op B').
+This one unfortunately breaks some algebraic rewrites like: x * -1   ->   0
+- x
+
+
+I've implemented both semantics in Alive (branches: newsema2 and
+bitwise-poison2, respectively) and then we run Alive over a large set of
+optimizations to see which were ok and which became wrong.
+
+Many optimizations became wrong with either of the bitwise semantics. But
+the important ones are:
+ - We keep the problem of not being able to increase number of register uses
+in an expression.  For example, these are wrong:  x << 1  -> x + x  and  x *
+(1 + y) -> x + x*y  (FMA-like transformation). 
+ - It becomes hard to make SROA correct and keep all the shift optimizations
+we have; one of these would be wrong. For example, InstCombine does the
+following optimization:
+(%x ashr exact C1) shl C2 -> %x shl (C2-C1)
+If we assume that shift outputs zero for the bits it introduces when
+shifting, then these kind of shift optimizations are all wrong (we would
+need those bits to be poison).  On the other hand, SROA combines multiple
+values with bitwise arithmetic and therefore it requires shift to leave
+shifted bits as zero.  This is a contradiction, so we can't have both
+(unless we use a ton of freeze instructions).
+
+I think these two problems with bitwise poison semantics are a deal breaker.
+This kind of semantics opens more problems than it solves.
+BTW, besides shift transformations, 'div exact' suffer from similar
+problems. E.g., this is wrong: (%X udiv exact %Y) * %Y  ->  %X.
+
+
+So, my suggestion is to go for value-wise poison, but maybe with a few
+tweaks from what I've presented (based on the feedback we received):
+ - Have 2 load instructions: one that does a value-wise access (if any bit
+is poison in memory, the whole value becomes poison), and another version
+that freezes each bit individually (which is just syntactic sugar for a
+freeze(load <n x i1>) followed by a bitcast). The latter load is very close
+to the load instruction we have today.
+
+Adding this extra instruction has some benefits: it simplifies IR
+auto-upgrade, and frontends can move to the new instruction incrementally.
+Also, it seems that C++ codegen could use the freezing load in a few places.
+On the negative side is that the freezing load is harder to move around and
+therefore we would probably need a pass to convert these freezing-loads into
+valuewise-poison-loads whenever possible.
+
+It's true that this proposal is also increasing the abstraction level of the
+LLVM IR a little bit by explicitly saying that values are *not* a bag of
+bits. Therefore, low-level bit manipulation has to be done carefully.
+IMHO this slight change is ok, and lower-level optimization can be left to
+SDAG/MI, where it's safe to do them and it's probably where they belong.
+LLVM IR is typed, and values need to be treated as having a type in its own
+right.  This is probably more of a change in mindset rather than in the LLVM
+code itself.  At least I couldn't find anything concrete in LLVM that would
+break.
+
+I hope this convinces people that bitwise poison is not a good way to go.  I
+propose we go forward with the value-wise poison with the modification I've
+described above.
+Please let us know your thoughts and/or if you have questions.  It would be
+great to finally close all the issues related with undef and poison that we
+have today :)
+
+Thanks,
+Nuno
+
+
+-----Original Message-----
+From: Nuno Lopes
+Sent: 18 de outubro de 2016 13:07
+To: 'llvm-dev at lists.llvm.org'
+Subject: RFC: Killing undef and spreading poison
+
+Hi,
+
+Over the past few years we've been trying to kill poison somehow. There have
+been a few proposals, but they've all failed to pass the bar and/or to
+gather significant support (my own proposals included).
+We (David, Gil, John, Juneyoung, Sanjoy, Youngju, Yoonseung, and myself)
+have a new proposal to kill undef instead and replace it with poison + a new
+'freeze' instruction.  We believe this proposal simplifies things at the IR
+level, allows us to fix long-standing bugs in LLVM, and is roughly
+performance-neutral for now (and can enable further optimizations in the
+future).
+
+Sorry for the longish email.  We will give a talk about this proposal at the
+LLVM dev meeting in November, so hopefully we'll be able to discuss this
+further in person.
+
+We would appreciate any comments, feedback, suggestions, etc.  If you have
+questions let me know as well (not everything below is super detailed, so
+please ask where things are not explicit enough).
+(I've CC'ed a few people that have been involved in discussions re semantics
+of LLVM IR in the past year or so.  Apologies in advance if I forgot someone
+-- which probably I did.  I've also CC'ed some CodeGen folks, from which we
+would appreciate input on how this proposal fits within the current and the
+future pipeline)
+
+Thanks,
+Nuno
+
+
+---------------------------------------------------------
+
+
+Motivation for undef & poison
+=============================
+There were a few motivations behind the creation of undef and poison:
+ 1) There was a desire to exploit certain undefined behaviors without
+hurting optimization opportunities.  This led to the creation of weaker
+forms of undefined behavior (UB), while leaving "full" UB to operations that
+can trap the CPU, like division by zero.  Weaker UB operations include, for
+example, signed integer overflow, say 'a + b'.  If signed overflow was full
+UB, then we couldn't speculatively execute these operations without proving
+that they could not overflow, otherwise the compiler would be introducing UB
+in a perfectly fine program. E.g., the compiler couldn't hoist signed
+additions out of loops.  In weaker forms of UB, the triggering of full UB is
+delayed so that the compiler can speculatively execute these operations and
+there's only full UB if the result is somehow "consumed".
+
+ 2) Undef was created to represent uninitialized memory reads. For example,
+it's very useful in conjunction with PHI nodes:
+int a;
+if (foo)
+  a_0 = 42;
+a_1 = phi(a_0, undef)
+
+By using undef, we don't have to materialize some arbitrary constant on a
+branch where a variable is not initialized.
+
+3) And then people realized that undef wasn't enough.  For example, we'd
+also like to be able to optimize expressions like "((a + 1) >s a)" to
+"true", which isn't possible with "undef" as defined in (1), since there's
+no value for `%x` that makes `%x > INT_MAX` true.  This was important for
+loop analyses and certain InstCombine patterns, and so we needed a stronger
+version of UB which was still not full UB. And poison was born. For example,
+on 64-bit platforms, poison is very handy for widening induction variables
+to 64 bits.
+
+
+
+Problems with undef & poison
+============================
+The interactions between undef and poison are particularly complicated and
+they inhibit innocent-looking optimizations.  For example, the following is
+wrong:
+%v = select %c, %x, undef
+  =>
+%v = %x
+
+If %x is poison and %c = false, then we've just replaced undef with poison
+which is bad, since poison is stronger than undef.  So, this is an example
+of something we want to do but we can't at the moment (even if we still do
+it anyway, risking miscompilations!)
+
+
+
+Goal
+====
+Our goal was to propose minimal changes to the IR semantics such that 1) we
+could keep most of the optimizations we do today, 2) would require minimal
+code changes, 3) compilation time, run time, and memory consumption would
+stay roughly the same, and 4) we could fix all the longstanding bugs due to
+undef/poison semantics and interactions.
+We believe this proposal fulfills the goals, and can even enable future
+optimizations.
+
+
+
+Proposal
+========
+ 1) Kill undef
+ 2) Create a new poison value (representable in IR, inheriting from
+llvm::Constant)
+ 3) Create a new instruction, '%y = freeze %x', that stops propagation of
+poison.  If the input is poison, then it returns an arbitrary, but fixed,
+value. (like old undef, but each use gets the *same* value), otherwise it
+just returns its input value.
+ 4) All operations over poison return poison.
+For example:
+and %x, poison   ->  poison  ; just like before
+and 0, poison    ->  poison  ; just like before
+
+%y = freeze poison
+%z = and %y, 1  --- 000..0x   ; just like old undef
+%w = xor %y, %y                    ; 0 -- not undef: both uses of %y have
+the same value
+
+Instruction-specific semantics:
+ - br poison -> UB
+ - select poison, %a, %b -> poison   (some InstCombine patterns will need
+freeze, but they are wrong right now already!)
+ - if %c is not poison, select %c, %a, %b is poison  if %c = 1 and %a is
+poison, or %c = 0 and %b is poison  (see discussion below)
+ - bitcast between types of different bitwidth can return poison if when
+concatenating adjacent values one of these values is poison. For example:
+%x = bitcast <3 x i2>  <2, poison, 2> to <2 x i3>
+  ->
+%x = <poison, poison>
+
+%x = bitcast <6 x i2>  <2, poison, 2, 2, 2, 2> to <4 x i3>
+  ->
+%x = <poison, poison, 5, 2>
+
+
+
+Purpose of Freeze
+=================
+Poison is propagated aggressively throughout. However, there are cases where
+this breaks certain optimizations, and therefore freeze is used to
+selectively stop poison from being propagated.
+
+A use of freeze is to enable speculative execution.  For example, loop
+switching does the following transformation:
+while (C) {
+  if (C2) {
+   A
+  } else {
+   B
+  }
+}
+=>
+if (C2) {
+   while (C)
+      A
+} else {
+    while (C)
+       B
+}
+
+Here we are evaluating C2 before C.  If the original loop never executed
+then we had never evaluated C2, while now we do.  So we need to make sure
+there's no UB for branching on C2.  Freeze ensures that so we would actually
+have 'if (freeze(C2))' instead.
+Note that having branch on poison not trigger UB has its own problems.  We
+believe this is a good tradeoff.
+
+
+Another use is, for example, to implement bit-fields:
+a.x = 2
+becomes:
+%v = load %a
+%v2 = freeze %v  ; %v could be uninitialized data (poison)
+%v3 = ... bitmasking...
+store %a, %v3
+
+
+
+Performance
+===========
+We measured compile time, running time, memory consumption, and object/IR
+size of a few benchmarks (-O3 vs -O3 w/ freeze).  They should give a rough
+picture of the overhead involved.
+Benchmarks were run on 2 machines (server1 and server2), both x86_64 running
+Ubuntu 16.04.
+
+Summary:
+ - Memory consumption: there's generally a 1% increase, with the max of 8%
+in oggenc
+ - Running time on SPEC: mostly in the noise (about 1% up or down)
+ - Compile time: mostly in the noise (about 1% up or down, but usually no
+difference)
+ - LNT shows 0.5% average slowdown, but with wider swings both ways. We are
+aware of a few things that would need tweaking to recover perf like loop
+unrolling (likely because of SCEV not knowing what freeze is).
+
+You can see the raw data we have collected in the links below:
+
+Memory consumption:
+https://docs.google.com/spreadsheets/d/1ycJaMPLzh_4YV7RQmVaLR-vHzd7ZlYiV2iES
+G-lBRbk/edit#gid=0
+SPEC running time:
+https://docs.google.com/spreadsheets/d/1tAwj-Q5raI4rYD7EEg-tJd-Ex533fy9DezIV
+rbfeIns/edit#gid=0
+Compilation time:
+https://docs.google.com/spreadsheets/d/1_xj6o_ANGcR8xD5Y9rN5VjWbsJaS-GeYKzeW
+WAR9O2c/edit#gid=0
+Statistics on number of Freeze Instructions (up to 5% in total in gcc):
+https://docs.google.com/spreadsheets/d/1mbOpduooEetIR5i9Db07GHbu72a6mLUmkRIF
+1SmZ-6Q/edit#gid=0
+LNT raw data:
+https://github.com/aqjune/freezescript/tree/master/resultcsv-mailinglist/LNT
+
+Server1: Intel Core i7 CPU 870 @ 2.93GHz, 8 GBs RAM
+Server2: Intel Core i5-6600 CPU @ 3.30GHz, 8 GBs RAM
+
+
+
+Implementation
+==============
+A prototype is available at:
+ - https://github.com/snu-sf/llvm-freeze/tree/x86jmp
+ - https://github.com/snu-sf/clang-freeze
+
+This implementation includes:
+ - Make clang emit freeze for bit-field codegen
+ - Add freeze instruction to IR, plus a few instcombine patterns to simply
+freeze(freeze(x)), for example
+ - Fix a few instcombine select patterns to introduce freeze when needed
+(these were wrong with current semantics already)
+ - Add a freeze node to selection DAG and add codegen support.  For codegen,
+it uses CopyFromReg+CopyToReg to lower the freeze node, and so it assumes
+that from that point on LLVM will not propagate undef anymore (to ensure
+that 'freeze undef' always returns the same value for all uses, which is not
+what happens with 'undef' on its own). This needs further discussion.
+ - Fix loop unswitch to freeze condition
+ - Change GVN's load widening to load as vector of bits+bitcast (gvload
+branch only; this was not included in the tests above)
+
+(this implementation still uses undef value, but that should be replaced
+with poison)
+
+
+
+Deployment
+==========
+A proposal for incremental deployment of the proposed changed:
+ 1) Add freeze instruction + CodeGen support
+ 2) Change clang to start emitting freeze for bit-field reads
+ 3) Add auto-upgrade to convert undef to 'freeze poison' (undef and 'freeze
+poison' with one use are equivalent)
+ 4) Fix InstCombine, Loop unswitching, etc to use freeze
+ 5) Replace references to undef in the code with either poison or 'freeze
+poison'
+ 7) Kill undef
+ 8) Investigate any perf regressions
+ 9) Run John's LLVM IR fuzzer with Alive to find leftover bugs
+
+Regarding perf, at least PR30615 needs fixing to enable efficient load
+widening at IR level (which seems it's still undecided whether GVN will
+continue doing it or not).
+
+
+
+Discussion on select
+====================
+Select is a tricky instruction to define semantics for.  There are multiple
+views of select's purpose that are contradictory:
+ 1) Select should be equivalent to arithmetic (e.g., allow  'select %c,
+true, %x' -> 'or %c, %x' and arithmetic -> select)
+ 2) br + phi -> select should be allowed (simplifyCFG)
+ 3) Select -> br + phi should be allowed
+
+To have 1), we need to make select poison if either of its arguments is
+poison. This disallows 2), since there we need to have select being poison
+only if the dynamically-chosen value is poison.
+2) and 3) are orthogonal and do not conflict, though.
+
+3) is hard because it requires select to be stronger than branching
+(UB-wise), meaning that we would need select to be UB if the condition was
+poison. This blocks a bunch of instcombine patterns, like:
+Pre: C < 0
+%r = udiv %a, C
+  =>
+%c = icmp ult %a, C
+%r = select %c, 0, 1
+
+If %a is poison, then we would be introducing UB. Adding freeze(%c) would
+fix the problem, though.
+
+
+Since we really want to have 2) since that's simplifyCFG, we propose to make
+'select %c, %a, %b' poison if any of the following holds:
+ - %c is poison
+ - %c = true and %a is poison
+ - %c = false and %b is poison
+
+This disallows 3) and some transformations of 1). Since 3) is only performed
+in CodeGenPrepare, we can safely ignore it (no aggressive optimizations are
+run afterwards). For 1), we will have to restrict InstCombine patterns for
+the cases when we are sure a given variable is non-poisonous (which is only
+when it came from a 'freeze' instruction or it's the result of a
+non-poison-producing instruction).
+This semantics also allows arithmetic -> select, but not select ->
+arithmetic (without use of freeze).
+
+
+
+Acknowledgements
+================
+I would personally like to thank David, John, and Sanjoy for embarking on
+this trip over a year ago and spending a lot of time on this project; Gil
+and his students (Juneyoung, Yoonseung, and Youngju) for prototyping and
+testing several ideas (and fixing them!); and everybody else that has
+contributed in the form of off-line and on-line discussions.
+
+
+
+Future work
+===========
+This proposal only handles integers.  It's a good step forward, but we are
+still missing pointers and floats; we are aware of problems (err,
+possibilities for improvement) there.  We will work on these next. They are
+orthogonal problems, so what we are proposing today won't require further
+changes (hopefully).
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] Killing undef and spreading poison
+Date: Wed, 7 Dec 2016 23:27:31 -0000
+Message-ID: <4BACF7F771EB4F6B8D3CD1C00C54C67C@PC07655>
+
+>>  1) a bit in the output is poison if flipping any set of poison bits
+>>  in the
+>> input may yield different values for the output bit.
+>
+> This is the definition I'd expect.
+>
+>> For example (bitwise notation):
+>> ppp * 000 == 000 (since flipping any of the poison bits cannot yield
+>> a
+>> result other than zero)
+>> 00p + 00p == 0pp
+>> ppp << 2 == p00
+>> icmp ugt ppp, uint_max  == p  (special case)
+>>
+>> 2) (thanks to Sanjoy):  for an operation R = A op B, bit R[i] is
+>> poison if
+>> bit i of 'A op undef' may yield 0 and 1  (same for 'undef op B').
+>> This one unfortunately breaks some algebraic rewrites like: x * -1
+>>   ->   0
+>> - x
+>>
+>>
+>> I've implemented both semantics in Alive (branches: newsema2 and
+>> bitwise-poison2, respectively) and then we run Alive over a large set
+>> of
+>> optimizations to see which were ok and which became wrong.
+>>
+>> Many optimizations became wrong with either of the bitwise semantics.
+>
+> To be clear, "wrong" here means that the value resulting from the 
+> transformation might have more poison bits for some inputs than the 
+> original value, correct?
+
+The vast majority of the examples were of that case, yes.  But we also have 
+a few cases where the transformed expression computes a different value (I 
+don't have a record of these handy, sorry).
+
+
+>> So, my suggestion is to go for value-wise poison, but maybe with a
+>> few
+>> tweaks from what I've presented (based on the feedback we received):
+>>  - Have 2 load instructions: one that does a value-wise access (if
+>>  any bit
+>> is poison in memory, the whole value becomes poison), and another
+>> version
+>> that freezes each bit individually (which is just syntactic sugar for
+>> a
+>> freeze(load <n x i1>) followed by a bitcast). The latter load is very
+>> close
+>> to the load instruction we have today.
+>>
+>> Adding this extra instruction has some benefits: it simplifies IR
+>> auto-upgrade, and frontends can move to the new instruction
+>> incrementally.
+>> Also, it seems that C++ codegen could use the freezing load in a few
+>> places.
+>
+> Can we be specific on what "few places" we're talking about? I assume this 
+> means at least:
+>
+>  1. Accesses to bit fields (or other places where Clang generates loads 
+> larger than the underlying data type)
+>  2. memcpy-like operations
+>  3. Accesses though character pointers? (because character pointers can be 
+> used to access data of any type)
+
+1. Bit fields definitely. Sometimes clang needs to widen loads because of 
+the ABI, but these can probably be changed to vector loads instead.
+2. Clang introduces memcpys to copy objects (which may have uninitialized 
+padding). My suggestion (contrary to my previous opinion) is to make memcpy 
+a bit-wise copy to simplify things.
+3. For char ptrs, not sure that's needed. You would be loading an i8, which 
+is the type you are asking for, so it doesn't seem necessary.
+4. I'm not a clang expert by any means, but I briefly spoke with Richard 
+Smith during the dev meeting and he told me that there are some cases 
+involving initialization of unions in C++ that may also need this freezing 
+load. I don't know the exact details.
+
+
+>> On the negative side is that the freezing load is harder to move
+>> around and
+>
+> Why exactly are these harder to move around?
+
+Because they have an implicit freeze, which is also non-trivial to move. 
+For example, these freezing loads cannot easily be sank into loops, like:
+%v = load %p
+while (...) { use(%v) }
+  =>
+while (...) { %v = load %p; use(%v) }
+
+The load inside the loop may return a different value for each 
+uninitialized/poison bit in each loop iteration, while in the original code 
+all iterations would see the same value for %v.
+
+So this load should be reserved for the cases when it's actually needed 
+only.  For example, in clang, all loads from the program itself should use 
+the value-wise-poison-load, not this one.
+This load is similar as if we were to make undef yield the same value for 
+all uses. Since our load today returns undef for uninitialized memory, the 
+current load would become pretty much equivalent to the load we are 
+proposing.
+(we already established that having undef is not a good idea; this is just 
+an analogy that will hopefully give some intuition and help understanding 
+the concept of this new load)
+
+Nuno
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Nuno Lopes via llvm-dev)
+Subject: [llvm-dev] Killing undef and spreading poison
+Date: Thu, 8 Dec 2016 22:16:04 -0000
+Message-ID: <03EBC7D0E599426A8EF2EFFA1F7F68C0@PC07655>
+
+>> >> I've implemented both semantics in Alive (branches: newsema2 and
+>> >> bitwise-poison2, respectively) and then we run Alive over a large
+>> >> set
+>> >> of
+>> >> optimizations to see which were ok and which became wrong.
+>> >>
+>> >> Many optimizations became wrong with either of the bitwise
+>> >> semantics.
+>> >
+>> > To be clear, "wrong" here means that the value resulting from the
+>> > transformation might have more poison bits for some inputs than the
+>> > original value, correct?
+>>
+>> The vast majority of the examples were of that case, yes.  But we
+>> also have
+>> a few cases where the transformed expression computes a different
+>> value (I
+>> don't have a record of these handy, sorry).
+>
+> Those are just bugs, right?
+
+Well, increasing the number of poison bits would also be considered a bug.
+I guess the main issue is that some InstCombine transformations that we 
+consider correct today are not under the bitwise poison semantics.  Some of 
+these transformations start producing wrong values because poison is not 
+propagating enough for us to be able to discard the inputs that trigger 
+different output values as "uninteresting".  Bitwise poison semantics has 
+too many opportunities to lose poison (e.g., shifting out poison bits, no 
+carry in arithmetic instructions, and/or with zero/one bits, etc).
+
+
+>> >> Adding this extra instruction has some benefits: it simplifies IR
+>> >> auto-upgrade, and frontends can move to the new instruction
+>> >> incrementally.
+>> >> Also, it seems that C++ codegen could use the freezing load in a
+>> >> few
+>> >> places.
+>> >
+>> > Can we be specific on what "few places" we're talking about? I
+>> > assume this
+>> > means at least:
+>> >
+>> >  1. Accesses to bit fields (or other places where Clang generates
+>> >  loads
+>> > larger than the underlying data type)
+>> >  2. memcpy-like operations
+>> >  3. Accesses though character pointers? (because character pointers
+>> >  can be
+>> > used to access data of any type)
+>>
+>> 1. Bit fields definitely. Sometimes clang needs to widen loads
+>> because of
+>> the ABI, but these can probably be changed to vector loads instead.
+>> 2. Clang introduces memcpys to copy objects (which may have
+>> uninitialized
+>> padding). My suggestion (contrary to my previous opinion) is to make
+>> memcpy
+>> a bit-wise copy to simplify things.
+>
+> And then how exactly do we turn small memcpys into "regular" loads/stores?
+
+Bit vector load/stores (i.e., <n x i1>).  I was really happy to see that the 
+codegen of i1 vectors has gotten some attention recently btw!
+
+Nuno

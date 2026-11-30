@@ -1,0 +1,4133 @@
+---
+title: Strong GC References and LLVM Optimization
+topic: Compilers
+author: 5 participants
+origin: llvm-dev
+---
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 24 Jun 2016 00:22:39 -0700
+Message-ID: <CAMiUf7dmgW3NygQqhOr4xUTKyTrzx=Zoe+Wafuz85QftWj16Jw@mail.gmail.com>
+
+This is a proposal to add strong GC reference types to LLVM.
+
+We have some local (downstream) patches that are needed to prevent
+LLVM's optimizer from making transforms that are problematic in the
+presence of a precise relocating GC.  Adding a notion of a strong GC
+reference to LLVM will let us upstream these patches in a principled
+manner, and will act as a measure to avoid new problematic transforms.
+
+The word "strong" here is used as opposed to the weaker pointers that
+LLVM currently has which can be converted to and from integers without
+repercussions (i.e. inttoptr and ptrtoint are nop-like non-sideeffecting
+instructions).
+
+Let me emphasize first that this email is intended to *start* a
+conversation; and all of the points made here are open for discussion
+and debate.  This proposal is informed by only _our_ GC and runtime
+and other runtimes may have different requirements.
+
+# Preamble & "Problem Statement"
+
+A quick introduction to some GC basics: a precise relocating garbage
+collector needs co-operation from the code generator / compiler to be
+able to scan and relocate objects pointed to from frame local state
+like CPU registers and stack slots.  Specifically, it needs a list of
+the locations of all the GC references present in a stack frame; and
+at "safepoints" it stops "mutator" threads (via some mechanism not
+pertinent here), traverses all of the stack frames and uses the
+aforementioned list to scan and potentially rewrite those references
+to point to the new locations for the same objects.  In addition, some
+garbage collectors need read and write barriers -- these are small
+bits of code that run when reading and writing GC references (distinct
+from memory reordering barriers).  For more details on GC specific
+stuff, I suggest referring to http://www.memorymanagement.org/ and our
+2014 LLVM-Dev talk http://llvm.org/devmtg/2014-10/#talk4.
+
+Getting LLVM ToT working with a precise relocating GC involves taking
+the following steps:
+
+    Note: GCREF is the type representing a pointer that the GC needs
+      to know about and potentially relocate.  Currently it is `<Ty>
+      addrspace(1)*`.
+
+ 1. Generate IR, and represent GC pointer SSA values as values of type
+    GCREF.
+ 2. Run opt -O3.
+ 3. Run RewriteStatepointForGC.  It rewrites IR values of type GCREF
+    to "normal" pointers that the backend can lower (note -- we don't
+    physically rewrite the llvm::Types to keep things simple and fast).  It
+    does this by making all of the the data flow required to express
+    relocation semantics explicit in the IR.
+ 4. Rewrite loads and stores of GCREF type to execute load and store
+    barriers (logically can be part of (3)).
+ 5. Lower into machine code.
+
+For this discussion let's treat the internals of (3), (4) and (5) as
+black boxes, and center our discussion on what properties we require
+of the IR after step (2) so that step (3), (4) and (5) can do their
+job.  However, if you think the overall design can be simplified by
+changing (3), (4) or (5), please feel free to point that out. :)
+
+After (2) and before (3), we want to have the following invariant:
+
+'''
+Given any location "L" in the CFG of a function, let the set of all
+values of type GCREF whose defs dominate "L" be "G":
+
+  A. "G" is a superset of the references that need to be reported to
+     the GC if we put a safepoint at "L".  References need to be
+     reported to the GC if the GC may want to scan through them or
+     rewrite them to point to the new locations of the objects they
+     used to point to.
+
+  B. Everything in "G" is a valid GC reference.  This directly implies
+     that all values of type GCREF hold a valid GC reference (since
+     "L" could be the location immediately following the def).
+'''
+
+Few important things to note about "valid GC reference":
+
+ 1. There is no fixed notion of a valid GC reference.  What
+    constitutes a valid GC reference can change at arbitrary points in
+    time.
+
+ 2. There may not be a runtime bitwise predicate that can reliably
+    distinguish a "valid" GC reference from an invalid one.  The
+    validity of a GC reference is a function of its provenance as well
+    as its bitwise content.
+
+ 3. (Related to the previous point) Arbitrary GEPs off of "valid GC
+    references" are also "valid GC references".  This includes out of
+    bounds GEPs (whose bitwise representation can have any value, for
+    all practical intents and purposes).
+
+
+[Aside: We could phrase the invariant in terms of fixed safepoint
+ locations, but I think focusing on this (stronger) invariant actually
+ makes the problem simpler (and no harder).]
+
+The invariant is somewhat vague and relies on white-box knowledge of
+the GC to define what values "need to be reported to the GC" (this
+will become clearer as we see some examples); and the "problem
+statement" is to come up with a precise set of rules governing the
+GCREF type so that the invariants we need fall out.  Today we enforce
+the invariants downstream by `#if 0` ing out code that breaks it.
+However that's fragile; and more importantly, it does not help other
+people interested in precise GC and LLVM.
+
+
+
+# Examples of Bad Transforms
+
+Let's look at some some examples of bad transforms that are legal
+today (in upstream LLVM) with GCREF == "addrspace(1)*".  Right now
+we'll justify their "badness" by invoking ad-hoc GC specific rules on
+a case by case basis:
+
+## Integer -> GCREF Conversion
+
+(%value is unused)
+
+%value = load i64, i64* %ptr
+== Transformed to ==>
+%value = load GCREF, GCREF* (bitcast %ptr)
+
+This is a problem since we've introduced a value of type GCREF that
+may not be a valid GC reference at runtime.  If the compiler can prove
+that %value is actually a valid GC reference then this transform is
+valid, but typically it won't be able to except in cases like "%value
+is provably 0" in which case it is better to just fold the load away.
+
+%value = load i64, i64* %ptr
+== Transformed to ==>
+%value = load i64, i64* %ptr
+%value_gc = inttoptr %value to GCREF  (%value_gc unused)
+
+is invalid for the same reason.
+
+
+## GCREF -> Integer conversion
+
+Converting a GCREF to an integer is fine if the integer is unused.
+However, cases like these are problematic:
+
+%v0 = load GCREF, GCREF* %ptr_0
+%v1 = load GCREF, GCREF* %ptr_1
+%cmp = icmp eq %v0, %v1
+== Transformed to ==>
+%v0 = load i64, i64* %ptr_0
+%v1 = load i64, i64* %ptr_1
+%cmp = icmp eq %v0, %v1
+
+Since in the second version if "L" is, say, between %v0 and %v1, "G"
+would not include "v0" which contains a GC reference that the GC may
+want to scan or relocate[0].
+
+For similar reasons
+
+%v0 = load GCREF, GCREF* %ptr_0
+%v1 = load GCREF, GCREF* %ptr_0
+%cmp = icmp eq %v0, %v1
+== Transformed to ==>
+%v0 = load GCREF, GCREF* %ptr_0
+%v0.i = ptrtoint %v0
+%v1 = load GCREF, GCREF* %ptr_0
+%v1.i = ptrtoint %v1
+%cmp = icmp eq %v0.i, %v1.i
+
+is also invalid.
+
+## Round tripping GCREF's through Integers
+
+The following transform is invalid:
+
+%v0 = load GCREF, GCREF* %loc0
+store GCREF %v0, GCREF* %loc1
+== Transformed to ==>
+%v0 = load i64, i64* (bitcast %loc0)
+store i64 %v0, i64* (bitcast %loc1)
+
+because if "L" in the second version is between the load and the
+store, "G" will not include `%v0` even though we need to report it to
+the GC (otherwise we could propagate a stale bitwise representation of
+the GC reference we loaded in `%v0`).
+
+## Bad types due to hoisting loads out of control flow
+
+This is bad
+
+if (is_reference) {
+  %val = load GCREF, GCREF* %ptr
+}
+== Transformed to ==>
+%val = load GCREF, GCREF* %ptr
+if (is_reference) {
+}
+
+unless the compiler can prove that %val is a GC reference at its new
+location.  Downstream we model the Java type system in LLVM IR to try
+to prove that %val is a GC reference in its new location, but for
+starters we will have to be conservative upstream.
+
+
+
+# Proposed Solution:
+
+We introduce a "new" LLVM type.  I will still refer to it as GCREF
+here, but it may actually still be "<ty> addrspace(k)*" where k is
+specially noted in the datalayout.
+
+Semantics:
+
+ 1. GCREF represents an equivalence class of values (equivalence
+    relation being "points to a fixed semantic object").  The bitwise
+    representation fluctuates constantly outside the compiler's
+    control (the dual of `undef`), but may have invariants (in
+    particular, we'd like to be able to specify alignment, nonnull
+    etc.).  At any given point in time all GCREF instances pointing to
+    the same object have the same bitwise representation (we need this
+    to make `icmp eq` is well-defined).
+
+ 2. GCREF instances can only contain a valid gc reference (otherwise
+    they can't meaningfully "fluctuate" among the various possible
+    bitwise representations of a reference).
+
+ 3. Converting GCREF to integers is fine in general, but you'll get an
+    arbitrary "snapshot" of the bitwise value that will generally not
+    be meaningful (unless you are colluding with the GC in
+    implementation defined ways).
+
+ 4. Converting integers to GCREF is allowed only if source integer is
+    a bitwise representation of a valid GC reference that is not an
+    out of bounds derived reference.  However, this is difficult for
+    the compiler to infer since it typically will have no fundamental
+    knowledge of what bitwise representation can be a valid GC
+    reference.
+
+ 5. Operations that use a GCREF-typed value are "atomic" in using the
+    bitwise representation, i.e., loading from a GCREF typed value
+    does not "internally" convert the GCREF to a normal
+    integer-pointer and then use the integer-pointer, since that would
+    mean there is a window in which the integer-pointer can become
+    stale[1].
+
+ 6. A GCREF stored to a location in the heap continues to fluctuate,
+    and keeps itself in sync with the right bitwise representation.
+    In a way, there isn't a large distinction between the GC and the
+    heap -- the heap is part of (or managed by) the GC.
+
+I think (6) is the most controversial of the semantics above, but it
+isn't very different from how `undef` stored to the heap remains
+`undef` (i.e. a non-deterministic N-bit value) and a later load can
+recover `undef` instead of getting a normal N-bit value.
+
+
+## How do we fare with the examples?
+
+Let's take a look some of the examples, and see how the semantics
+specified above help us:
+
+### Demoting loads / stores from GCREF to integers is invalid (case 1):
+
+%v0 = load GCREF, GCREF* %ptr_0
+%v1 = load GCREF, GCREF* %ptr_1
+%cmp = icmp eq %v0, %v1
+==>
+%v0 = load i64, i64* %ptr_0
+%v1 = load i64, i64* %ptr_1
+%cmp = icmp eq %v0, %v1
+
+Invalid because the initial IR is comparing two GC fluctuating
+references, while the the transformed IR will compare their bitwise
+snapshot taken at an arbitrary point in time.
+
+
+### Demoting loads / stores from GCREF to integers is invalid (case 2):
+
+%v0 = load GCREF, GCREF* %loc0
+store GCREF %v0, GCREF* %loc1
+==>
+%v0 = load i64, i64* (bitcast %loc0)
+store i64 %v0, i64* (bitcast %loc1)
+
+Invalid because there are two semantic differences between the initial
+and final IR:
+
+ 1. In the initial IR we store a fluctuating and up-to-date GCREF,
+    whereas in the final IR we store a potentially stale bitwise
+    snapshot of the value.
+ 2. In the initial IR, after the store *%loc1 has a fluctuating GC
+    reference, while in the final IR *%loc1 only has a once-valid
+    snapshot of a GC reference (that will no longer fluctuate).
+
+
+### Basic store forwarding is valid:
+
+store  GCREF %v0, GCREF* %loc0
+%v1 = load GCREF, GCREF* %loc0
+==>
+store GCREF %v0, GCREF* %loc0
+%v1 = %v0
+
+The store forwarding is valid since we stored a GCREF that
+semantically points to object O (say), and loaded back a GCREF
+pointing to the same object O.
+
+
+### Hoisting inttoptr is (generally) invalid:
+
+  if (<condition>) {
+    %val_gc = ptrtoint %val to GCREF
+  }
+==>
+  %val_gc = ptrtoint %val to GCREF
+  if (<condition>) {}
+
+is invalid since we do not know that `%val` is a valid bitwise
+representation of a GCREF at the point in time we do the `ptrtoint`
+(i.e. <<condition>> could be controlling whether `%val` is a valid
+bitwise representation of a GCREF).
+
+In theory this isn't different from loads, divisions or any other
+potentially trapping operation, but I think a lot of LLVM directly
+encodes the fact that `CastInst` s are obviously speculatable, so
+maybe Integer -> GCREF casts should be outlawed at the type system
+level, and be done via an intrinsic?
+
+
+### Store forwarding between integers and GCREFs is valid
+
+store i64 %val, i64* %loc
+%val = load GCREF, GCREF* (bitcast %loc)
+==>
+store i64 %val, i64* %loc
+%val = inttoptr %val to GCREF
+
+is valid.
+
+Both the initial and the final program assume that %val is a valid
+bitwise representation of a GC reference.
+
+(Note: it may not be valid to speculate the inttoptr instruction above
+control flow).
+
+### Load forwarding between integers and GCREFs is invalid
+
+%val_i = load i64, i64* %loc
+%val_p = load GCREF, GCREF* (bitcast %loc)
+==>
+%val_i = load i64, i64* %loc
+%val_p = inttoptr %val_i to GCREF
+
+is invalid if *%loc contains a GC reference.  Given the model that we
+have, the first program loads some bitwise representation of
+fluctuating a GC reference, and then loads the same GC reference as a
+GCREF; whereas the second program tries to convert a potentially stale
+bitwise representation of a GC reference into a fluctuating GCREF
+(which is not allowed).
+
+## Implementation Issues & Impact to LLVM
+
+This is a proposed path forward to implementing GCREF in LLVM.  The
+caveat mentioned at the start of the email (everything is open for
+discussion) especially applies here.
+
+### Changes to IR to represent GCREF
+
+We change `datalayout` to denote pointers of a specific address space
+as GCREFs.  We add verifier rules forbidding `inttoptr` conversion of
+integers into GCREFs and add an intrinsic (that can be control
+dependent) that converts integers to GCREFs.
+
+### Changes to the optimizer
+
+We change the optimizer to
+
+ - Not speculate loads of GCREF type
+ - Not change uses of GCREF types to uses of non-GCREF types
+
+Locally we already have changes fixing most of the places that'd need
+to be fixed for the above to hold.
+
+### Lowering
+
+We do not teach LLC about GCREF's at all (in fact, we can change it to
+assert that the datalayout does not contain a `gc` directive).  We
+make the RewriteStatepointForGC pass rewrite the IR to make
+relocations explicit (so that no more GCREF-like semantics are
+necessary) and remove the GC directive from the Module's datalayout.
+
+
+Thoughts?
+
+-- Sanjoy
+
+
+Footnotes:
+
+[0]:
+To see why this is bad assume to begin with %ptr_0 and %ptr_1 both
+contain a GC reference pointing to object X, currently at address
+0x500.
+
+Now the following happens
+
+%v0 = load i64, i64* %ptr_0
+%v0 is 0x500
+<< safepoint >> GC moves X to 0x600, and update *%ptr_1
+%v1 = load i64, i64* %ptr_1
+%v1 = 0x600
+%cmp = icmp eq %v0, %v1
+%cmp = false, when it should be true
+
+If %v0 was "reported to the GC" in <<safepoint>> then it would have
+been updated in place to 0x600, and %cmp would evaluate to true, as
+expected.
+
+
+[1]:
+In reality, this is handled by _not_ putting safepoints in problematic
+locations.  For instance, if lowering a CompareAndSwap in some weird
+architecture would involve doing:
+
+  // CAS(From, To, Location)
+  Location ^= << Constant >>
+
+  // The GC cannot parse the state at this location "L", since we've
+  // done some arbitrary arithmetic on Location.
+
+  ... Do some magic with Location, To, From
+
+then we _cannot_ put a safepoint at location "L".
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 11 Jul 2016 21:46:06 +0000
+Message-ID: <CAGCO0KjN1T0ZL8BnTCvBOuWWMzUn-61uunP-AVYer1t1gN72DQ@mail.gmail.com>
+
+My high-level comment is that I'm not really sure we need a new type here.
+I'm curious whether we can make non-zero-address-space pointers have the
+semantics you need in a conservative model.
+
+The reason I say this is that the requirements you have here actually are
+very similar to what I would expect other users of custom address spaces to
+want. While they (and you probably) would have domain *specific*
+optimizations you would like to perform, the generic optimizer needs to
+keep its hands off to avoid breaking invariants. Specifically looking at
+your examples:
+
+On Fri, Jun 24, 2016 at 12:23 AM Sanjoy Das via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> # Examples of Bad Transforms
+>
+> ## Integer -> GCREF Conversion
+>
+> (%value is unused)
+>
+> %value = load i64, i64* %ptr
+> == Transformed to ==>
+> %value = load GCREF, GCREF* (bitcast %ptr)
+>
+
+I think this should definitely be invalid for non-zero address spaces.
+Getting a non-zero address space out-of-thin-air is nuts (provided its not
+a CSE-based transform that proves equivalence as you indicate in your more
+detailed writeup).
+
+
+> %value = load i64, i64* %ptr
+> == Transformed to ==>
+> %value = load i64, i64* %ptr
+> %value_gc = inttoptr %value to GCREF  (%value_gc unused)
+>
+
+And here as well. We shouldn't (IMO) be adding out-of-thin-air address
+spaces, and definitely not inttoptr operations on them!!!
+
+
+> ## GCREF -> Integer conversion
+>
+
+I thought non-zero address spaces already made this flat out impossible?
+THis is really not OK for many users of address spaces...
+
+
+> ## Round tripping GCREF's through Integers
+>
+
+Same as above. Many non-zero address spaces don't have integer
+representations that are meaningful I thought? This doesn't seem an
+unreasonable requirement to me honestly...
+
+
+> ## Bad types due to hoisting loads out of control flow
+>
+> This is bad
+>
+> if (is_reference) {
+>   %val = load GCREF, GCREF* %ptr
+> }
+> == Transformed to ==>
+> %val = load GCREF, GCREF* %ptr
+> if (is_reference) {
+> }
+>
+> unless the compiler can prove that %val is a GC reference at its new
+> location.  Downstream we model the Java type system in LLVM IR to try
+> to prove that %val is a GC reference in its new location, but for
+> starters we will have to be conservative upstream.
+>
+
+I think this is the interesting thing. It is essentially saying that loads
+of a non-zero address space pointer are control dependent which I don't
+think is necessarily true with our current definitions of address spaces,
+but I think this might be a very reasonable desire.
+
+If anything, we might want something in the datalayout that identifies
+whether particular address spaces can be speculatively loaded from. This is
+not terribly dissimilar from the memory scopes proposal which essentially
+wants to provide some encoding of basic transformations to non-zero address
+spaces that are allowed while keeping everything else conservative by
+default.
+
+Personally, I'd be happy to make the default even more conservative to
+address the GC use case and add a mechanism to opt out of that for GPUs and
+other users that want very generic transforms to continue applying.
+
+
+So I'm curious whether this seems reasonable to you (and others). To
+summarize: make address spaces sufficiently conservative by default to
+satisfy the requirements for GC pointers, and add "opt-in" mechanisms for
+generic transforms that existing users of non-zero address spaces actually
+desire.
+
+Alternatively, I'm interested in any examples that more firmly illustrate
+the reasons why address spaces are fundamentally the wrong *model* for GC
+pointers.
+
+-Chandler
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 11 Jul 2016 16:26:45 -0700
+Message-ID: <57842B35.7060305@playingwithpointers.com>
+
+Hi Eli,
+
+Eli Friedman wrote:
+ >
+ > I'm not really convinced that the GCREF type is really necessary...
+ > consider an alternate model:
+ >
+ > 1. A GCREF is never loaded into a register; it's either on the heap, or
+ > in an alloca.
+ > 2. Add an intrinsic gcref.copy which copies a gcref between two allocas.
+ > 3. Add intrinsics gcref.load_gcref(GCREF*, GCREF*, offset) and
+ > gcref.store_gcref(GCREF*, GCREF*, offset, value) which load and store a
+ > gcref through a gcref.
+ > 4. Add intrinsics gcref.load_value(GCREF*, offset) and
+ > gcref.store_value(GCREF*, offset, value) which load and store normal
+ > values a gcref.
+ > 5. The statepoint lowering pass gets rid of the allocas.
+
+This is similar to what we used to call "early safepoint insertion",
+but ...
+
+ >
+ > Keeping GCREFs exclusively in memory means the LLVM optimizer will
+ > handle them conservatively, but correctly.
+ >
+ > I guess the problem with this is precisely that the LLVM optimizer will
+ > handle them conservatively...
+
+... yup.  We _want_ LLVM to optimize well.
+
+ > but on the flip side, I think you're going
+ > to end up chasing down weird problems forever if a "load" from an alloca
+ > has side-effects.
+
+I need to carefully think through this before committing to it, but I
+think we're generally okay with completely disallowing allocas of
+GCREF type (like we do for token types today).  If we could do that
+is your concern addressed?
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 11 Jul 2016 16:56:48 -0700
+Message-ID: <57843240.6010007@playingwithpointers.com>
+
+Hi Chandler,
+
+Chandler Carruth wrote:
+ > I think everything but this last weird aspect we already get from
+ > address spaces.
+ >
+ > I misread the proposal originally and didn't understand that the problem
+ > was loading from an alloca *holding* the GC pointer, and thus it was a
+ > normal and boring load that somehow has to have side-effects.
+ >
+ > I fundamentally think that we can't do that. I can see several ways to
+ > make the result work without that.
+ >
+ > - Teach the statepoint rewriting to handle hoisted loads in some way
+ > (haven't thought too much about how feasible this is)
+
+I think that is impossible in general, given LLVM's IR.  If we start
+with:
+
+// IR_1
+for (;;) {
+   if (condition) {
+     use(this->field);  // static type of(&(this->field)) == GCREF*
+   }
+}
+
+and LICM it to:
+
+// IR_2
+GCREF val = this->field
+for (;;) {
+   if (condition) {
+     use(val);
+   }
+}
+
+then when rewriting it is incorrect to go from IR_2 to IR_1, assuming
+that IR_2 is all we see, since in IR_2 use sees a single unique value
+for every iteration whereas in IR_1 it may see different values in
+different iterations.
+
+ > - Tell LLVM that the load has this weird control dependence with some
+ > mechanism (make it a special gc load intrinsic, or a volatile load, 
+or ....)
+
+A gc_load intrinsic is not a reasonable idea actually, but I think it
+will be worse in the long run.
+
+To start off, we'd need to at least add gc_load to gc_load and store
+to gc_load forwarding (the former for control equivalent gc_loads).
+We have a set of analyses locally (downstream) that can infer Java
+types, which can be used to justify hoisting gc_loads as well (by
+proving that the gc_load will result in a GC reference in the new
+location) that we'd like to eventually upstream.  Once all the dust
+settles, I think we'll end up with too many cases of:
+
+   if (auto *LI = dyn_cast<LoadInst>(V)) { process LI }
+   if (auto *II = dyn_cast<IntrinsicInst>(V))
+     if (II->getIntrinsicID() == gc_load) {
+       prrocess II; // almost duplicate of process LI
+     }
+
+whereas a GCREF type (however it is represented, either as <ty>
+addrspace(k)* or a new type) will let us fold most of the interesting
+logic into the safety checks we already do for load instructions.
+
+Slightly unrelated to the above, but here is another example (apart
+from the LICM example above) of why doing "repair" in the rewrite pass
+is difficult, after letting the optimizer run its course:
+
+If we have:
+
+   if (always_false) {
+     GCREF val = this->field;
+     use(val);
+   }
+   safepoint();
+   if (always_false) {
+     GCREF val = this->field;
+     use(val);
+   }
+   clobber_this_field();
+
+and we hoist and CSE this to:
+
+   GCREF val = this->field;
+   if (always_false) {
+     use(val);
+   }
+   safepoint();
+   clobber_this_field();
+   if (always_false) {
+     use(val);
+   }
+
+then we have "val" live over the safepoint(), but there is no
+guarantee that "val" actually contains a GC reference.  Moreover, we
+can't sink the load into the two blocks that use it, since we've
+clobber_this_field() in a way that precludes that.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Andrew Trick via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 11 Jul 2016 19:46:20 -0700
+Message-ID: <A7DC437F-33C8-4909-A12A-46931748FA34@apple.com>
+
+Sanjoy,
+
+This looks very close to my understanding of the statepoint design trajectory when you first introduced it. It’s great that you followed through and took the time to formalize the IR semantics. It’s been a couple years since I’ve thought about it so I may ask some obtuse questions.
+
+I think he subject line is wrong though! Did you actually say what a “strong GC reference is”? I think you mean "precise GC reference", since weak references have the same requirements for being tracked at statepoints.
+
+> On Jun 24, 2016, at 12:22 AM, Sanjoy Das <sanjoy at playingwithpointers.com> wrote:
+> 
+> Getting LLVM ToT working with a precise relocating GC involves taking
+> the following steps:
+> 
+>    Note: GCREF is the type representing a pointer that the GC needs
+>      to know about and potentially relocate.  Currently it is `<Ty>
+>      addrspace(1)*`.
+> 
+> 1. Generate IR, and represent GC pointer SSA values as values of type
+>    GCREF.
+> 2. Run opt -O3.
+> 3. Run RewriteStatepointForGC.  It rewrites IR values of type GCREF
+>    to "normal" pointers that the backend can lower (note -- we don't
+>    physically rewrite the llvm::Types to keep things simple and fast).  It
+>    does this by making all of the the data flow required to express
+>    relocation semantics explicit in the IR.
+> 4. Rewrite loads and stores of GCREF type to execute load and store
+>    barriers (logically can be part of (3)).
+> 5. Lower into machine code.
+> 
+> For this discussion let's treat the internals of (3), (4) and (5) as
+> black boxes, and center our discussion on what properties we require
+> of the IR after step (2) so that step (3), (4) and (5) can do their
+> job.  However, if you think the overall design can be simplified by
+> changing (3), (4) or (5), please feel free to point that out. :)
+
+Great.
+
+> After (2) and before (3), we want to have the following invariant:
+> 
+> '''
+> Given any location "L" in the CFG of a function, let the set of all
+> values of type GCREF whose defs dominate "L" be "G":
+> 
+>  A. "G" is a superset of the references that need to be reported to
+>     the GC if we put a safepoint at "L".  References need to be
+>     reported to the GC if the GC may want to scan through them or
+>     rewrite them to point to the new locations of the objects they
+>     used to point to.
+> 
+>  B. Everything in "G" is a valid GC reference.  This directly implies
+>     that all values of type GCREF hold a valid GC reference (since
+>     "L" could be the location immediately following the def).
+> ‘''
+
+Makes sense. The frontend may want to control the lifetime of references, but that can be done with some CFG constructs.
+
+> Few important things to note about "valid GC reference":
+> 
+> 1. There is no fixed notion of a valid GC reference.  What
+>    constitutes a valid GC reference can change at arbitrary points in
+>    time.
+> 
+> 2. There may not be a runtime bitwise predicate that can reliably
+>    distinguish a "valid" GC reference from an invalid one.  The
+>    validity of a GC reference is a function of its provenance as well
+>    as its bitwise content.
+
+I’m not sure what’s being said here, but a GC reference is valid when you load it and remains valid as long as the compiler feels like keeping it valid. That decision will be made in step #3, statepoint rewriting.
+
+> 3. (Related to the previous point) Arbitrary GEPs off of "valid GC
+>    references" are also "valid GC references".  This includes out of
+>    bounds GEPs (whose bitwise representation can have any value, for
+>    all practical intents and purposes).
+
+Fair enough, and important to point out.
+
+> [Aside: We could phrase the invariant in terms of fixed safepoint
+> locations, but I think focusing on this (stronger) invariant actually
+> makes the problem simpler (and no harder).]
+> 
+> The invariant is somewhat vague and relies on white-box knowledge of
+> the GC to define what values "need to be reported to the GC" (this
+> will become clearer as we see some examples); and the "problem
+> statement" is to come up with a precise set of rules governing the
+> GCREF type so that the invariants we need fall out.  Today we enforce
+> the invariants downstream by `#if 0` ing out code that breaks it.
+> However that's fragile; and more importantly, it does not help other
+> people interested in precise GC and LLVM.
+
+Good motivation for getting this proposal in langref,
+
+> # Examples of Bad Transforms
+> 
+> Let's look at some some examples of bad transforms that are legal
+> today (in upstream LLVM) with GCREF == "addrspace(1)*".  Right now
+> we'll justify their "badness" by invoking ad-hoc GC specific rules on
+> a case by case basis:
+
+I know non-zero address space has “target semantics", but I have no idea what that means to the optimizer today. Is there some class of IR level optimization that is prohibited at address space > 0?
+
+> ## Integer -> GCREF Conversion
+> 
+> (%value is unused)
+> 
+> %value = load i64, i64* %ptr
+> == Transformed to ==>
+> %value = load GCREF, GCREF* (bitcast %ptr)
+> 
+> This is a problem since we've introduced a value of type GCREF that
+> may not be a valid GC reference at runtime.  If the compiler can prove
+> that %value is actually a valid GC reference then this transform is
+> valid, but typically it won't be able to except in cases like "%value
+> is provably 0" in which case it is better to just fold the load away.
+> 
+> %value = load i64, i64* %ptr
+> == Transformed to ==>
+> %value = load i64, i64* %ptr
+> %value_gc = inttoptr %value to GCREF  (%value_gc unused)
+> 
+> is invalid for the same reason.
+
+Ok. I know some passes may think it’s fine to “pass values through memory" and bitcast the source and dest. Are there specific passes in-tree that you’ve seen do this? Are they just passing values through alloca? We shouldn’t need to worry about general heap access doing this. Is there any other reason a pass would load an address as i64?
+
+> ## GCREF -> Integer conversion
+> 
+> Converting a GCREF to an integer is fine if the integer is unused.
+> However, cases like these are problematic:
+> 
+> %v0 = load GCREF, GCREF* %ptr_0
+> %v1 = load GCREF, GCREF* %ptr_1
+> %cmp = icmp eq %v0, %v1
+> == Transformed to ==>
+> %v0 = load i64, i64* %ptr_0
+> %v1 = load i64, i64* %ptr_1
+> %cmp = icmp eq %v0, %v1
+> 
+> Since in the second version if "L" is, say, between %v0 and %v1, "G"
+> would not include "v0" which contains a GC reference that the GC may
+> want to scan or relocate[0].
+> 
+> For similar reasons
+> 
+> %v0 = load GCREF, GCREF* %ptr_0
+> %v1 = load GCREF, GCREF* %ptr_0
+> %cmp = icmp eq %v0, %v1
+> == Transformed to ==>
+> %v0 = load GCREF, GCREF* %ptr_0
+> %v0.i = ptrtoint %v0
+> %v1 = load GCREF, GCREF* %ptr_0
+> %v1.i = ptrtoint %v1
+> %cmp = icmp eq %v0.i, %v1.i
+> 
+> is also invalid.
+
+Converting any GCREF to an integer is BAD, period. A single benign use could float below a safepoint. Imagine if you expanded card marks early before step #3!
+
+Again, is this real or hypothetical? Who is doing this and why?
+
+> ## Round tripping GCREF's through Integers
+> 
+> The following transform is invalid:
+> 
+> %v0 = load GCREF, GCREF* %loc0
+> store GCREF %v0, GCREF* %loc1
+> == Transformed to ==>
+> %v0 = load i64, i64* (bitcast %loc0)
+> store i64 %v0, i64* (bitcast %loc1)
+> 
+> because if "L" in the second version is between the load and the
+> store, "G" will not include `%v0` even though we need to report it to
+> the GC (otherwise we could propagate a stale bitwise representation of
+> the GC reference we loaded in `%v0`).
+
+Just like the last two cases, converting a GCREF to an integer is bad.
+
+Real or hypothetical?
+
+> ## Bad types due to hoisting loads out of control flow
+> 
+> This is bad
+> 
+> if (is_reference) {
+>  %val = load GCREF, GCREF* %ptr
+> }
+> == Transformed to ==>
+> %val = load GCREF, GCREF* %ptr
+> if (is_reference) {
+> }
+> 
+> unless the compiler can prove that %val is a GC reference at its new
+> location.  Downstream we model the Java type system in LLVM IR to try
+> to prove that %val is a GC reference in its new location, but for
+> starters we will have to be conservative upstream.
+
+This is really abstract. Why would the load be hoisted if %ptr is not dereferenceable? Why would it be dereferenceable if GCRef is not valid?
+
+I think this has to do with type checks. You could have a valid object, but the GCRef field may only be valid under some type check.
+
+It is definitely important to speculate these loads, but I agree that it needs to be done with special logic that understands GCRef. 
+In particular, you can speculate one such load, but never a dependent load. You could solve the dominance problem by introducing some garbage value on the ‘else’ path. But then your simple invariants don’t hold. This is optimization is probably best done contained in step #3, rewriting.
+
+Alternatively, you somehow make the dereferenceable attribute apply to individual fields. Hasn't some sort of “assume dereferenceable” intrinsic been proposed? You would still left with the problem that you want to speculate past one level of type check.
+
+> # Proposed Solution:
+> 
+> We introduce a "new" LLVM type.  I will still refer to it as GCREF
+> here, but it may actually still be "<ty> addrspace(k)*" where k is
+> specially noted in the datalayout.
+
+Sounds good to make this target-configurable.
+
+> Semantics:
+> 
+> 1. GCREF represents an equivalence class of values (equivalence
+>    relation being "points to a fixed semantic object").  The bitwise
+>    representation fluctuates constantly outside the compiler's
+>    control (the dual of `undef`), but may have invariants (in
+>    particular, we'd like to be able to specify alignment, nonnull
+>    etc.).  At any given point in time all GCREF instances pointing to
+>    the same object have the same bitwise representation (we need this
+>    to make `icmp eq` is well-defined).
+
+OK.
+
+> 
+> 2. GCREF instances can only contain a valid gc reference (otherwise
+>    they can't meaningfully "fluctuate" among the various possible
+>    bitwise representations of a reference).
+
+Lost me.
+
+> 3. Converting GCREF to integers is fine in general, but you'll get an
+>    arbitrary "snapshot" of the bitwise value that will generally not
+>    be meaningful (unless you are colluding with the GC in
+>    implementation defined ways).
+
+I see what you’re getting at but don’t like the wording. Converting GCRef to integers is not “fine”. It’s not even meaningful. It just isn’t undefined behavior at the point of conversion.
+
+> 4. Converting integers to GCREF is allowed only if source integer is
+>    a bitwise representation of a valid GC reference that is not an
+>    out of bounds derived reference.  However, this is difficult for
+>    the compiler to infer since it typically will have no fundamental
+>    knowledge of what bitwise representation can be a valid GC
+>    reference.
+
+I don’t know about this. It seems like the integer’s lifetime could be extended across a safepoint.
+
+> 5. Operations that use a GCREF-typed value are "atomic" in using the
+>    bitwise representation, i.e., loading from a GCREF typed value
+>    does not "internally" convert the GCREF to a normal
+>    integer-pointer and then use the integer-pointer, since that would
+>    mean there is a window in which the integer-pointer can become
+>    stale[1].
+
+Yes, of course. It’s a good general rule for the optimizer. I wish any pass that violates atomic reads/writes of pointers had a good reason and some general way to disable it.
+
+> 6. A GCREF stored to a location in the heap continues to fluctuate,
+>    and keeps itself in sync with the right bitwise representation.
+>    In a way, there isn't a large distinction between the GC and the
+>    heap -- the heap is part of (or managed by) the GC.
+> 
+> I think (6) is the most controversial of the semantics above, but it
+> isn't very different from how `undef` stored to the heap remains
+> `undef` (i.e. a non-deterministic N-bit value) and a later load can
+> recover `undef` instead of getting a normal N-bit value.
+
+I think I know what you mean.
+
+> ## How do we fare with the examples?
+> 
+> Let's take a look some of the examples, and see how the semantics
+> specified above help us:
+
+Is case #0, Integer -> GCREF Conversion, missing or covered below?
+
+> ### Demoting loads / stores from GCREF to integers is invalid (case 1):
+> 
+> %v0 = load GCREF, GCREF* %ptr_0
+> %v1 = load GCREF, GCREF* %ptr_1
+> %cmp = icmp eq %v0, %v1
+> ==>
+> %v0 = load i64, i64* %ptr_0
+> %v1 = load i64, i64* %ptr_1
+> %cmp = icmp eq %v0, %v1
+> 
+> Invalid because the initial IR is comparing two GC fluctuating
+> references, while the the transformed IR will compare their bitwise
+> snapshot taken at an arbitrary point in time.
+
+This seems unnecessary to reason about since any use of a GCRef’s bits is not meaningful at any point in the program later than its immediate use.
+
+> ### Demoting loads / stores from GCREF to integers is invalid (case 2):
+> 
+> %v0 = load GCREF, GCREF* %loc0
+> store GCREF %v0, GCREF* %loc1
+> ==>
+> %v0 = load i64, i64* (bitcast %loc0)
+> store i64 %v0, i64* (bitcast %loc1)
+> 
+> Invalid because there are two semantic differences between the initial
+> and final IR:
+> 
+> 1. In the initial IR we store a fluctuating and up-to-date GCREF,
+>    whereas in the final IR we store a potentially stale bitwise
+>    snapshot of the value.
+> 2. In the initial IR, after the store *%loc1 has a fluctuating GC
+>    reference, while in the final IR *%loc1 only has a once-valid
+>    snapshot of a GC reference (that will no longer fluctuate).
+
+This is interesting to discuss, but still just falls under the GCRef cannot be converted to and used as an integer rule.
+
+> ### Basic store forwarding is valid:
+> 
+> store  GCREF %v0, GCREF* %loc0
+> %v1 = load GCREF, GCREF* %loc0
+> ==>
+> store GCREF %v0, GCREF* %loc0
+> %v1 = %v0
+> 
+> The store forwarding is valid since we stored a GCREF that
+> semantically points to object O (say), and loaded back a GCREF
+> pointing to the same object O.
+
+Good.
+
+> ### Hoisting inttoptr is (generally) invalid:
+> 
+>  if (<condition>) {
+>    %val_gc = ptrtoint %val to GCREF
+>  }
+> ==>
+>  %val_gc = ptrtoint %val to GCREF
+>  if (<condition>) {}
+> 
+> is invalid since we do not know that `%val` is a valid bitwise
+> representation of a GCREF at the point in time we do the `ptrtoint`
+> (i.e. <<condition>> could be controlling whether `%val` is a valid
+> bitwise representation of a GCREF).
+> 
+> In theory this isn't different from loads, divisions or any other
+> potentially trapping operation, but I think a lot of LLVM directly
+> encodes the fact that `CastInst` s are obviously speculatable, so
+> maybe Integer -> GCREF casts should be outlawed at the type system
+> level, and be done via an intrinsic?
+
+Is this supposed to be 'inttoptr’? I don’t see how this can work at all, since the integer’s lifetime can extend beyond a safepoint. Do you really need to support constant GCRefs? Cliff Click said it was a bad decision.
+
+> ### Store forwarding between integers and GCREFs is valid
+> 
+> store i64 %val, i64* %loc
+> %val = load GCREF, GCREF* (bitcast %loc)
+> ==>
+> store i64 %val, i64* %loc
+> %val = inttoptr %val to GCREF
+> 
+> is valid.
+> 
+> Both the initial and the final program assume that %val is a valid
+> bitwise representation of a GC reference.
+> 
+> (Note: it may not be valid to speculate the inttoptr instruction above
+> control flow).
+
+Why do you need this? As in the previous case, it doesn’t seem like a sound representation.
+
+> ### Load forwarding between integers and GCREFs is invalid
+> 
+> %val_i = load i64, i64* %loc
+> %val_p = load GCREF, GCREF* (bitcast %loc)
+> ==>
+> %val_i = load i64, i64* %loc
+> %val_p = inttoptr %val_i to GCREF
+> 
+> is invalid if *%loc contains a GC reference.  Given the model that we
+> have, the first program loads some bitwise representation of
+> fluctuating a GC reference, and then loads the same GC reference as a
+> GCREF; whereas the second program tries to convert a potentially stale
+> bitwise representation of a GC reference into a fluctuating GCREF
+> (which is not allowed).
+
+I think the original code is unspecified, maybe undefined at the point of %val_i’s use.
+
+> ## Implementation Issues & Impact to LLVM
+> 
+> This is a proposed path forward to implementing GCREF in LLVM.  The
+> caveat mentioned at the start of the email (everything is open for
+> discussion) especially applies here.
+> 
+> ### Changes to IR to represent GCREF
+> 
+> We change `datalayout` to denote pointers of a specific address space
+> as GCREFs.  We add verifier rules forbidding `inttoptr` conversion of
+> integers into GCREFs and add an intrinsic (that can be control
+> dependent) that converts integers to GCREFs.
+
+Sounds good to me. If you really need Int->GCRef conversion, then it seems like it needs to be an intrinsic with side effects, contrary to many of your examples. Or are you thinking that this intrinsic is only generated after lowering GCRef stores in step #4?
+
+What about store barriers? Do they need an intrinsic or just `ptrtoint %gcref to i64`?
+
+This is probably covered somewhere else, but what are the semantics of your statepoints with regard to reading/writing memory?
+
+> ### Changes to the optimizer
+> 
+> We change the optimizer to
+> 
+> - Not speculate loads of GCREF type
+> - Not change uses of GCREF types to uses of non-GCREF types
+> 
+> Locally we already have changes fixing most of the places that'd need
+> to be fixed for the above to hold.
+
+You may be answering this elsewhere in the thread, but are we sure the GC load shouldn’t be an intrinsic?
+
+> ### Lowering
+> 
+> We do not teach LLC about GCREF's at all (in fact, we can change it to
+> assert that the datalayout does not contain a `gc` directive).  We
+> make the RewriteStatepointForGC pass rewrite the IR to make
+> relocations explicit (so that no more GCREF-like semantics are
+> necessary) and remove the GC directive from the Module's datalayout.
+
+Ok. Is datalayout normally supposed to be used to convey IR lowering semantics? Or should it be immutable per target?
+
+During statepoint lowering, I guess the IR does not change in any locally recognizable way. Pointer types are all still addresspace(1) right? Changing the datalayout to change the meaning of those types makes sense to me if it’s ok with everyone else.
+
+> Thoughts?
+> 
+> -- Sanjoy
+> 
+> 
+> Footnotes:
+> 
+> [0]:
+> To see why this is bad assume to begin with %ptr_0 and %ptr_1 both
+> contain a GC reference pointing to object X, currently at address
+> 0x500.
+> 
+> Now the following happens
+> 
+> %v0 = load i64, i64* %ptr_0
+> %v0 is 0x500
+> << safepoint >> GC moves X to 0x600, and update *%ptr_1
+> %v1 = load i64, i64* %ptr_1
+> %v1 = 0x600
+> %cmp = icmp eq %v0, %v1
+> %cmp = false, when it should be true
+> 
+> If %v0 was "reported to the GC" in <<safepoint>> then it would have
+> been updated in place to 0x600, and %cmp would evaluate to true, as
+> expected.
+> 
+> 
+> [1]:
+> In reality, this is handled by _not_ putting safepoints in problematic
+> locations.  For instance, if lowering a CompareAndSwap in some weird
+> architecture would involve doing:
+> 
+>  // CAS(From, To, Location)
+>  Location ^= << Constant >>
+> 
+>  // The GC cannot parse the state at this location "L", since we've
+>  // done some arbitrary arithmetic on Location.
+> 
+>  ... Do some magic with Location, To, From
+> 
+> then we _cannot_ put a safepoint at location "L”.
+
+I honestly don’t know what this footnote means at the LLVM IR level. I don’t think GCRef’s should exist as integer-types values prior to statepoint lowering, or you would have to convince me of why it’s necessary and safe.
+
+-Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Andrew Trick via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Tue, 12 Jul 2016 15:29:37 -0700
+Message-ID: <DB8800FB-32A7-45A4-BFC8-10C479DB538C@apple.com>
+
+> On Jul 11, 2016, at 11:21 PM, Sanjoy Das <sanjoy at playingwithpointers.com> wrote:
+> 
+> 
+> InstCombine today will transform
+> 
+>  %v = load i32*, i32** %ptr0
+>  store i32* %v, i32** %ptr1
+> 
+> into
+> 
+>  %1 = bitcast i32** %ptr0 to i64*
+>  %v1 = load i64, i64* %1, align 8
+>  %2 = bitcast i32** %ptr1 to i64*
+>  store i64 %v1, i64* %2, align 8
+
+I don’t remember why this is important. I often don't know with InstCombine whether something is needed to expose IR optimization or an ISEL pattern (which should really be somehow denoted and only run in a later pass).
+
+> >
+> >> ## GCREF ->  Integer conversion
+> >>
+> >> Converting a GCREF to an integer is fine if the integer is unused.
+> >> However, cases like these are problematic:
+> >>
+> >> %v0 = load GCREF, GCREF* %ptr_0
+> >> %v1 = load GCREF, GCREF* %ptr_1
+> >> %cmp = icmp eq %v0, %v1
+> >> == Transformed to ==>
+> >> %v0 = load i64, i64* %ptr_0
+> >> %v1 = load i64, i64* %ptr_1
+> >> %cmp = icmp eq %v0, %v1
+> >>
+> >> Since in the second version if "L" is, say, between %v0 and %v1, "G"
+> >> would not include "v0" which contains a GC reference that the GC may
+> >> want to scan or relocate[0].
+> >>
+> >> For similar reasons
+> >>
+> >> %v0 = load GCREF, GCREF* %ptr_0
+> >> %v1 = load GCREF, GCREF* %ptr_0
+> >> %cmp = icmp eq %v0, %v1
+> >> == Transformed to ==>
+> >> %v0 = load GCREF, GCREF* %ptr_0
+> >> %v0.i = ptrtoint %v0
+> >> %v1 = load GCREF, GCREF* %ptr_0
+> >> %v1.i = ptrtoint %v1
+> >> %cmp = icmp eq %v0.i, %v1.i
+> >>
+> >> is also invalid.
+> >
+> > Converting any GCREF to an integer is BAD, period. A single benign use could float below a safepoint. Imagine if you expanded card marks early before step #3!
+> 
+> Here I'm trying to constrain the optimizer -- if the frontend wants to
+> insert ptrtoints and knows what it is doing (because it has GC
+> specific knowledge), then that should be fine.
+
+Sure, if the frontend has some way to guarantee that statepoint insertion can’t happen between ptrtoint and its uses. But IR passes should never generate a ptrtoint from a GCRref, regardless of how it is used. You want very simple rules for pass writers that are also verifiable. If the frontend wants to use ptrtoint on a GCRef it could use an instrinsic for that purpose that is exempt from the GCRef verifier.
+
+> >> ## Bad types due to hoisting loads out of control flow
+> >>
+> >> This is bad
+> >>
+> >> if (is_reference) {
+> >>   %val = load GCREF, GCREF* %ptr
+> >> }
+> >> == Transformed to ==>
+> >> %val = load GCREF, GCREF* %ptr
+> >> if (is_reference) {
+> >> }
+> >>
+> >> unless the compiler can prove that %val is a GC reference at its new
+> >> location.  Downstream we model the Java type system in LLVM IR to try
+> >> to prove that %val is a GC reference in its new location, but for
+> >> starters we will have to be conservative upstream.
+> >
+> > This is really abstract. Why would the load be hoisted if %ptr is not dereferenceable? Why would it be dereferenceable if GCRef is not valid?
+> >
+> > I think this has to do with type checks. You could have a valid object, but the GCRef field may only be valid under some type check.
+> 
+> Yes, in practice the "is_reference" check will be a type check.  You
+> can end up with this from Java code that looks like:
+> 
+> class A {
+>  long longField;  // Offset 16, say
+> }
+> 
+> class B {
+>  Object objField;  // Offset 16 also
+> }
+> 
+> void f(A a) {
+>  Object o = a;
+> 
+>  // Since a is of type A, we know that it is dereferenceable up to
+>  // 16+8 == 24 bytes, but it does not mean that we can speculate
+>  // the load of objField.
+> 
+>  // This is kind of silly as written, but this does happen after
+>  // inlining.
+> 
+>  if (o instanceof B) {
+>    // This is dead code, and we will often DCE it away, but we're
+>    // not allowed to rely on that happening (before hoisting) for
+>    // correctness.
+>    Object obj = ((B) o).objField;
+>    print(obj.hashCode());
+>  }
+> }
+> 
+> > It is definitely important to speculate these loads, but I agree that it needs to be done with special logic that understands GCRef.
+> 
+> > In particular, you can speculate one such load, but never a dependent load.
+> 
+> We can't typically speculate dependent loads, but that's because we
+> can't (typically) prove dependent loads as loading from non-null
+> locations.  E.g. in
+> 
+> class A {
+>  Object o;
+> }
+> 
+> class B {
+>  A a;
+>  void g() {
+>    if (cond) {
+>      this.a.o.hashCode();
+>    }
+>  }
+> }
+> 
+> We could speculate the load of .o if this.a could be proved to be
+> non-null.
+> 
+> > You could solve the dominance problem by introducing some garbage value on the ‘else’ path. But then your simple invariants don’t hold.
+> 
+> Not sure what you mean by "simple invariants don’t hold", but in the
+> example above "void f(A a) {", putting junk on the else path does not
+> help.
+
+For that to work, you would have to know where potential statepoints might be, which is why it breaks the invariant that GCRefs are always valid, and why I proposed only doing this within the safepoint insertion pass.
+
+> > This is optimization is probably best done contained in step #3, rewriting.
+> 
+> I don't think that's a good idea -- we'll have to replicate LICM
+> inside RewriteStatepointsForGC, for instance, when we really want it
+> to run early.  Without LICM of gc references we can't get rid of range
+> checks in simple loops like
+> 
+>  for (int i = 0; i < this.a.length; i++)
+>    this.a[i] = 0;
+
+LICM isn’t speculation, unless its looking at the dereferenceable attribute and the loop has conditions.
+
+I thought your proposed solution was to *never* speculate loads of GCRefs, which is strictly worse than what I’m suggesting.
+
+> > Alternatively, you somehow make the dereferenceable attribute apply to individual fields. Hasn't some sort of “assume dereferenceable” intrinsic been proposed? You would still left with the problem that you want to speculate past one level of type check.
+> 
+> That's not sufficient for the "void f(A a) {" example -- the field at
+> offset 16 is dereferenceable for "a", but it can't be loaded as a
+> GCREF.
+
+I think there is an important design question here, because I’ve also heard grumbling about LLVM’s lack of condition dependence tracking outside of the GCRef context.
+
++CC Daniel Berlin
+
+If you can come up with an IR design for tracking your GCRef load depedencies (usually on specific null and type checks), then that could solve some of the other difficult problems that others are wrestling with (sorry I don’t have a pointer to the discussions). This probably means inserting some cast-to-dereferenceable instruction on the address generation def-use chain.
+
+Otherwise, you have to either impose some subtle rules on IR optimization passes, or make all GCRef loads intrinsics, which is also a maintenance burden.
+
+> >> # Proposed Solution:
+> >>
+> >> We introduce a "new" LLVM type.  I will still refer to it as GCREF
+> >> here, but it may actually still be "<ty>  addrspace(k)*" where k is
+> >> specially noted in the datalayout.
+> >
+> > Sounds good to make this target-configurable.
+> >
+> >> Semantics:
+> >>
+> >> 1. GCREF represents an equivalence class of values (equivalence
+> >>     relation being "points to a fixed semantic object").  The bitwise
+> >>     representation fluctuates constantly outside the compiler's
+> >>     control (the dual of `undef`), but may have invariants (in
+> >>     particular, we'd like to be able to specify alignment, nonnull
+> >>     etc.).  At any given point in time all GCREF instances pointing to
+> >>     the same object have the same bitwise representation (we need this
+> >>     to make `icmp eq` is well-defined).
+> >
+> > OK.
+> >
+> >> 2. GCREF instances can only contain a valid gc reference (otherwise
+> >>     they can't meaningfully "fluctuate" among the various possible
+> >>     bitwise representations of a reference).
+> >
+> > Lost me.
+> 
+> The "runtime" comes in and modifies values of type GCREF to contain
+> different bitwise representations pointing to the same logical object.
+> It can't do this rewriting if a GCREF value contains some random
+> bitwise pattern, since that won't point to a valid object on the heap.
+
+Ok, but you also said the derived GCRef can be any bit pattern due to out-of-bounds addressing. I think there is a constraint that the offset from the GC root can be determined via a straightforward analysis.
+
+> 
+> >
+> >> 4. Converting integers to GCREF is allowed only if source integer is
+> >>     a bitwise representation of a valid GC reference that is not an
+> >>     out of bounds derived reference.  However, this is difficult for
+> >>     the compiler to infer since it typically will have no fundamental
+> >>     knowledge of what bitwise representation can be a valid GC
+> >>     reference.
+> >
+> > I don’t know about this. It seems like the integer’s lifetime could be extended across a safepoint.
+> 
+> I've explicitly not talked about safepoints at all here -- GCREF
+> values always have to hold "valid" references, and what a valid
+> reference is changes at arbitrary points in time (and at this layer
+> there are no "safepoints" denoting the only places where the
+> definition of a valid reference can change).  This means, in general,
+> you can not for sure say that an integer contains a bitwise value that
+> is a valid GC reference, and even if you have one at a certain point
+> in time that it will stay valid in the next instant.
+
+Well, it would be much much easier to understand and verify if inttoptr were simply illegal. It’s confusing because the integer is defined somewhere else, yet it needs to be a valid GCRef at the point of use and you don’t want to allow GCRefs to live in integer values.
+
+As with ptrtoint, this seems like it would be better as a separate intrinsic if some hypothetical frontend needs it.
+
+If this is allowed, doesn’t the integer need to be a GCRoot so a simple analysis can determine the offset?
+
+> 
+> >
+> >> ### Hoisting inttoptr is (generally) invalid:
+> >>
+> >>   if (<condition>) {
+> >>     %val_gc = ptrtoint %val to GCREF
+> >>   }
+> >> ==>
+> >>   %val_gc = ptrtoint %val to GCREF
+> >>   if (<condition>) {}
+> >>
+> >> is invalid since we do not know that `%val` is a valid bitwise
+> >> representation of a GCREF at the point in time we do the `ptrtoint`
+> >> (i.e.<<condition>>  could be controlling whether `%val` is a valid
+> >> bitwise representation of a GCREF).
+> >>
+> >> In theory this isn't different from loads, divisions or any other
+> >> potentially trapping operation, but I think a lot of LLVM directly
+> >> encodes the fact that `CastInst` s are obviously speculatable, so
+> >> maybe Integer ->  GCREF casts should be outlawed at the type system
+> >> level, and be done via an intrinsic?
+> >
+> 
+> > Is this supposed to be 'inttoptr’? I don’t see how this can work at all, since the integer’s lifetime can extend beyond a safepoint.
+> 
+> Do you mean the initial example?  That is fine if <condition> is
+> always false at runtime.
+
+The title of the example says “inttoptr”…
+
+> > Do you really need to support constant GCRefs? Cliff Click said it was a bad decision.
+> 
+> Typically we don't need inttoptr to GCREFs, but other runtimes might.
+> I'm happy to not support it for now.
+
+Again, this may be better served with a gcref_to_int intrinsic that cannot be hoisted.
+
+> >> ### Load forwarding between integers and GCREFs is invalid
+> >>
+> >> %val_i = load i64, i64* %loc
+> >> %val_p = load GCREF, GCREF* (bitcast %loc)
+> >> ==>
+> >> %val_i = load i64, i64* %loc
+> >> %val_p = inttoptr %val_i to GCREF
+> >>
+> >> is invalid if *%loc contains a GC reference.  Given the model that we
+> >> have, the first program loads some bitwise representation of
+> >> fluctuating a GC reference, and then loads the same GC reference as a
+> >> GCREF; whereas the second program tries to convert a potentially stale
+> >> bitwise representation of a GC reference into a fluctuating GCREF
+> >> (which is not allowed).
+> >
+> > I think the original code is unspecified, maybe undefined at the point of %val_i’s use.
+> 
+> I'd say that would depend on what use.  For instance, say we have:
+> 
+> class A {
+>  long lField;  // Offset 16
+> }
+> 
+> 
+> class B {
+>  Object oField;  // Offset 16
+> }
+> 
+> void h(B b) {
+>  Object o = b;
+>  hC = b.oField.hashCode();
+>  if (o instanceof A) {
+>    print(((A)o).lField + 20);
+>  }
+> }
+> 
+> it is reasonable to optimize "h" to:
+> 
+> void h(i8* b) {
+>  GCREF o = *(b + 16)
+>  long l  = *(b + 16)
+>  long l2 = l + 20;
+>  if (is_instance_of(b, A_class)) {
+>    print(l2)
+>  }
+> }
+> 
+> Above the use of l in "l + 20" has to be fine, and not UB.
+
+Good example.
+
+Of course, it could be just another instance of a “no inttoptr/ptrtoint” rule.
+
+> >> ## Implementation Issues&  Impact to LLVM
+> >>
+> >> This is a proposed path forward to implementing GCREF in LLVM.  The
+> >> caveat mentioned at the start of the email (everything is open for
+> >> discussion) especially applies here.
+> >>
+> >> ### Changes to IR to represent GCREF
+> >>
+> >> We change `datalayout` to denote pointers of a specific address space
+> >> as GCREFs.  We add verifier rules forbidding `inttoptr` conversion of
+> >> integers into GCREFs and add an intrinsic (that can be control
+> >> dependent) that converts integers to GCREFs.
+
+This intrinsic sounds like what I’m suggesting, except that I’m suggesting that the frontend can hypothetically generate the intrinsic if needed, and rather than prohibiting `inttoptr/ptrtoint` conversion, you outright inhibit it’s existence, which is trivial to verify.
+
+> > Sounds good to me. If you really need Int->GCRef conversion, then it seems like it needs to be an intrinsic with side effects, contrary to many of your examples.
+> 
+> Yes.  The other solution is to make `inttoptr` a side effect depending
+> on the result type, but that sounds like a bad idea.
+
+I think you want side effects on the Int->GCRef intrinsic (hoisting it is illegal, sinking it below calls is illegal), and don’t want to use inttoptr at all.
+
+> > Or are you thinking that this intrinsic is only generated after lowering GCRef stores in step #4?
+> 
+> > What about store barriers? Do they need an intrinsic or just `ptrtoint %gcref to i64`?
+> 
+> As long as stores are correctly typed (i.e. a store of GCREF type has
+> not been converted to a store of type i64, like instcombine does
+> today), I think it is sufficient to late-rewrite stores into using
+> a store barrier based on the `gc_ref_to_int` intrinsic that we'll add.
+> 
+> 
+> >> ### Changes to the optimizer
+> >>
+> >> We change the optimizer to
+> >>
+> >> - Not speculate loads of GCREF type
+> >> - Not change uses of GCREF types to uses of non-GCREF types
+> >>
+> >> Locally we already have changes fixing most of the places that'd need
+> >> to be fixed for the above to hold.
+> >
+> > You may be answering this elsewhere in the thread, but are we sure the GC load shouldn’t be an intrinsic?
+> 
+> That's what others are leaning towards.  I'm somewhat hesitant to do
+> that since it will involved changing almost every place that handles
+> LoadInst to also handle the gc_load intrinsic (and would be a bad
+> thing for the codebase long term), but I'm not 100% opposed to it if
+> that's what we need to move forward.
+
+I think this would be just another workaround for LLVM’s lack of dependence tracking on loads, which is not to say it’s wrong thing to do, but just becomes a matter of evaluating the engineering/maintenance burden.
+
+> >> ### Lowering
+> >>
+> >> We do not teach LLC about GCREF's at all (in fact, we can change it to
+> >> assert that the datalayout does not contain a `gc` directive).  We
+> >> make the RewriteStatepointForGC pass rewrite the IR to make
+> >> relocations explicit (so that no more GCREF-like semantics are
+> >> necessary) and remove the GC directive from the Module's datalayout.
+> >
+> > Ok. Is datalayout normally supposed to be used to convey IR lowering semantics? Or should it be immutable per target?
+> >
+> > During statepoint lowering, I guess the IR does not change in any locally recognizable way. Pointer types are all still addresspace(1) right? Changing the datalayout to change the meaning of those types makes sense to me if it’s ok with everyone else.
+> 
+> I see what you're getting at here -- changing the datalayout does seem
+> a little hacky.  Maybe there is an efficient way to remap types
+> (without deleting and re-creating every instruction def'ing and using
+> GCREFs)?
+
+I really don’t know that the "right thing to do" is. I supposed if no one objects to changing datalayout then it’s the simplest option.
+
+-Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Tue, 12 Jul 2016 16:42:33 -0700
+Message-ID: <57858069.2020606@playingwithpointers.com>
+
+Hi Andy,
+
+Andrew Trick wrote:
+ >
+ > I don’t remember why this is important. I often don't know with
+ > InstCombine whether something is needed to expose IR optimization or an
+ > ISEL pattern (which should really be somehow denoted and only run in a
+ > later pass).
+
+But for the purposes of this discussion, only the legality (or lack
+thereof) of the above transform matters, not whether it is profitable
+or not.
+
+ >> > Converting any GCREF to an integer is BAD, period. A single benign
+ >> use could float below a safepoint. Imagine if you expanded card marks
+ >> early before step #3!
+ >>
+ >> Here I'm trying to constrain the optimizer -- if the frontend wants to
+ >> insert ptrtoints and knows what it is doing (because it has GC
+ >> specific knowledge), then that should be fine.
+ >
+ > Sure, if the frontend has some way to guarantee that statepoint
+ > insertion can’t happen between ptrtoint and its uses. But IR passes
+ > should never generate a ptrtoint from a GCRref, regardless of how it is
+ > used.
+ > You want very simple rules for pass writers that are also
+ > verifiable.
+ > If the frontend wants to use ptrtoint on a GCRef it could
+ > use an instrinsic for that purpose that is exempt from the GCRef 
+verifier.
+
+Agree on all three counts.
+
+ >> We could speculate the load of .o if this.a could be proved to be
+ >> non-null.
+ >>
+ >> > You could solve the dominance problem by introducing some garbage
+ >> value on the ‘else’ path. But then your simple invariants don’t hold.
+ >>
+ >> Not sure what you mean by "simple invariants don’t hold", but in the
+ >> example above "void f(A a) {", putting junk on the else path does not
+ >> help.
+ >
+ > For that to work, you would have to know where potential statepoints
+ > might be, which is why it breaks the invariant that GCRefs are always
+ > valid, and why I proposed only doing this within the safepoint insertion
+ > pass.
+ >
+ >> > This is optimization is probably best done contained in step #3,
+ >> rewriting.
+ >>
+ >> I don't think that's a good idea -- we'll have to replicate LICM
+ >> inside RewriteStatepointsForGC, for instance, when we really want it
+ >> to run early. Without LICM of gc references we can't get rid of range
+ >> checks in simple loops like
+ >>
+ >> for (int i = 0; i < this.a.length; i++)
+ >> this.a[i] = 0;
+ >
+ > LICM isn’t speculation, unless its looking at the dereferenceable
+ > attribute and the loop has conditions.
+
+Yes, that was a poor example, a better example would be one with
+conditions, as you suggest:
+
+   for (int i = 0; i < this.a.length; i++)
+     if (cond)
+       this.a[i] = 0;
+
+ > I thought your proposed solution was to *never* speculate loads of
+ > GCRefs, which is strictly worse than what I’m suggesting.
+
+My proposal to never speculate loads of GCRefs is only a starting
+point.  Downstream we have analyses that use Java-specific
+knowledge to infer type information (on a best-effort basis, but this
+works fairly well in practice), and can use that to prove e.g. that a
+certain value is of type java.lang.Foo in the loop preheader, so a
+GCREF-load from offset 128 (say) can be legally issued in the loop
+preheader.
+
+ >> > Alternatively, you somehow make the dereferenceable attribute apply
+ >> to individual fields. Hasn't some sort of “assume dereferenceable”
+ >> intrinsic been proposed? You would still left with the problem that
+ >> you want to speculate past one level of type check.
+ >>
+ >> That's not sufficient for the "void f(A a) {" example -- the field at
+ >> offset 16 is dereferenceable for "a", but it can't be loaded as a
+ >> GCREF.
+ >
+ > I think there is an important design question here, because I’ve also
+ > heard grumbling about LLVM’s lack of condition dependence tracking
+ > outside of the GCRef context.
+ >
+ > +CC Daniel Berlin
+ >
+ > If you can come up with an IR design for tracking your GCRef load
+ > depedencies (usually on specific null and type checks), then that could
+
+That sounds orthogonal to this proposal -- as a starting point we need
+a simple way to mark a GCRef load as control dependent on every
+condition executed since the start of the program.  Something like
+cast-to-dereferenceable can possibly be added once we start
+upstreaming analyses that prove that a GCRef load is safe to
+speculate, but that's for better performance not correctness.
+
+Having said that, I'll keep the "explicit control dependence" idea in
+mind -- maybe there is way to find "a simple way to mark a GCRef load
+as control dependent on every condition executed since the start of
+the program" that can be generalized to remember more precise control
+dependence later.
+
+ > solve some of the other difficult problems that others are wrestling
+ > with (sorry I don’t have a pointer to the discussions). This probably
+ > means inserting some cast-to-dereferenceable instruction on the address
+ > generation def-use chain.
+ >
+ > Otherwise, you have to either impose some subtle rules on IR
+ > optimization passes, or make all GCRef loads intrinsics, which is also a
+ > maintenance burden.
+
+
+ >> The "runtime" comes in and modifies values of type GCREF to contain
+ >> different bitwise representations pointing to the same logical object.
+ >> It can't do this rewriting if a GCREF value contains some random
+ >> bitwise pattern, since that won't point to a valid object on the heap.
+ >
+ > Ok, but you also said the derived GCRef can be any bit pattern due to
+ > out-of-bounds addressing. I think there is a constraint that the offset
+ > from the GC root can be determined via a straightforward analysis.
+
+You're right -- that's missing in the specification (derived pointer
+provenance), I'll add that in in the next iteration.
+
+ >> I've explicitly not talked about safepoints at all here -- GCREF
+ >> values always have to hold "valid" references, and what a valid
+ >> reference is changes at arbitrary points in time (and at this layer
+ >> there are no "safepoints" denoting the only places where the
+ >> definition of a valid reference can change). This means, in general,
+ >> you can not for sure say that an integer contains a bitwise value that
+ >> is a valid GC reference, and even if you have one at a certain point
+ >> in time that it will stay valid in the next instant.
+ >
+ > Well, it would be much much easier to understand and verify if inttoptr
+ > were simply illegal. It’s confusing because the integer is defined
+ > somewhere else, yet it needs to be a valid GCRef at the point of use and
+ > you don’t want to allow GCRefs to live in integer values.
+ >
+ > As with ptrtoint, this seems like it would be better as a separate
+ > intrinsic if some hypothetical frontend needs it.
+
+I think this is the most straightforward path forward ^.
+
+ > If this is allowed, doesn’t the integer need to be a GCRoot so a simple
+ > analysis can determine the offset?
+
+ >> > Is this supposed to be 'inttoptr’? I don’t see how this can work at
+ >> all, since the integer’s lifetime can extend beyond a safepoint.
+ >>
+ >> Do you mean the initial example? That is fine if <condition> is
+ >> always false at runtime.
+ >
+ > The title of the example says “inttoptr”…
+
+Yes, that's just a typo in the code example; sorry.
+
+ >> > Do you really need to support constant GCRefs? Cliff Click said it
+ >> was a bad decision.
+ >>
+ >> Typically we don't need inttoptr to GCREFs, but other runtimes might.
+ >> I'm happy to not support it for now.
+ >
+ > Again, this may be better served with a gcref_to_int intrinsic that
+ > cannot be hoisted.
+
+Yes.
+
+ >>
+ >> Above the use of l in "l + 20" has to be fine, and not UB.
+ >
+ > Good example.
+ >
+ > Of course, it could be just another instance of a “no inttoptr/ptrtoint”
+ > rule.
+
+That should work.
+
+ >
+ >> >> ## Implementation Issues& Impact to LLVM
+ >> >>
+ >> >> This is a proposed path forward to implementing GCREF in LLVM. The
+ >> >> caveat mentioned at the start of the email (everything is open for
+ >> >> discussion) especially applies here.
+ >> >>
+ >> >> ### Changes to IR to represent GCREF
+ >> >>
+ >> >> We change `datalayout` to denote pointers of a specific address space
+ >> >> as GCREFs. We add verifier rules forbidding `inttoptr` conversion of
+ >> >> integers into GCREFs and add an intrinsic (that can be control
+ >> >> dependent) that converts integers to GCREFs.
+ >
+ > This intrinsic sounds like what I’m suggesting, except that I’m
+ > suggesting that the frontend can hypothetically generate the intrinsic
+ > if needed, and rather than prohibiting `inttoptr/ptrtoint` conversion,
+ > you outright inhibit it’s existence, which is trivial to verify.
+
+Sounds good.
+
+ >> > Sounds good to me. If you really need Int->GCRef conversion, then it
+ >> seems like it needs to be an intrinsic with side effects, contrary to
+ >> many of your examples.
+ >>
+ >> Yes. The other solution is to make `inttoptr` a side effect depending
+ >> on the result type, but that sounds like a bad idea.
+ >
+ > I think you want side effects on the Int->GCRef intrinsic (hoisting it
+ > is illegal, sinking it below calls is illegal), and don’t want to use
+ > inttoptr at all.
+
+Yes.
+
+[snip]
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 14 Jul 2016 16:48:23 -0700
+Message-ID: <578824C7.3000000@playingwithpointers.com>
+
+Hi all,
+
+It looks like the key controversial point is the bit about the extra
+control dependence on loads and stores[0].  Generally the consensus is
+that (please chime if you think otherwise) it is not reasonable to
+make the safety (or semantics) of a load instruction depend on the
+type it is loading.  Introducing such a thing would involve changing
+the IR semantics in a fundamental way, and therefore has a high bar
+for acceptance.
+
+Here is a summary of the alternative solutions that were proposed here
+and on IRC (thanks Chandler, Andy, Eli!):
+
+  1. Model loads and stores of GC references as intrinsic calls: add
+     llvm.gc_load, llvm.gc_store intrinsics, and optimize them as loads
+     and stores whenever appropriate and legal.
+
+  2. Introduce a flag on load and stores that either
+       a. Denotes a "gc_safety" control dependence.
+       b. Denotes a "blackbox_safety" control dependence.  In this case
+          we will probably have some optional metadata on loads and
+          stores to indicate that the control dependence is actually on
+          GC safety.
+
+     As a starting point, LLVM will conservatively not speculate such
+     loads and stores; and will leave open the potential to upstream
+     logic that will have a more precise sense of when these loads and
+     stores are safe to speculate.
+
+  3. Introduce a general way to denote control dependence on loads and
+     stores.  This can be helpful to LLVM in general, and will let us
+     basically implement a more precise version of (2).
+
+# Tradeoffs
+
+(1) is the easiest to implement initially, but I think it will be bad
+for LLVM in the long term -- every place that looks at loads and
+stores will have to now look at this additional set of intrinsics.
+This won't be terribly complex, but it will be noisy.
+
+I personally like (2) the most.  It fits in well with the current
+framework: since most (all?) load/store speculation has to do some
+sort of safety check anyway we can fold the "gc_safety" or
+"blackbox_safety" logic into those safety checks.  In practice maybe
+we can even factor this into one of the `isSimple` or
+`isUnordered` -like checks.
+
+(3) is probably the cleanest solution, but I'm worried about its scope
+-- given that this will be large investment, I'm worried I'll spin my
+wheels on this for a long time and ultimately realize that it isn't
+really the right fix.
+
+Thoughts?
+-- Sanjoy
+
+
+[0]: I may have (incorrectly) mentioned otherwise on IRC, but we need
+to model safety properties of stores as well, to avoid transforms
+like:
+
+   %x = malloc()  ;; known thread local
+   if (cond_0) {
+     store GCREF %val to %x
+   }
+   if (cond_1) {
+     store i64 %val to %x
+   }
+
+to
+
+   %x = malloc()  ;; known thread local
+   if (cond_0 || cond_1) {
+     store GCREF %val to %x  ;; This "speculative" store is bad
+     if (cond_1) {
+       store i64 %val to %x
+     }
+   }
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 14 Jul 2016 20:21:07 -0700
+Message-ID: <578856A3.6010103@playingwithpointers.com>
+
+Hi Chandler,
+
+Chandler Carruth wrote:
+ > On Thu, Jul 14, 2016 at 4:48 PM Sanjoy Das via llvm-dev
+ > <llvm-dev at lists.llvm.org > wrote:
+ >
+ >     Hi all,
+ >
+ >     It looks like the key controversial point is the bit about the extra
+ >     control dependence on loads and stores[0].  Generally the 
+consensus is
+ >     that (please chime if you think otherwise) it is not reasonable to
+ >     make the safety (or semantics) of a load instruction depend on the
+ >     type it is loading.  Introducing such a thing would involve changing
+ >     the IR semantics in a fundamental way, and therefore has a high bar
+ >     for acceptance.
+ >
+ >     Here is a summary of the alternative solutions that were proposed 
+here
+ >     and on IRC (thanks Chandler, Andy, Eli!):
+ >
+ >
+ > Thanks for writing up the summary, sorry I didn't summarize #2 for you
+ > as I had promised. ;]
+
+No problem; thanks for your help on IRC. :)
+
+ >        2. Introduce a flag on load and stores that either
+ >             a. Denotes a "gc_safety" control dependence.
+ >             b. Denotes a "blackbox_safety" control dependence.  In 
+this case
+ >                we will probably have some optional metadata on loads and
+ >                stores to indicate that the control dependence is 
+actually on
+ >                GC safety.
+ >
+ >
+ > Suggested name for 2b: "unsafe" or "predicated". Essentially, that the
+
+SGTM.
+
+ > load is not generally safe to do even if the *memory* is generally safe
+ > to load from because of some external effect.
+
+Yes, that's exactly my intent.
+
+ >           As a starting point, LLVM will conservatively not speculate 
+such
+ >           loads and stores; and will leave open the potential to upstream
+ >           logic that will have a more precise sense of when these 
+loads and
+ >           stores are safe to speculate.
+ >
+ >        3. Introduce a general way to denote control dependence on 
+loads and
+ >           stores.  This can be helpful to LLVM in general, and will 
+let us
+ >           basically implement a more precise version of (2).
+ >
+ >
+ > I actually think there is a pretty clean incremental path from 2a to 3
+
+Reading the rest of what you wrote, it looks like you meant "from 2b
+to 3"?
+
+ > here. We can start with just the basic "there is something control
+ > dependent about this" and use metadata to experiment with communicating
+ > it to the optimizer. If we come up with something really general and
+ > precise, we can fold it into the blanket thing, but until then we don't
+ > scope creep or put something into the IR.
+
+SGTM.
+
+ > One thing you didn't mention is that this requires a matching function
+ > attribute too so that we can distinguish between a call site that reads
+ > memory and a call site that reads memory in a way that is potentially
+ > unsafe.
+
+Yes, thanks for bringing this up.
+
+One interesting possibility is to not make this function attribute
+specific to memory at all.  Then we can use it to communicate "this
+function may have undefined behavior", and fearlessly hoist "readnone
+nounwind" functions that are not also "unsafe".
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Daniel Berlin via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 11:24:37 -0700
+Message-ID: <CAF4BwTXVASu_eLrP6CaMXrVO4qngSELqzsE51zgseQy3K1yurw@mail.gmail.com>
+
+On Thu, Jul 14, 2016 at 4:48 PM, Sanjoy Das <sanjoy at playingwithpointers.com>
+wrote:
+
+> Hi all,
+>
+> It looks like the key controversial point is the bit about the extra
+> control dependence on loads and stores[0].  Generally the consensus is
+> that (please chime if you think otherwise) it is not reasonable to
+> make the safety (or semantics) of a load instruction depend on the
+> type it is loading.  Introducing such a thing would involve changing
+> the IR semantics in a fundamental way, and therefore has a high bar
+> for acceptance.
+>
+> Here is a summary of the alternative solutions that were proposed here
+> and on IRC (thanks Chandler, Andy, Eli!):
+>
+>  1. Model loads and stores of GC references as intrinsic calls: add
+>     llvm.gc_load, llvm.gc_store intrinsics, and optimize them as loads
+>     and stores whenever appropriate and legal.
+>
+>  2. Introduce a flag on load and stores that either
+>       a. Denotes a "gc_safety" control dependence.
+>       b. Denotes a "blackbox_safety" control dependence.  In this case
+>          we will probably have some optional metadata on loads and
+>          stores to indicate that the control dependence is actually on
+>          GC safety.
+>
+>     As a starting point, LLVM will conservatively not speculate such
+>     loads and stores; and will leave open the potential to upstream
+>     logic that will have a more precise sense of when these loads and
+>     stores are safe to speculate.
+>
+
+I think you need to define what you mean by control dependence here.  If
+you mean speculation, you should say speculation :)
+As you describe below, it is not enough to simply not speculate them. You
+also are saying you don't want to change the conditions on which they
+execute.
+That is very different from speculation.
+
+
+>  3. Introduce a general way to denote control dependence on loads and
+>     stores.  This can be helpful to LLVM in general, and will let us
+>     basically implement a more precise version of (2).
+>
+
+
+>
+>
+> [0]: I may have (incorrectly) mentioned otherwise on IRC, but we need
+> to model safety properties of stores as well, to avoid transforms
+> like:
+>
+>   %x = malloc()  ;; known thread local
+>   if (cond_0) {
+>     store GCREF %val to %x
+>   }
+>   if (cond_1) {
+>     store i64 %val to %x
+>   }
+>
+> to
+>
+>   %x = malloc()  ;; known thread local
+>   if (cond_0 || cond_1) {
+>     store GCREF %val to %x  ;; This "speculative" store is bad
+>     if (cond_1) {
+>       store i64 %val to %x
+>     }
+>   }
+>
+
+
+FWIW: This raises one of the same issues we have now with may-throw, which
+is that, if all you have is a flag on the instruction, now you have to look
+at every instruction in every block to know whether a *CFG* transform is
+correct.
+
+That means any pass that wants to just touch the CFG can't do so without
+also looking at the instruction stream.  It will also make a bunch of
+things currently O(N), O(N^2) (see the sets of patches fixing may-throw
+places, and extrapolate to more places).
+
+This is theoretically fixable in each pass by taking a single pass over the
+instruction stream and marking which blocks have these instructions, etc,
+and then using that info.
+
+But we shouldn't have to do that in each pass,  especially if they just
+want to make CFG manipulations.
+
+The TL;DR  I would really like to see this also made a BB level flag that
+says whether the block contains instructions with unknown control
+dependences (or really, 1 bb level flag for each attribute you introduce) .
+ I don't think this is terribly difficult, and at the very least, will keep
+us from having to look at every instruction in the block in the common case
+that there is nothing in the block to worry about ;)
+
+Also note that these CFG transforms will also now need post-dominance info
+in a bunch of cases to sanely determine if they are changing the control
+dependence structure.
+
+
+
+Let me ask another question:
+
+Given
+
+  %x = malloc()  ;; known thread local
+  if (cond_0) {
+    store GCREF %val to %x
+  }
+  if (cond_1) {
+    store i64 %val to %x
+  }
+Assume i can prove cond0 and cond1 the same.
+
+
+I change this to:
+  %x = malloc()  ;; known thread local
+  if (cond_0) {
+    store i64 %val to %x
+    store GCREF %val to %x
+  }
+
+Is this okay to happen?
+Note that i did not actually change the control dependence of it by the
+normal definition of control dependence.
+
+But you can end up "hoisting" or "sinking" instructions by moving every
+other instruction :)
+
+Is that okay, or are they really barriers as well (like may throw), in
+which case, they probably need some real representation in control flow if
+you want to make most algorithms O(N) (you can get away with the bb level
+flags if you are willing to make some algorithms N^2 in cases where these
+things exist).
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 12:21:09 -0700
+Message-ID: <578937A5.2090808@playingwithpointers.com>
+
+Hi Daniel,
+
+Daniel Berlin wrote:
+ >          As a starting point, LLVM will conservatively not speculate such
+ >          loads and stores; and will leave open the potential to upstream
+ >          logic that will have a more precise sense of when these 
+loads and
+ >          stores are safe to speculate.
+ >
+ >
+ > I think you need to define what you mean by control dependence here.  If
+ > you mean speculation, you should say speculation :)
+
+Apologies for being non-specific -- this is really just "don't
+speculate".
+
+ > As you describe below, it is not enough to simply not speculate them.
+
+I'm not sure where I said that?
+
+ > You also are saying you don't want to change the conditions on which
+ > they execute.
+ > That is very different from speculation.
+
+If I implied that somehow then I (or the example) was wrong. :)
+
+We can't speculate these instructions (without special knowledge of
+the GC and the Java type system), and that's it.
+
+ > FWIW: This raises one of the same issues we have now with may-throw,
+ > which is that, if all you have is a flag on the instruction, now you
+ > have to look at every instruction in every block to know whether a *CFG*
+ > transform is correct.
+ >
+ > That means any pass that wants to just touch the CFG can't do so without
+ > also looking at the instruction stream.  It will also make a bunch of
+ > things currently O(N), O(N^2) (see the sets of patches fixing may-throw
+ > places, and extrapolate to more places).
+
+As I said, I'm only proposing a "don't speculate" flag, so this does
+not (?) apply.
+
+However, I didn't quite understand your point about may-throw -- how
+is may-throw different from a generic side-effect (volatile store,
+syscall etc.)?  All of those can't be hoisted or sunk -- we have to
+make sure that they execute in semantically the same conditions that
+they did in the original program.
+
+ > This is theoretically fixable in each pass by taking a single pass over
+ > the instruction stream and marking which blocks have these instructions,
+ > etc, and then using that info.
+ >
+ > But we shouldn't have to do that in each pass,  especially if they just
+ > want to make CFG manipulations.
+ >
+ > The TL;DR  I would really like to see this also made a BB level flag
+ > that says whether the block contains instructions with unknown control
+ > dependences (or really, 1 bb level flag for each attribute you 
+introduce) .
+ >   I don't think this is terribly difficult, and at the very least, will
+ > keep us from having to look at every instruction in the block in the
+ > common case that there is nothing in the block to worry about ;)
+ >
+ > Also note that these CFG transforms will also now need post-dominance
+ > info in a bunch of cases to sanely determine if they are changing the
+ > control dependence structure.
+ >
+ > Let me ask another question:
+ >
+ > Given
+ >
+ >    %x = malloc()  ;; known thread local
+ >    if (cond_0) {
+ >      store GCREF %val to %x
+ >    }
+ >    if (cond_1) {
+ >      store i64 %val to %x
+ >    }
+ > Assume i can prove cond0 and cond1 the same.
+ >
+ >
+ > I change this to:
+ >    %x = malloc()  ;; known thread local
+ >    if (cond_0) {
+ >      store i64 %val to %x
+ >      store GCREF %val to %x
+ >    }
+ >
+ > Is this okay to happen?
+
+Yes.  The only restriction is you can't issue a GCREF load or store
+that wouldn't have been issued in the original program (even if the
+location is thread local, in case of stores).
+
+-- Sanjoy
+
+ > Note that i did not actually change the control dependence of it by the
+ > normal definition of control dependence.
+ >
+ > But you can end up "hoisting" or "sinking" instructions by moving every
+ > other instruction :)
+ >
+ > Is that okay, or are they really barriers as well (like may throw), in
+ > which case, they probably need some real representation in control flow
+ > if you want to make most algorithms O(N) (you can get away with the bb
+ > level flags if you are willing to make some algorithms N^2 in cases
+ > where these things exist).
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 14:30:20 -0700
+Message-ID: <578955EC.8090601@playingwithpointers.com>
+
+Hi Daniel,
+
+Daniel Berlin wrote:
+ >     However, I didn't quite understand your point about may-throw -- how
+ >     is may-throw different from a generic side-effect (volatile store,
+ >     syscall etc.)?  All of those can't be hoisted or sunk -- we have to
+ >     make sure that they execute in semantically the same conditions that
+ >     they did in the original program.
+ >
+ > may-throw is, AFAIK, worse. They act as barriers to sinking *other
+ > things*. You cannot sink a store past a may-throw, or hoist a load above
+ > them.  You can't optimize stores across them either:
+
+Don't we have the same problems for "exit(0)" and "while(true) {
+*volatile_ptr = 42; }" too?  Both of these are optimization barriers
+while still being "nounwind" (i.e. could be legitimately contained in
+a nounwind function); though not in exactly the same way as a
+may-throw call (e.g. you can DSE across exit(0) and you can sink
+non-atomic loads past "while(true) {...}").
+
+-- Sanjoy
+
+ > See:
+ > [PATCH] D21007: DSE: Don't remove stores made live by a call which 
+unwinds.
+ > for the latter
+ >
+ > [llvm] r270828 - [MergedLoadStoreMotion] Don't transform across
+ > may-throw calls
+ > for the former.
+ >
+ > "It is unsafe to hoist a load before a function call which maythrow, the
+ > throw might prevent a pointer dereference.
+ >
+ > Likewise, it is unsafe to sink a store after a call which maythrow.
+ > The caller might be able to observe the difference."
+ >
+ > This then leads to the problem i mentioned - because the may-throwness
+ > is not expressed at the bb level (or in the CFG, by having the call end
+ > the block, or at the least, a fake abnormal CFG edge), everything has to
+ > go checking every instruction along the entire path they want to hoist,
+ > whereas hoisting is normally just a simple dataflow problem with BB
+ > level properties :)
+ >
+ >
+ >
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 14:44:02 -0700
+Message-ID: <57895922.1030409@playingwithpointers.com>
+
+Hi Daniel,
+
+Daniel Berlin wrote:
+ >     Don't we have the same problems for "exit(0)"
+ >
+ >
+ > This is a noreturn call, so yes, iit has another hidden control
+ > flow-side-effect of a slightly different kind. GCC models it as an extra
+ > fake edge from the BB containing a noreturn call to the exit block of
+ > the function, so that nothing sinks below it by accident.
+
+Just to be clear, it'd have to keep that sort of edge for all call
+sites, unless it can prove that the call target does not call exit?
+
+ > I do not believe we do anything special here, so yes, it also has the
+ > same general issue as may-throw.
+ >
+ >     and "while(true) {
+ >     *volatile_ptr = 42; }" too?
+ >
+ >
+ > I can move non-volatile stores past volatile stores :)
+
+I meant:
+
+// ptr_a and ptr_b are NoAlias, ptr_a holds 0 to begin with.
+
+ThreadA:
+   while(true) { store volatile i32 42, i32* %ptr_b }
+   store atomic i32 42, i32* %ptr_a
+
+ThreadB:
+   %val = load atomic i32, i32* %ptr_a
+   assert(%val is not 42)  // The store is "guarded" by an inf loop
+
+
+We can't reorder the store to ptr_a to before the infinite loop.  The
+volatile store is there to make the infinite loop well defined.
+
+ > Or did you mean something else?
+ >
+ >        Both of these are optimization barriers
+ >     while still being "nounwind" (i.e. could be legitimately contained in
+ >     a nounwind function); though not in exactly the same way as a
+ >     may-throw call (e.g. you can DSE across exit(0) and you can sink
+ >     non-atomic loads past "while(true) {...}").
+ >
+ >
+ > I do not claim there are not other instances. Noreturn is in fact, a
+ > good exampl). But i would also bet they are just as buggy as may-throw
+ > was for the same reason, and they would cause the same N^2ness.
+
+Yes.
+
+ > Essentially, anything that has produces hidden control flow (instead of
+ > just depending on hidden control flow) will have this issue.
+ > The also are things that any flag/analysis should be able to flag.
+
+Yup.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 15:30:55 -0700
+Message-ID: <5789641F.8060609@playingwithpointers.com>
+
+Hi Daniel,
+
+Daniel Berlin wrote:
+ >     // ptr_a and ptr_b are NoAlias, ptr_a holds 0 to begin with.
+ >
+ >     ThreadA:
+ >        while(true) { store volatile i32 42, i32* %ptr_b }
+ >        store atomic i32 42, i32* %ptr_a
+ >
+ >     ThreadB:
+ >        %val = load atomic i32, i32* %ptr_a
+ >        assert(%val is not 42)  // The store is "guarded" by an inf loop
+ >
+ >
+ >     We can't reorder the store to ptr_a to before the infinite loop.  The
+ >     volatile store is there to make the infinite loop well defined.
+ >
+ >
+ > These do not have hidden control flow. It is actually well defined it
+ > just literallly involves other instructions :)
+
+As written above, sure; but the `while (true)` could be inside a
+nounwind function (that does not return).  So it is not sufficient to
+just look for calls to unknown functions in a function body to
+conclude that it is alwaysreturn, it isn't sufficient to look for
+llvm::Loop's either since we could have cycles not describable as
+loops.
+
+I'm not claiming that ^ is new information, btw, I'm justifying why I
+specifically brought up the "while(true)" example. :)
+
+ > Note that gcc will optionally connect the infinite loop itself to the
+ > exit block with a fake edge if you want
+ > (you can add/remove fake edges on a per-opt basis).
+
+Does GCC's notion of a "loop" (unlike LLVM) include all potentially
+infinite control flow?
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Andrew Trick via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 16:00:12 -0700
+Message-ID: <1A26C6C5-35EE-4DD3-B803-E55517801F9D@apple.com>
+
+> On Jul 15, 2016, at 3:38 PM, Sanjoy Das <sanjoy at playingwithpointers.com> wrote:
+> 
+> > Note that this is also necessary to makes post-dominance correct (but we
+> > already do it in most cases, but i think there are still bugs open about
+> > correctness)
+> 
+> Yeah, right now in LLVM we cannot rely on post-dominance to conclude
+> "guaranteed to execute" which isn't ideal.  There's at least one place
+> I know where a more precise post-dominance could be used. :)
+
+
+I completely understand the philosophical criticism, but
+
+- LLVM clearly made the decision/tradeoff to allow implicit early exits, and I’m pretty certain that will never change.
+
+- LLVM made the decision/tradeoff not to maintain a postdom tree throughout most of the pass pipeline
+
+- Fundamentally, you don’t really lose anything. It’s an easy analysis to find the exit points and mark blocks. Doing a CFG walk instead of a PostDom walk is typically not such a big deal.
+
+The fundamental problem relevant to Precise GCRef is that the dependence between program conditions and loads can’t be expressed. 
+
+I often overload the term “control dependence” here. When I say a load is control dependent on a branch, I don’t mean that the load’s block is classically control dependent on the branch, I mean that the load is illegal to speculate above the branch. Yes they are two different things, but I don’t have a better term to use for that dependence information.
+
+-Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Andrew Trick via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 16:27:21 -0700
+Message-ID: <B561F9BD-0E34-457C-A529-DBD7061035A5@apple.com>
+
+> On Jul 15, 2016, at 4:21 PM, Daniel Berlin <dberlin at dberlin.org> wrote:
+> 
+> Doing a CFG walk instead of a PostDom walk is typically not such a big deal.
+> 
+> Using post-dom to approximate classical control dependence, as we do in several places, has led to a mess nobody quite understands in those places.
+>  
+> But, like i said, i have a plan to fix this by making post-dom updates automatic. There are now incremental dominance update algorithms that are very fast in the common case (IE 100x faster than computing from scratch) and even in the very pathological cases, 2x faster than computing from scratch.  This comes out to "fast enough" to maintain postdom without anyone having to think about anything other than saying "i added an edge" or "i deleted an edge”.
+
+Ok, I do love incremental domtree update. It’s just that for postdom you have to be aware of addition/removal of maythrow sort of calls.
+
+> I often overload the term “control dependence” here. When I say a load is control dependent on a branch, I don’t mean that the load’s block is classically control dependent on the branch, I mean that the load is illegal to speculate above the branch. Yes they are two different things, but I don’t have a better term to use for that dependence information.
+
+I still don’t know how to talk about a load’s dependencies without calling it “control dependence”
+
+-Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Daniel Berlin via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 17:24:32 -0700
+Message-ID: <CAF4BwTWcNYCJX1U2=GbZwb7-dY81uidt3fuxSX6=XeOGzdsZ9g@mail.gmail.com>
+
+>
+>
+> LLVM's design decision is one where everything has to explicitly care
+> about implicit early exits to get correct answers (and not to harp too
+> much, but "not everything does", years later).  If they don't, they will
+> get wrong answers.
+>
+>
+So, ironically, while looking at this, i noticed it turns out LLVM's PRE in
+GVN is another place that does not do this correctly either.
+
+It will insert and hoist loads past may-throw calls depending on whether it
+thinks the call aliases the pointer or not (IE depending on what memdep
+tells it, and memdep only cares about aliasing here when coming up with
+deps), regardless of whether the call is nounwind or not.  This is rare but
+can happen.
+
+This is because memdep does this:
+       // If the call has no effect on the queried pointer, just ignore it.
+So it does not give a dep, and PRE then never does anything else to check
+whether there is a may-throw call in the way of the hoist.
+
+Testcase and patch coming.
+
+Even more ironically, in gcc land, the non-local case would have been
+prevented by this code GVN tries to use:
+
+     // If any of these blocks has more than one successor (i.e. if the
+edge we
+     // just traversed was critical), then there are other paths through
+this
+     // block along which the load may not be anticipated.  Hoisting the
+load
+     // above this block would be adding the load to execution paths along
+     // which it was not previously executed.
+     if (TmpBB->getTerminator()->getNumSuccessors() != 1)
+       return false;
+
+Since it would have had edges to the exit block in any predecessor with a
+may-throw call, it would have gotten the right answer.
+
+Anyway, since i still don't plan on proposing changes here, i'm going to
+stop harping on this for a while.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 17:37:12 -0700
+Message-ID: <578981B8.4070007@playingwithpointers.com>
+
+Hi Andy,
+
+Andrew Trick wrote:
+ > At some point I stopped thinking about this as a bug and realized that
+ > you just need to think of LLVM as modeling speculative code barriers as
+ > memory dependence. In LLVM, it makes no sense to have a readonly
+ > may-throw call.
+
+The problem is that that model breaks down with aggressive aliasing
+like:
+
+void foo(int* restrict ptr) {
+   *ptr = 40;
+   may_throw(); // read/write call
+   *ptr = 50;
+}
+
+Now it is tempting to CSE the store of 40 to *ptr.  If we can't do
+that then what does restrict/noalias even mean?
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Daniel Berlin via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Sat, 16 Jul 2016 01:26:40 +0000
+Message-ID: <CAF4BwTX4fa00MHAWApfg3W-=qXZX0Xh0Vr8TVnOgx=9+xCZpPw@mail.gmail.com>
+
+The call does not have to be read only, it just has to no alias the load
+being pre'd.
+The call may in fact be read/ write of some other memory
+
+On Fri, Jul 15, 2016, 5:32 PM Andrew Trick <atrick at apple.com> wrote:
+
+>
+> On Jul 15, 2016, at 5:24 PM, Daniel Berlin <dberlin at dberlin.org> wrote:
+>
+>
+>> LLVM's design decision is one where everything has to explicitly care
+>> about implicit early exits to get correct answers (and not to harp too
+>> much, but "not everything does", years later).  If they don't, they will
+>> get wrong answers.
+>>
+>>
+> So, ironically, while looking at this, i noticed it turns out LLVM's PRE
+> in GVN is another place that does not do this correctly either.
+>
+> It will insert and hoist loads past may-throw calls depending on whether
+> it thinks the call aliases the pointer or not (IE depending on what memdep
+> tells it, and memdep only cares about aliasing here when coming up with
+> deps), regardless of whether the call is nounwind or not.  This is rare but
+> can happen.
+>
+> This is because memdep does this:
+>        // If the call has no effect on the queried pointer, just ignore it.
+> So it does not give a dep, and PRE then never does anything else to check
+> whether there is a may-throw call in the way of the hoist.
+>
+> Testcase and patch coming.
+>
+>
+> At some point I stopped thinking about this as a bug and realized that you
+> just need to think of LLVM as modeling speculative code barriers as memory
+> dependence. In LLVM, it makes no sense to have a readonly may-throw call.
+>
+> Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Daniel Berlin via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Fri, 15 Jul 2016 18:51:15 -0700
+Message-ID: <CAF4BwTWEcCGDNUfy7xuzp6nvMCK-6KzbHYQ2Eza2J3DE0fnneQ@mail.gmail.com>
+
+IE:
+
+int *A;
+int *D;
+
+int bar()
+{
+  *D = 5;
+if (im_bored)
+ throw();
+return *D;
+
+
+}
+
+void foo()
+{
+int z = 0;
+
+if (?)
+{
+  z = *A + 5;
+}
+bar()
+y = *A + 5;
+
+}
+
+or whatever.
+bar will be noalias of *A, but still validly throws, and is even read-write.
+
+
+
+On Fri, Jul 15, 2016 at 6:26 PM, Daniel Berlin <dberlin at dberlin.org> wrote:
+
+> The call does not have to be read only, it just has to no alias the load
+> being pre'd.
+> The call may in fact be read/ write of some other memory
+>
+>
+> On Fri, Jul 15, 2016, 5:32 PM Andrew Trick <atrick at apple.com> wrote:
+>
+>>
+>> On Jul 15, 2016, at 5:24 PM, Daniel Berlin <dberlin at dberlin.org> wrote:
+>>
+>>
+>>> LLVM's design decision is one where everything has to explicitly care
+>>> about implicit early exits to get correct answers (and not to harp too
+>>> much, but "not everything does", years later).  If they don't, they will
+>>> get wrong answers.
+>>>
+>>>
+>> So, ironically, while looking at this, i noticed it turns out LLVM's PRE
+>> in GVN is another place that does not do this correctly either.
+>>
+>> It will insert and hoist loads past may-throw calls depending on whether
+>> it thinks the call aliases the pointer or not (IE depending on what memdep
+>> tells it, and memdep only cares about aliasing here when coming up with
+>> deps), regardless of whether the call is nounwind or not.  This is rare but
+>> can happen.
+>>
+>> This is because memdep does this:
+>>        // If the call has no effect on the queried pointer, just ignore
+>> it.
+>> So it does not give a dep, and PRE then never does anything else to check
+>> whether there is a may-throw call in the way of the hoist.
+>>
+>> Testcase and patch coming.
+>>
+>>
+>> At some point I stopped thinking about this as a bug and realized that
+>> you just need to think of LLVM as modeling speculative code barriers as
+>> memory dependence. In LLVM, it makes no sense to have a readonly may-throw
+>> call.
+>>
+>> Andy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 18 Jul 2016 11:54:51 -0700
+Message-ID: <578D25FB.4080405@playingwithpointers.com>
+
+Hi all,
+
+I think it is time to start getting more concrete here.  As a starting
+point, I want to send out for review (roughly) the following changes:
+
+  - Add a "gc" address space to the datalayout string
+  - Start implementing the non-controversial rules (i.e. everything
+    except the bits that initiated the "nospeculate" attribute
+    discussion):
+     - No pointer <-> integer casts for GC address spaces to begin with
+     - Add an intrinsic (with control dependence) to
+       convert GCrefs -> integers (we need this for GC load/store
+       barriers)
+     - Disable some of the problematic "cast by round tripping through
+       memory" type optimizations for loads and stores that are of GC
+       ref type
+
+The things above are things we know we need, and even if all we do is
+implement those, we will be in a better position overall.
+
+
+One thing I want a design opinion on (already discussed on IRC): I'm
+planning to phrase RewriteStatepointsForGC (a ModulePass) that
+"implements" GC references "in terms of" normal pointers.  One way to
+do this is to rewrite each def and user of GC refs to use a normal
+pointer, but that's unnecessary data structure churn, so I was
+wondering if instead we can flip the meaning of what a GC ref is by
+modifying the datalayout instead?  RewriteStatepointsForGC can then be
+seen as changing IR that can be lowered to run on only a "machine"
+that directly supports GC pointers to IR that can be lowered to run on
+machines that don't.  That is RewriteStatepointsForGC will change IR
+from
+
+"No explicit relocations, addrspace(k) is marked as 'gc' in the
+datalayout" to "All relocations explicit, addrspace(k) is not marked
+specially in the datalayout"
+
+However, Chandler had some (strong?) reservations on IRC about
+modifying datalayout in an optimization, in the face of which I have a
+couple of alternatives:
+
+  - Have RewriteStatepointsForGC rewrite defs and users of GC
+    references to use a "normal" pointer type.  I'm a little hesitant
+    to to do this since it seems wasteful (no evidence yet that it will
+    matter), and may complicate keeping side data structures correct in
+    the face of mass invalidations.
+
+  - Represent the gc address space in something other than the
+    datalayout that we all can agree is fair game to be modified by a
+    ModulePass.  Not a great option since datalayout seems the most
+    natural place to put the "gc-ref-addrspace" information.
+
+  - Don't do anything, i.e. RewriteStatepointsForGC does what it does
+    today: it rewrites pointers of addrspace(1) (or addrspace(k) for
+    some k) to be explicit but does not change the meaning of
+    "addrspace(k)".  I'm hesitant to do this because then I can't
+    concisely answer "what does RewriteStatepointsForGC do?".
+
+I want to see what others think about this, but in the absence of any
+specific opinion here I'll go with the first option (and consider
+using mutateType if things turn out to be too slow).
+
+
+
+
+In parallel with all this, I'll try to come up with a concrete notion
+of how the nospeculate attributes on loads and function calls will
+look like, how it would interact with optimizations like mem2reg etc.
+I'll consider potential interactions with
+https://reviews.llvm.org/D20116 "Add speculatable function attribute"
+and generally just kick it around to see if the idea holds up and
+gives us all of the constraints we need.
+
+Sounds good?
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Chandler Carruth via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 18 Jul 2016 23:46:55 +0000
+Message-ID: <CAGCO0KhZYbnZcs02RGXY=JBhFq7cYZ_OKzndW0MPHB_qkLKS-A@mail.gmail.com>
+
+Sorry, I missed this at first but I have one issue here:
+
+On Mon, Jul 18, 2016 at 11:55 AM Sanjoy Das via llvm-dev <
+llvm-dev at lists.llvm.org> wrote:
+
+> Hi all,
+>
+> I think it is time to start getting more concrete here.  As a starting
+> point, I want to send out for review (roughly) the following changes:
+>
+>   - Add a "gc" address space to the datalayout string
+>
+
+I don't really understand the need for this yet, because the following
+point:
+
+
+>   - Start implementing the non-controversial rules (i.e. everything
+>     except the bits that initiated the "nospeculate" attribute
+>     discussion):
+>
+
+I think everything here should apply to *all* non-zero address spaces. I
+think the thing we would want is for a tagged address space to opt *out* of
+this conservative behavior, not the other way around.
+
+So I don't think you need a tagged address space to implement everything
+here, and I'd like to avoid tagging the address space until the last
+possible second to make sure that this is implemented as generically as
+possible. I'm actually hopeful that the tagging isn't necessary at all.
+
+-Chandler
+
+
+>      - No pointer <-> integer casts for GC address spaces to begin with
+>      - Add an intrinsic (with control dependence) to
+>        convert GCrefs -> integers (we need this for GC load/store
+>        barriers)
+>      - Disable some of the problematic "cast by round tripping through
+>        memory" type optimizations for loads and stores that are of GC
+>        ref type
+>
+> The things above are things we know we need, and even if all we do is
+> implement those, we will be in a better position overall.
+>
+>
+> One thing I want a design opinion on (already discussed on IRC): I'm
+> planning to phrase RewriteStatepointsForGC (a ModulePass) that
+> "implements" GC references "in terms of" normal pointers.  One way to
+> do this is to rewrite each def and user of GC refs to use a normal
+> pointer, but that's unnecessary data structure churn, so I was
+> wondering if instead we can flip the meaning of what a GC ref is by
+> modifying the datalayout instead?  RewriteStatepointsForGC can then be
+> seen as changing IR that can be lowered to run on only a "machine"
+> that directly supports GC pointers to IR that can be lowered to run on
+> machines that don't.  That is RewriteStatepointsForGC will change IR
+> from
+>
+> "No explicit relocations, addrspace(k) is marked as 'gc' in the
+> datalayout" to "All relocations explicit, addrspace(k) is not marked
+> specially in the datalayout"
+>
+> However, Chandler had some (strong?) reservations on IRC about
+> modifying datalayout in an optimization, in the face of which I have a
+> couple of alternatives:
+>
+>   - Have RewriteStatepointsForGC rewrite defs and users of GC
+>     references to use a "normal" pointer type.  I'm a little hesitant
+>     to to do this since it seems wasteful (no evidence yet that it will
+>     matter), and may complicate keeping side data structures correct in
+>     the face of mass invalidations.
+>
+>   - Represent the gc address space in something other than the
+>     datalayout that we all can agree is fair game to be modified by a
+>     ModulePass.  Not a great option since datalayout seems the most
+>     natural place to put the "gc-ref-addrspace" information.
+>
+>   - Don't do anything, i.e. RewriteStatepointsForGC does what it does
+>     today: it rewrites pointers of addrspace(1) (or addrspace(k) for
+>     some k) to be explicit but does not change the meaning of
+>     "addrspace(k)".  I'm hesitant to do this because then I can't
+>     concisely answer "what does RewriteStatepointsForGC do?".
+>
+> I want to see what others think about this, but in the absence of any
+> specific opinion here I'll go with the first option (and consider
+> using mutateType if things turn out to be too slow).
+>
+>
+>
+>
+> In parallel with all this, I'll try to come up with a concrete notion
+> of how the nospeculate attributes on loads and function calls will
+> look like, how it would interact with optimizations like mem2reg etc.
+> I'll consider potential interactions with
+> https://reviews.llvm.org/D20116 "Add speculatable function attribute"
+> and generally just kick it around to see if the idea holds up and
+> gives us all of the constraints we need.
+>
+> Sounds good?
+> -- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 18 Jul 2016 16:56:49 -0700
+Message-ID: <CAMiUf7e9w5GswS0cCczB7BcWkhHznBZ0wXsGim01vZ8PK4HUOQ@mail.gmail.com>
+
+Hi Chandler,
+
+On Mon, Jul 18, 2016 at 4:46 PM, Chandler Carruth <chandlerc at google.com> wrote:
+> Sorry, I missed this at first but I have one issue here:
+>
+> I think everything here should apply to *all* non-zero address spaces. I
+> think the thing we would want is for a tagged address space to opt *out* of
+> this conservative behavior, not the other way around.
+
+It isn't just conservative behavior though, I'm disallowing `inttoptr`
+and `ptrtoint` at the type system level.  If we flip the default then
+this change will then no longer be backwards compatible, and will
+break out of tree targets.
+
+I can make the type system changes last (and lead with the other
+subtler fixes), but I do want to make them at some point.  This one of
+the things we disallow in our tree downstream, and we'd like to
+upstream the logic.
+
+> So I don't think you need a tagged address space to implement everything
+> here, and I'd like to avoid tagging the address space until the last
+> possible second to make sure that this is implemented as generically as
+> possible. I'm actually hopeful that the tagging isn't necessary at all.
+
+Won't that be stalled on every user of non-zero address spaces
+agreeing on these semantics (e.g. on that they don't need `inttoptr`
+for instance)?  No one has so far stepped forth to discuss the
+semantics they need -- though this could have to do with the subject
+line though.
+
+I can call the tag something more generic than "GC" if you wish (in
+fact, that was the reason for keeping the first patch trivial, to hash
+these things out :) ), but it seems friendlier to start with
+explicitly enumerating the address space(s?) that need the
+no-integer-conversion properties, and flip the default once the
+changes have circulated more widely and people have had a chance to
+experiment.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Mon, 18 Jul 2016 19:34:53 -0700
+Message-ID: <578D91CD.1000604@playingwithpointers.com>
+
+Hi Peter,
+
+Just to be clear, as a starting point I'm focusing on getting the
+no-pointer-to-integer-funny-business bits reviewed and checked in.
+The nospeculate bits will have a separate RFC / design review when the
+time comes.
+
+Lawrence, Peter wrote:
+ >>> Sounds like “volatile” to me …
+ >
+ >> -- Sanjoy
+ >
+ > Sanjoy,
+ >               Thanks.  So it sounds "volatile"-ish, is it conceptually possible to spell out its
+ > semantics in detail ?   if so then it might sound like a (yet another) attribute "like" volatile.
+
+The semantic constraint is about safety.  The safety of nospeculate
+loads and stores don't just depend on the physical dereferenceability
+of the memory location (and in case of stores, thread-locality), but
+on some unknown external source.  This means you can't speculate
+
+
+   %x = alloca;  // x is dereferenceable
+   if (cond)
+     %y = load nospeculate %x
+
+into
+
+   %x = alloca;
+   %y = load nospeculate %x
+   if (cond)
+     ...
+
+so in that way it _is_ like volatile.  However, as I said before, you
+can still DCE unused loads, DSE stores, forward loads to loads,
+forward stores to loads etc.
+
+ > IE basically I'm agreeing with #2, and you don't need to spell it out in detail just
+ > for my sake, I'm really asking "can it be spelled out in detail" when it comes to
+ > documenting the IR, such that someone writing an optimization pass will be able
+ > to do the right thing.
+
+Initially the rule will be: you cannot speculate nospeculate loads or
+stores, period (that is, a transform cannot cause a 'nospeculate'
+load/store to execute in a situation that it would not have previously
+executed in).  Over time we will add a metadata based scheme that
+elucidates _why_ a load or store instruction is nospeculate
+(e.g. "load nospeculate ... !gc", or something like that) and add
+support to LLVM to speculate them in cases that are legal.
+
+Thanks!
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Wed, 20 Jul 2016 14:08:40 -0700
+Message-ID: <578FE858.3000400@playingwithpointers.com>
+
+Hi Chandler,
+
+Chandler Carruth wrote:
+ > On Mon, Jul 18, 2016 at 4:57 PM Sanjoy Das
+ > <sanjoy at playingwithpointers.com >
+ > wrote:
+ >
+ > I understand that we need some way of handling inttoptr stuff, but I can
+ > see good ways of doing this even with an "opt in" strategy using
+ > auto-upgrade.
+ >
+ > We could auto-upgrade code to addrspace cast to address space 0 and then
+ > do ptrtoint (and vice versa).
+ >
+ > But I'm all in favor of making this change, just arguing that the
+ > semantics should be the other way around.
+
+In the current patch it may be difficult to come up with a safe
+fallback that works for everyone.  For instance, addrspacecast to
+addrspace(0) will not work for address spaces that have pointers
+larger than addrspace(0) pointers.
+
+*However*, one possible migration path will become possible once we
+add the "@llvm.ptrtoint" intrinsic, if we also add an "@llvm.inttoptr"
+intrinsic.  Once we have those two, we should be able to auto-upgrade
+`inttoptr` and `ptrtoint` instructions to calls to these intrinsics;
+assuming we can figure out some way to deal with ConstantExprs.  I
+think expanding ConstantExprs that use (now illegal) `ptrtoint` or
+`inttoptr` instructions into instructions in each use site will work,
+but I have to think about it a bit more.
+
+ >      > So I don't think you need a tagged address space to implement
+ >     everything
+ >      > here, and I'd like to avoid tagging the address space until 
+the last
+ >      > possible second to make sure that this is implemented as
+ >     generically as
+ >      > possible. I'm actually hopeful that the tagging isn't necessary
+ >     at all.
+ >
+ >     Won't that be stalled on every user of non-zero address spaces
+ >     agreeing on these semantics (e.g. on that they don't need `inttoptr`
+ >     for instance)?  No one has so far stepped forth to discuss the
+ >     semantics they need -- though this could have to do with the subject
+ >     line though.
+ >
+ >     I can call the tag something more generic than "GC" if you wish (in
+ >     fact, that was the reason for keeping the first patch trivial, to 
+hash
+ >     these things out :) ), but it seems friendlier to start with
+ >     explicitly enumerating the address space(s?) that need the
+ >     no-integer-conversion properties, and flip the default once the
+ >     changes have circulated more widely and people have had a chance to
+ >     experiment.
+ >
+ > Given how few users of non-zero address space pointers there are I
+ > actually am not sure about this. Maybe you do need a separate thread to
+ > make it clear that we're considering changing the defaults for address
+ > spaces, but I personally much prefer the constructively correct approach
+ > where once you are outside of address space zero, there *is* no integer
+ > mapping available unless people need one and opt into having that 
+behavior.
+ >
+ > There are relatively few such users though, so i feel like you could
+ > likely start a fresh thread and collect them pretty quickly if this in
+ > practice isn't the right tradeoff.
+ >
+ > Either way the defaults go, I'd also prefer that the description be
+ > about the semantics not about the use case. So I'd suggest a flag
+ > indicating an address space has an integer mapping (or that it doesn't
+ > have such a mapping) rather than one that talks about GC.
+
+I've s/GC reference/non-integral pointer/ in the review.
+
+Flipping the default is may be the right thing to do eventually, but I
+think doing that now as a *first step* makes the current change
+unnecessarily invasive.  I think the right time to talk about flipping
+the default is once all the key pieces are in place, and we have
+reason to believe that the new code is not completely, utterly broken
+:).
+
+
+How about this plan:
+
+  - I'll start (yet!) another RFC on on llvm-dev specifically asking
+    about the use cases people have for non-0 address spaces.  I'll use
+    a non-GC specific title and explicitly CC some people I know use
+    non-0 address spaces.
+
+  - I'll try to push for getting all of the "no integer <-> pointer
+    conversions" changes checked in one by one, all still predicated on
+    an "opt-in" non-integral address space.
+
+  - Once we are reasonably confident that we have stands up, depending
+    on what we discover from the RFC mentioned in the first step we
+    will flip the default (or not).  As discussed in the beginning of
+    the email, a forward migration path should not be too difficult as
+    long as we have both `@llvm.inttoptr` and `@llvm.ptrtoint`.
+
+-- Sanjoy
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Philip Reames via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 21 Jul 2016 07:45:11 -0700
+Message-ID: <5790DFF7.7030702@philipreames.com>
+
+Joining in very late, but the tangent here has been interesting (if 
+rather OT for the original thread).
+
+I agree with Danny that we might want to take a close look at how we 
+model things like maythrow calls, no return, and other implicit control 
+flow.  I'm not convinced that moving to a pure explicit model is the 
+right idea because we get a lot of gain in practice from being able to 
+reason about what are essentially a limited form of extended basic 
+blocks.  I would welcome a design discussion about this, preferably in 
+person, but also don't want to block any current (or future honestly) 
+work on this until we have a reasonable firm plan of action.
+
+One idea would be to explicitly acknowledge that our "basic blocks" are 
+actually "extended basic blocks" with internal exits due to exception 
+propagation, noreturn, and (recently) guards.  I could see a couple of 
+implementation strategies here:
+1) Extend BasicBlock to explicitly track potential early exiting 
+instructions.  This would probably have to be conservative so that 
+things like nothrow inference aren't required to update all callers in 
+one go.
+2) Conservative assume that BasicBlock has an unknown number of early 
+exiting instructions and write an analysis pass which answers questions 
+about where those early exits are.  Any pass which does code motion 
+would require this analysis.  (This is essentially the principled 
+version of our current hacks.)
+
+Philip
+
+On 07/15/2016 06:57 PM, Daniel Berlin wrote:
+>
+>
+> On Fri, Jul 15, 2016 at 5:25 PM, Andrew Trick <atrick at apple.com 
+> > wrote:
+>
+>
+>>     On Jul 15, 2016, at 4:48 PM, Hal Finkel <hfinkel at anl.gov
+>>     > wrote:
+>>
+>>     Why? A decision was made to give pointers types, and we've
+>>     decided to change that. It is not clear to me that the decision
+>>     to allow implicit early exits was, in retrospect, optimal. I
+>>     think it is completely healthy for the project to reevaluate
+>>     these kinds of decisions. We now have many years of experience,
+>>     bug reports, and we should have a good ability to evaluate the
+>>     compile-time impact of a potential change.
+>
+>     Let me rephrase: It didn’t seem to me like the fundamental problem
+>     we were up against in this discussion, and it’s definitely very
+>     difficult to change given the burden it would place on intrinsics.
+>
+>
+> Yes, this discussion has gone a bit off track, which i will apologize for.
+>
+>     FWIW, for a long time I was a very strong proponent of explicit
+>     control flow because I like making it easy to reason about CFG
+>     transforms and code motion. But I gradually came around to realize
+>     it’s a legitimate design either way. In some ways it works well
+>     not to have a CFG edge for exits where it’s illegal to insert code.
+>
+>
+>     I think LLVM passes have also been biased toward algorithms that
+>     scale in the number of blocks.
+>
+> If this scaling is a design goal that's really interesting. Most of 
+> the memory opt and code motion algorithms i've worked on in LLVM are 
+> block/instruction-capped in the same way (and most have lower caps 
+> than GCC due to compile time impact on llvm).
+> There certainly was a time when that wasn't true (i remember back in 
+> the day :P), but it's no longer true.
+>
+> Of course, I don't actually think either design necessarily makes 
+> scaling easier or harder, that's just "the state of the world".
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Daniel Berlin via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 21 Jul 2016 12:17:07 -0700
+Message-ID: <CAF4BwTWP7b0LCSrNmm1_inTow=Amzzsnwep18LSNOBG04KMdKA@mail.gmail.com>
+
+Okay, so it sounds like it might actually be better to be even more low
+level, call it "ExtendedBBInfo" or something, and rename what it provides
+to be more clearly structural:
+
+A. Inst * FirstIsGuaranteedToTransferExecutionToSuccessor(BB) (naming
+bikeshed open on this one :P)
+B. Inst * LastIsGuaranteedToTransferExecutionToSuccessor(BB)
+C. Inst *FirstMayThrow(BB)
+D. Inst *LastMayThrow(BB)
+
+
+Most things want to know if a given inst is before or after these.
+
+Since we have to touch the entire set of instructions for a bb anyway, we
+could also provide dominates (like orderedbasicblock) to give you the
+answer to that question for free (otherwise everything has to rewalk the
+entire inst list again)
+
+Rather than make it part of the API for this class, this would basically be
+making OrderedBasicBlock an interface, and this class happens to be able to
+provide a pointer to something satisfying that interface as well.
+
+(IE getOrderedBasicBlock() on EBBInfo will return you something that  has
+locallyDominates())
+
+
+
+
+On Thu, Jul 21, 2016 at 11:59 AM, Philip Reames <listmail at philipreames.com>
+wrote:
+
+>
+>
+> On 07/21/2016 10:30 AM, Daniel Berlin wrote:
+>
+>
+>
+> On Thu, Jul 21, 2016 at 9:39 AM, Daniel Berlin <dberlin at dberlin.org>
+> wrote:
+>
+>>
+>>
+>> On Thu, Jul 21, 2016 at 9:26 AM, Andrew Trick < <atrick at apple.com>
+>> atrick at apple.com> wrote:
+>>
+>>>
+>>> On Jul 21, 2016, at 7:45 AM, Philip Reames <listmail at philipreames.com>
+>>> wrote:
+>>>
+>>> Joining in very late, but the tangent here has been interesting (if
+>>> rather OT for the original thread).
+>>>
+>>> I agree with Danny that we might want to take a close look at how we
+>>> model things like maythrow calls, no return, and other implicit control
+>>> flow.  I'm not convinced that moving to a pure explicit model is the right
+>>> idea because we get a lot of gain in practice from being able to reason
+>>> about what are essentially a limited form of extended basic blocks.  I
+>>> would welcome a design discussion about this, preferably in person, but
+>>> also don't want to block any current (or future honestly) work on this
+>>> until we have a reasonable firm plan of action.
+>>>
+>>> One idea would be to explicitly acknowledge that our "basic blocks" are
+>>> actually "extended basic blocks" with internal exits due to exception
+>>> propagation, noreturn, and (recently) guards.  I could see a couple of
+>>> implementation strategies here:
+>>> 1) Extend BasicBlock to explicitly track potential early exiting
+>>> instructions.  This would probably have to be conservative so that things
+>>> like nothrow inference aren't required to update all callers in one go.
+>>> 2) Conservative assume that BasicBlock has an unknown number of early
+>>> exiting instructions and write an analysis pass which answers questions
+>>> about where those early exits are.  Any pass which does code motion would
+>>> require this analysis.  (This is essentially the principled version of our
+>>> current hacks.)
+>>>
+>>>
+>>> This analysis can be lazy/incremental. Most passes only do “safe”
+>>> speculation and code sinking without side effects.
+>>>
+>>
+>> While I agree it can be lazy, and should be an analysis, i'm, again,
+>> really not sure which passes you are thinking about here that do code
+>> sinking/speculation that won't need it.
+>>
+>> Here's the list definitely needing it right now:
+>> GVN
+>> GVNHoist
+>> LICM
+>> LoadCombine
+>> LoopReroll
+>> LoopUnswitch
+>> LoopVersioningLICM
+>> MemCpyOptimizer
+>> MergedLoadStoreMotion
+>> Sink
+>>
+>> The list is almost certainly larger than this, this was a pretty trivial
+>> grep and examination.
+>> (and doesn't take into account bugs, etc)
+>>
+>>
+>
+> (Note, this list is stuff in the Scalar directory only. Everything in
+> Vectorize would n eed it, etc)
+>
+> And in case folks want more evidence that reasonable llvm developers need
+> something that just gives easy and right answers, see
+> https://reviews.llvm.org/D22547 from just yesterday :)
+>
+> To move this along, i will go build the analysis (I already have it mostly
+> done, actually).  If someone updates our docs to make this stuff clear and
+> obvious, that would be wonderful :)
+>
+> The analysis currently computes, internally, for a given BB:
+>
+> EarliestLoadHoistBarrier (used to see if you can move something out of a
+> block)
+> LatestLoadHoistBarrier (used to find the latest safe insertion point in a
+> block, if any)
+> EarliestStoreSinkBarrier (insertion)
+> LatestStoreSinkBarrier (movement)
+>
+>
+> (stores are maythrow dependent, loads are
+> isGuaranteedToTransferExecutionToSuccessor dependent)
+>
+> I'm still coming up with the external API, the users all want to know
+> either:
+>
+> 1. Can i move a load up out of this block to a direct predecessor
+> 2. Can i move a store down out of this block to a direct successor
+>
+> I would argue that we should have this analysis *only* report the EBB
+> information.  Doing this in the form of the information you've mentioned is
+> fine, but I would not want to see this become our deref analysis for
+> instance.  I think that needs to be a separate analysis which is well
+> layered on top of this one.  (i.e. once I encounter a hoist barrier, I need
+> to then ask if a load is safe to speculate beyond that point as a separate
+> question.)
+>
+>
+> GVN's current load PRE is complex to get "right" from it's current
+> standpoint, the APi that will provide the easiest way to fix it will be:
+>
+> 3. What is the latest insertion point in a block for a load, if it is safe
+> (IE the block does not end in an instruction you cannot move the load
+> before).
+>
+> Nothing is doing global store sinking right now that i see, so nothing
+> needs the analogous store api.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 21 Jul 2016 12:57:22 -0700
+Message-ID: <CAMiUf7dEiw+KxPdHz8T6CVaU0vEHMzFMaMo0dBXTwOJx=-J-Eg@mail.gmail.com>
+
+Hi Daniel,
+
+On Thu, Jul 21, 2016 at 12:17 PM, Daniel Berlin <dberlin at dberlin.org> wrote:
+> Okay, so it sounds like it might actually be better to be even more low
+> level, call it "ExtendedBBInfo" or something, and rename what it provides to
+> be more clearly structural:
+>
+> A. Inst * FirstIsGuaranteedToTransferExecutionToSuccessor(BB) (naming
+> bikeshed open on this one :P)
+> B. Inst * LastIsGuaranteedToTransferExecutionToSuccessor(BB)
+> C. Inst *FirstMayThrow(BB)
+> D. Inst *LastMayThrow(BB)
+
+Why would something be separately interested in C over A or D over B?
+IOW, if you're looking for a "side exit" then isn't a may-throw call
+is just one form of NOT(IsGuaranteedToTransferExecutionToSuccessor)?
+
+Btw, I think todays implementation of
+IsGuaranteedToTransferExecutionToSuccessor is fairly conservative
+(IIRC it also considers volatile loads / stores as potentially
+non-terminating).
+
+-- Sanjoy
+
+>
+>
+> Most things want to know if a given inst is before or after these.
+>
+> Since we have to touch the entire set of instructions for a bb anyway, we
+> could also provide dominates (like orderedbasicblock) to give you the answer
+> to that question for free (otherwise everything has to rewalk the entire
+> inst list again)
+>
+> Rather than make it part of the API for this class, this would basically be
+> making OrderedBasicBlock an interface, and this class happens to be able to
+> provide a pointer to something satisfying that interface as well.
+>
+> (IE getOrderedBasicBlock() on EBBInfo will return you something that  has
+> locallyDominates())
+>
+>
+>
+>
+> On Thu, Jul 21, 2016 at 11:59 AM, Philip Reames <listmail at philipreames.com>
+> wrote:
+>>
+>>
+>>
+>> On 07/21/2016 10:30 AM, Daniel Berlin wrote:
+>>
+>>
+>>
+>> On Thu, Jul 21, 2016 at 9:39 AM, Daniel Berlin <dberlin at dberlin.org>
+>> wrote:
+>>>
+>>>
+>>>
+>>> On Thu, Jul 21, 2016 at 9:26 AM, Andrew Trick <atrick at apple.com> wrote:
+>>>>
+>>>>
+>>>> On Jul 21, 2016, at 7:45 AM, Philip Reames <listmail at philipreames.com>
+>>>> wrote:
+>>>>
+>>>> Joining in very late, but the tangent here has been interesting (if
+>>>> rather OT for the original thread).
+>>>>
+>>>> I agree with Danny that we might want to take a close look at how we
+>>>> model things like maythrow calls, no return, and other implicit control
+>>>> flow.  I'm not convinced that moving to a pure explicit model is the right
+>>>> idea because we get a lot of gain in practice from being able to reason
+>>>> about what are essentially a limited form of extended basic blocks.  I would
+>>>> welcome a design discussion about this, preferably in person, but also don't
+>>>> want to block any current (or future honestly) work on this until we have a
+>>>> reasonable firm plan of action.
+>>>>
+>>>> One idea would be to explicitly acknowledge that our "basic blocks" are
+>>>> actually "extended basic blocks" with internal exits due to exception
+>>>> propagation, noreturn, and (recently) guards.  I could see a couple of
+>>>> implementation strategies here:
+>>>> 1) Extend BasicBlock to explicitly track potential early exiting
+>>>> instructions.  This would probably have to be conservative so that things
+>>>> like nothrow inference aren't required to update all callers in one go.
+>>>> 2) Conservative assume that BasicBlock has an unknown number of early
+>>>> exiting instructions and write an analysis pass which answers questions
+>>>> about where those early exits are.  Any pass which does code motion would
+>>>> require this analysis.  (This is essentially the principled version of our
+>>>> current hacks.)
+>>>>
+>>>>
+>>>> This analysis can be lazy/incremental. Most passes only do “safe”
+>>>> speculation and code sinking without side effects.
+>>>
+>>>
+>>> While I agree it can be lazy, and should be an analysis, i'm, again,
+>>> really not sure which passes you are thinking about here that do code
+>>> sinking/speculation that won't need it.
+>>>
+>>> Here's the list definitely needing it right now:
+>>> GVN
+>>> GVNHoist
+>>> LICM
+>>> LoadCombine
+>>> LoopReroll
+>>> LoopUnswitch
+>>> LoopVersioningLICM
+>>> MemCpyOptimizer
+>>> MergedLoadStoreMotion
+>>> Sink
+>>>
+>>> The list is almost certainly larger than this, this was a pretty trivial
+>>> grep and examination.
+>>> (and doesn't take into account bugs, etc)
+>>>
+>>
+>>
+>> (Note, this list is stuff in the Scalar directory only. Everything in
+>> Vectorize would n eed it, etc)
+>>
+>> And in case folks want more evidence that reasonable llvm developers need
+>> something that just gives easy and right answers, see
+>> https://reviews.llvm.org/D22547 from just yesterday :)
+>>
+>> To move this along, i will go build the analysis (I already have it mostly
+>> done, actually).  If someone updates our docs to make this stuff clear and
+>> obvious, that would be wonderful :)
+>>
+>> The analysis currently computes, internally, for a given BB:
+>>
+>> EarliestLoadHoistBarrier (used to see if you can move something out of a
+>> block)
+>> LatestLoadHoistBarrier (used to find the latest safe insertion point in a
+>> block, if any)
+>> EarliestStoreSinkBarrier (insertion)
+>> LatestStoreSinkBarrier (movement)
+>>
+>>
+>> (stores are maythrow dependent, loads are
+>> isGuaranteedToTransferExecutionToSuccessor dependent)
+>>
+>> I'm still coming up with the external API, the users all want to know
+>> either:
+>>
+>> 1. Can i move a load up out of this block to a direct predecessor
+>> 2. Can i move a store down out of this block to a direct successor
+>>
+>> I would argue that we should have this analysis *only* report the EBB
+>> information.  Doing this in the form of the information you've mentioned is
+>> fine, but I would not want to see this become our deref analysis for
+>> instance.  I think that needs to be a separate analysis which is well
+>> layered on top of this one.  (i.e. once I encounter a hoist barrier, I need
+>> to then ask if a load is safe to speculate beyond that point as a separate
+>> question.)
+>>
+>>
+>> GVN's current load PRE is complex to get "right" from it's current
+>> standpoint, the APi that will provide the easiest way to fix it will be:
+>>
+>> 3. What is the latest insertion point in a block for a load, if it is safe
+>> (IE the block does not end in an instruction you cannot move the load
+>> before).
+>>
+>> Nothing is doing global store sinking right now that i see, so nothing
+>> needs the analogous store api.
+>>
+>>
+>
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Sanjoy Das via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 21 Jul 2016 13:03:14 -0700
+Message-ID: <CAMiUf7eYp5kJSbP66ed7HTFT1xR4ZkfZ55srZOUs4W5+y5eEHA@mail.gmail.com>
+
+On Thu, Jul 21, 2016 at 12:57 PM, Sanjoy Das
+<sanjoy at playingwithpointers.com> wrote:
+> Hi Daniel,
+>
+> On Thu, Jul 21, 2016 at 12:17 PM, Daniel Berlin <dberlin at dberlin.org> wrote:
+>> Okay, so it sounds like it might actually be better to be even more low
+>> level, call it "ExtendedBBInfo" or something, and rename what it provides to
+>> be more clearly structural:
+>>
+>> A. Inst * FirstIsGuaranteedToTransferExecutionToSuccessor(BB) (naming
+>> bikeshed open on this one :P)
+>> B. Inst * LastIsGuaranteedToTransferExecutionToSuccessor(BB)
+>> C. Inst *FirstMayThrow(BB)
+>> D. Inst *LastMayThrow(BB)
+>
+> Why would something be separately interested in C over A or D over B?
+> IOW, if you're looking for a "side exit" then isn't a may-throw call
+> is just one form of NOT(IsGuaranteedToTransferExecutionToSuccessor)?
+
+Ah, never mind, we can DSE across non-terminating calls but can't do
+that across maythrow:
+
+*x = 40;
+while(1);  // behind a nounwind call
+*x = 50;
+
+==>
+
+// *x = 40;
+while(1);  // behind a nounwind call
+*x = 50;
+
+is okay (though mildly questionable), but
+
+*x = 40;
+may_throw();
+*x = 50;
+
+==>
+
+// *x = 40;
+may_throw();  // the frame that catches the exception can inspect *x
+*x = 50;
+
+is not okay, so maythrow is not "just another form of non-terminating
+action" as I just said.
+
+I wonder if there are optimizations that are legal across maythrow
+calls that don't work across may_never_terminate calls.
+
+-- Sanjoy
+
+
+
+
+>
+> Btw, I think todays implementation of
+> IsGuaranteedToTransferExecutionToSuccessor is fairly conservative
+> (IIRC it also considers volatile loads / stores as potentially
+> non-terminating).
+>
+> -- Sanjoy
+>
+>>
+>>
+>> Most things want to know if a given inst is before or after these.
+>>
+>> Since we have to touch the entire set of instructions for a bb anyway, we
+>> could also provide dominates (like orderedbasicblock) to give you the answer
+>> to that question for free (otherwise everything has to rewalk the entire
+>> inst list again)
+>>
+>> Rather than make it part of the API for this class, this would basically be
+>> making OrderedBasicBlock an interface, and this class happens to be able to
+>> provide a pointer to something satisfying that interface as well.
+>>
+>> (IE getOrderedBasicBlock() on EBBInfo will return you something that  has
+>> locallyDominates())
+>>
+>>
+>>
+>>
+>> On Thu, Jul 21, 2016 at 11:59 AM, Philip Reames <listmail at philipreames.com>
+>> wrote:
+>>>
+>>>
+>>>
+>>> On 07/21/2016 10:30 AM, Daniel Berlin wrote:
+>>>
+>>>
+>>>
+>>> On Thu, Jul 21, 2016 at 9:39 AM, Daniel Berlin <dberlin at dberlin.org>
+>>> wrote:
+>>>>
+>>>>
+>>>>
+>>>> On Thu, Jul 21, 2016 at 9:26 AM, Andrew Trick <atrick at apple.com> wrote:
+>>>>>
+>>>>>
+>>>>> On Jul 21, 2016, at 7:45 AM, Philip Reames <listmail at philipreames.com>
+>>>>> wrote:
+>>>>>
+>>>>> Joining in very late, but the tangent here has been interesting (if
+>>>>> rather OT for the original thread).
+>>>>>
+>>>>> I agree with Danny that we might want to take a close look at how we
+>>>>> model things like maythrow calls, no return, and other implicit control
+>>>>> flow.  I'm not convinced that moving to a pure explicit model is the right
+>>>>> idea because we get a lot of gain in practice from being able to reason
+>>>>> about what are essentially a limited form of extended basic blocks.  I would
+>>>>> welcome a design discussion about this, preferably in person, but also don't
+>>>>> want to block any current (or future honestly) work on this until we have a
+>>>>> reasonable firm plan of action.
+>>>>>
+>>>>> One idea would be to explicitly acknowledge that our "basic blocks" are
+>>>>> actually "extended basic blocks" with internal exits due to exception
+>>>>> propagation, noreturn, and (recently) guards.  I could see a couple of
+>>>>> implementation strategies here:
+>>>>> 1) Extend BasicBlock to explicitly track potential early exiting
+>>>>> instructions.  This would probably have to be conservative so that things
+>>>>> like nothrow inference aren't required to update all callers in one go.
+>>>>> 2) Conservative assume that BasicBlock has an unknown number of early
+>>>>> exiting instructions and write an analysis pass which answers questions
+>>>>> about where those early exits are.  Any pass which does code motion would
+>>>>> require this analysis.  (This is essentially the principled version of our
+>>>>> current hacks.)
+>>>>>
+>>>>>
+>>>>> This analysis can be lazy/incremental. Most passes only do “safe”
+>>>>> speculation and code sinking without side effects.
+>>>>
+>>>>
+>>>> While I agree it can be lazy, and should be an analysis, i'm, again,
+>>>> really not sure which passes you are thinking about here that do code
+>>>> sinking/speculation that won't need it.
+>>>>
+>>>> Here's the list definitely needing it right now:
+>>>> GVN
+>>>> GVNHoist
+>>>> LICM
+>>>> LoadCombine
+>>>> LoopReroll
+>>>> LoopUnswitch
+>>>> LoopVersioningLICM
+>>>> MemCpyOptimizer
+>>>> MergedLoadStoreMotion
+>>>> Sink
+>>>>
+>>>> The list is almost certainly larger than this, this was a pretty trivial
+>>>> grep and examination.
+>>>> (and doesn't take into account bugs, etc)
+>>>>
+>>>
+>>>
+>>> (Note, this list is stuff in the Scalar directory only. Everything in
+>>> Vectorize would n eed it, etc)
+>>>
+>>> And in case folks want more evidence that reasonable llvm developers need
+>>> something that just gives easy and right answers, see
+>>> https://reviews.llvm.org/D22547 from just yesterday :)
+>>>
+>>> To move this along, i will go build the analysis (I already have it mostly
+>>> done, actually).  If someone updates our docs to make this stuff clear and
+>>> obvious, that would be wonderful :)
+>>>
+>>> The analysis currently computes, internally, for a given BB:
+>>>
+>>> EarliestLoadHoistBarrier (used to see if you can move something out of a
+>>> block)
+>>> LatestLoadHoistBarrier (used to find the latest safe insertion point in a
+>>> block, if any)
+>>> EarliestStoreSinkBarrier (insertion)
+>>> LatestStoreSinkBarrier (movement)
+>>>
+>>>
+>>> (stores are maythrow dependent, loads are
+>>> isGuaranteedToTransferExecutionToSuccessor dependent)
+>>>
+>>> I'm still coming up with the external API, the users all want to know
+>>> either:
+>>>
+>>> 1. Can i move a load up out of this block to a direct predecessor
+>>> 2. Can i move a store down out of this block to a direct successor
+>>>
+>>> I would argue that we should have this analysis *only* report the EBB
+>>> information.  Doing this in the form of the information you've mentioned is
+>>> fine, but I would not want to see this become our deref analysis for
+>>> instance.  I think that needs to be a separate analysis which is well
+>>> layered on top of this one.  (i.e. once I encounter a hoist barrier, I need
+>>> to then ask if a load is safe to speculate beyond that point as a separate
+>>> question.)
+>>>
+>>>
+>>> GVN's current load PRE is complex to get "right" from it's current
+>>> standpoint, the APi that will provide the easiest way to fix it will be:
+>>>
+>>> 3. What is the latest insertion point in a block for a load, if it is safe
+>>> (IE the block does not end in an instruction you cannot move the load
+>>> before).
+>>>
+>>> Nothing is doing global store sinking right now that i see, so nothing
+>>> needs the analogous store api.
+>>>
+>>>
+>>
+>
+>
+>
+> --
+> Sanjoy Das
+> http://playingwithpointers.com
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Philip Reames via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 21 Jul 2016 16:25:44 -0700
+Message-ID: <579159F8.9040700@philipreames.com>
+
+It sounds like this new analysis could basically subsume the existing 
+OrderedBasicBlock.
+
+Thinking about update semantics, what types of updates need to be 
+recorded to make this efficient?
+- Adding maythrow instructions is obvious required, figuring out how to 
+update clearly requires OBB info.
+- Adding arithmetic instructions - only requires OBB update
+
+I'm thinking that some form of lazy update might be the best path 
+forward here.  Have the results re-calculated via a linear scan of the 
+block only once a) a change has happened and been marked and b) the 
+request information is required.  This would allow batch updates for 
+instance.  We could potentially try to incremental update the motion 
+barriers, but that seems like potentially too much work.
+
+Also, I'm now thinking that first and last isn't enough information.  
+Once I ask the speculation question, I think need to ask what the *next* 
+ordering barrier is.  I thinking code of the following variety:
+for block I want to skip:
+   if not has ordering barrier:
+     continue
+   if can speculate over block
+     continue
+   barrier = last barrier in block
+   while can speculate over barrier:
+     barrier = previous barrier
+   return next(barrier) as insert pt
+return first instruction in function entry
+
+On 07/21/2016 12:17 PM, Daniel Berlin wrote:
+> Okay, so it sounds like it might actually be better to be even more 
+> low level, call it "ExtendedBBInfo" or something, and rename what it 
+> provides to be more clearly structural:
+>
+> A. Inst * FirstIsGuaranteedToTransferExecutionToSuccessor(BB) (naming 
+> bikeshed open on this one :P)
+> B. Inst * LastIsGuaranteedToTransferExecutionToSuccessor(BB)
+> C. Inst *FirstMayThrow(BB)
+> D. Inst *LastMayThrow(BB)
+>
+>
+> Most things want to know if a given inst is before or after these.
+>
+> Since we have to touch the entire set of instructions for a bb anyway, 
+> we could also provide dominates (like orderedbasicblock) to give you 
+> the answer to that question for free (otherwise everything has to 
+> rewalk the entire inst list again)
+>
+> Rather than make it part of the API for this class, this would 
+> basically be making OrderedBasicBlock an interface, and this class 
+> happens to be able to provide a pointer to something satisfying that 
+> interface as well.
+>
+> (IE getOrderedBasicBlock() on EBBInfo will return you something that 
+>  has locallyDominates())
+>
+>
+>
+>
+> On Thu, Jul 21, 2016 at 11:59 AM, Philip Reames 
+> <listmail at philipreames.com > wrote:
+>
+>
+>
+>     On 07/21/2016 10:30 AM, Daniel Berlin wrote:
+>>
+>>
+>>     On Thu, Jul 21, 2016 at 9:39 AM, Daniel Berlin
+>>     <dberlin at dberlin.org > wrote:
+>>
+>>
+>>
+>>         On Thu, Jul 21, 2016 at 9:26 AM, Andrew Trick
+>>         <atrick at apple.com > wrote:
+>>
+>>
+>>>             On Jul 21, 2016, at 7:45 AM, Philip Reames
+>>>             <listmail at philipreames.com
+>>>             > wrote:
+>>>
+>>>             Joining in very late, but the tangent here has been
+>>>             interesting (if rather OT for the original thread).
+>>>
+>>>             I agree with Danny that we might want to take a close
+>>>             look at how we model things like maythrow calls, no
+>>>             return, and other implicit control flow.  I'm not
+>>>             convinced that moving to a pure explicit model is the
+>>>             right idea because we get a lot of gain in practice from
+>>>             being able to reason about what are essentially a
+>>>             limited form of extended basic blocks.  I would welcome
+>>>             a design discussion about this, preferably in person,
+>>>             but also don't want to block any current (or future
+>>>             honestly) work on this until we have a reasonable firm
+>>>             plan of action.
+>>>
+>>>             One idea would be to explicitly acknowledge that our
+>>>             "basic blocks" are actually "extended basic blocks" with
+>>>             internal exits due to exception propagation, noreturn,
+>>>             and (recently) guards.  I could see a couple of
+>>>             implementation strategies here:
+>>>             1) Extend BasicBlock to explicitly track potential early
+>>>             exiting instructions. This would probably have to be
+>>>             conservative so that things like nothrow inference
+>>>             aren't required to update all callers in one go.
+>>>             2) Conservative assume that BasicBlock has an unknown
+>>>             number of early exiting instructions and write an
+>>>             analysis pass which answers questions about where those
+>>>             early exits are.  Any pass which does code motion would
+>>>             require this analysis.  (This is essentially the
+>>>             principled version of our current hacks.)
+>>
+>>             This analysis can be lazy/incremental. Most passes only
+>>             do “safe” speculation and code sinking without side effects.
+>>
+>>
+>>         While I agree it can be lazy, and should be an analysis, i'm,
+>>         again, really not sure which passes you are thinking about
+>>         here that do code sinking/speculation that won't need it.
+>>
+>>         Here's the list definitely needing it right now:
+>>         GVN
+>>         GVNHoist
+>>         LICM
+>>         LoadCombine
+>>         LoopReroll
+>>         LoopUnswitch
+>>         LoopVersioningLICM
+>>         MemCpyOptimizer
+>>         MergedLoadStoreMotion
+>>         Sink
+>>
+>>         The list is almost certainly larger than this, this was a
+>>         pretty trivial grep and examination.
+>>         (and doesn't take into account bugs, etc)
+>>
+>>
+>>
+>>     (Note, this list is stuff in the Scalar directory only.
+>>     Everything in Vectorize would n eed it, etc)
+>>
+>>     And in case folks want more evidence that reasonable llvm
+>>     developers need something that just gives easy and right answers,
+>>     see https://reviews.llvm.org/D22547 from just yesterday :)
+>>
+>>     To move this along, i will go build the analysis (I already have
+>>     it mostly done, actually).  If someone updates our docs to make
+>>     this stuff clear and obvious, that would be wonderful :)
+>>
+>>     The analysis currently computes, internally, for a given BB:
+>>
+>>     EarliestLoadHoistBarrier (used to see if you can move something
+>>     out of a block)
+>>     LatestLoadHoistBarrier (used to find the latest safe insertion
+>>     point in a block, if any)
+>>     EarliestStoreSinkBarrier (insertion)
+>>     LatestStoreSinkBarrier (movement)
+>>
+>>
+>>     (stores are maythrow dependent, loads are
+>>     isGuaranteedToTransferExecutionToSuccessor dependent)
+>>
+>>     I'm still coming up with the external API, the users all want to
+>>     know either:
+>>
+>>     1. Can i move a load up out of this block to a direct predecessor
+>>     2. Can i move a store down out of this block to a direct successor
+>     I would argue that we should have this analysis *only* report the
+>     EBB information.  Doing this in the form of the information you've
+>     mentioned is fine, but I would not want to see this become our
+>     deref analysis for instance.  I think that needs to be a separate
+>     analysis which is well layered on top of this one.  (i.e. once I
+>     encounter a hoist barrier, I need to then ask if a load is safe to
+>     speculate beyond that point as a separate question.)
+>>
+>>     GVN's current load PRE is complex to get "right" from it's
+>>     current standpoint, the APi that will provide the easiest way to
+>>     fix it will be:
+>>
+>>     3. What is the latest insertion point in a block for a load, if
+>>     it is safe (IE the block does not end in an instruction you
+>>     cannot move the load before).
+>>
+>>     Nothing is doing global store sinking right now that i see, so
+>>     nothing needs the analogous store api.
+<!-- horizontal-rule -->
+
+From: llvm-dev at lists.llvm.org (Daniel Berlin via llvm-dev)
+Subject: [llvm-dev] RFC: Strong GC References in LLVM
+Date: Thu, 21 Jul 2016 17:14:21 -0700
+Message-ID: <CAF4BwTW5dhAAKsObr52jJefnb_wBYF3E4xN7VckEPZDQXa4TMA@mail.gmail.com>
+
+On Thu, Jul 21, 2016 at 4:25 PM, Philip Reames <listmail at philipreames.com>
+wrote:
+
+> It sounds like this new analysis could basically subsume the existing
+> OrderedBasicBlock.
+>
+> Thinking about update semantics, what types of updates need to be recorded
+> to make this efficient?
+> - Adding maythrow instructions is obvious required, figuring out how to
+> update clearly requires OBB info.
+>
+
+Yup.
+
+
+> - Adding arithmetic instructions - only requires OBB update
+>
+
+This is possible to do by skip numbering and using uint64.
+
+If a given pass performs only insertafter calls, you can show that you can
+add tons of instructions with O(1) updates by skip-numbering
+Same with only insertbefore.
+You can use the same numbering scheme for both, and just add/subtract 1 in
+the right places until you run out of space.  With int64 as the numbers,
+it's "a lot of places" :)
+
+If you allow interspersing of insertbefore/insertafter, the numbering
+scheme is more complex, and you can only insert max of log(n) instructions
+between two instructions before you must renumber.
+
+(this is just using previous inst number+next inst number/2 as the new
+number)
+
+
+Whether any of this is worth it,  ¯\_(ツ)_/¯
+
+I'll probably start without it and we can do it if it's too slow.
+
+
+
+> I'm thinking that some form of lazy update might be the best path forward
+> here.  Have the results re-calculated via a linear scan of the block only
+> once a) a change has happened and been marked and b) the request
+> information is required.  This would allow batch updates for instance.  We
+> could potentially try to incremental update the motion barriers, but that
+> seems like potentially too much work.
+>
+Yup.
+
+
+
+
+>
+> Also, I'm now thinking that first and last isn't enough information.  Once
+> I ask the speculation question, I think need to ask what the *next*
+> ordering barrier is.  I thinking code of the following variety:
+> for block I want to skip:
+>   if not has ordering barrier:
+>     continue
+>   if can speculate over block
+>     continue
+>   barrier = last barrier in block
+>   while can speculate over barrier:
+>     barrier = previous barrier
+>   return next(barrier) as insert pt
+> return first instruction in function entry
+>
+
+
+So, so far nothing tries to do that.
+
+It's easy enough to do though, we can just maintain unordered maps of
+ inst, number, and ordered maps of number, inst (assuming we allow for
+incremental update) per block.
+
+Or at least, this is the "simple" way. You can do it in a better time query
+time bound by unordered maps of inst, {number, next/last inst} (IE you give
+us the current thing we gave you, we tell you the next or last thing from
+it).
+This is not sane to incrementally update though.
+
+
+
+
+>
+>
+> On 07/21/2016 12:17 PM, Daniel Berlin wrote:
+>
+> Okay, so it sounds like it might actually be better to be even more low
+> level, call it "ExtendedBBInfo" or something, and rename what it provides
+> to be more clearly structural:
+>
+> A. Inst * FirstIsGuaranteedToTransferExecutionToSuccessor(BB) (naming
+> bikeshed open on this one :P)
+> B. Inst * LastIsGuaranteedToTransferExecutionToSuccessor(BB)
+> C. Inst *FirstMayThrow(BB)
+> D. Inst *LastMayThrow(BB)
+>
+>
+> Most things want to know if a given inst is before or after these.
+>
+> Since we have to touch the entire set of instructions for a bb anyway, we
+> could also provide dominates (like orderedbasicblock) to give you the
+> answer to that question for free (otherwise everything has to rewalk the
+> entire inst list again)
+>
+> Rather than make it part of the API for this class, this would basically
+> be making OrderedBasicBlock an interface, and this class happens to be able
+> to provide a pointer to something satisfying that interface as well.
+>
+> (IE getOrderedBasicBlock() on EBBInfo will return you something that  has
+> locallyDominates())
+>
+>
+>
+>
+> On Thu, Jul 21, 2016 at 11:59 AM, Philip Reames <listmail at philipreames.com
+> > wrote:
+>
+>>
+>>
+>> On 07/21/2016 10:30 AM, Daniel Berlin wrote:
+>>
+>>
+>>
+>> On Thu, Jul 21, 2016 at 9:39 AM, Daniel Berlin < <dberlin at dberlin.org>
+>> dberlin at dberlin.org> wrote:
+>>
+>>>
+>>>
+>>> On Thu, Jul 21, 2016 at 9:26 AM, Andrew Trick < <atrick at apple.com>
+>>> atrick at apple.com> wrote:
+>>>
+>>>>
+>>>> On Jul 21, 2016, at 7:45 AM, Philip Reames <
+>>>> <listmail at philipreames.com>listmail at philipreames.com> wrote:
+>>>>
+>>>> Joining in very late, but the tangent here has been interesting (if
+>>>> rather OT for the original thread).
+>>>>
+>>>> I agree with Danny that we might want to take a close look at how we
+>>>> model things like maythrow calls, no return, and other implicit control
+>>>> flow.  I'm not convinced that moving to a pure explicit model is the right
+>>>> idea because we get a lot of gain in practice from being able to reason
+>>>> about what are essentially a limited form of extended basic blocks.  I
+>>>> would welcome a design discussion about this, preferably in person, but
+>>>> also don't want to block any current (or future honestly) work on this
+>>>> until we have a reasonable firm plan of action.
+>>>>
+>>>> One idea would be to explicitly acknowledge that our "basic blocks" are
+>>>> actually "extended basic blocks" with internal exits due to exception
+>>>> propagation, noreturn, and (recently) guards.  I could see a couple of
+>>>> implementation strategies here:
+>>>> 1) Extend BasicBlock to explicitly track potential early exiting
+>>>> instructions.  This would probably have to be conservative so that things
+>>>> like nothrow inference aren't required to update all callers in one go.
+>>>> 2) Conservative assume that BasicBlock has an unknown number of early
+>>>> exiting instructions and write an analysis pass which answers questions
+>>>> about where those early exits are.  Any pass which does code motion would
+>>>> require this analysis.  (This is essentially the principled version of our
+>>>> current hacks.)
+>>>>
+>>>>
+>>>> This analysis can be lazy/incremental. Most passes only do “safe”
+>>>> speculation and code sinking without side effects.
+>>>>
+>>>
+>>> While I agree it can be lazy, and should be an analysis, i'm, again,
+>>> really not sure which passes you are thinking about here that do code
+>>> sinking/speculation that won't need it.
+>>>
+>>> Here's the list definitely needing it right now:
+>>> GVN
+>>> GVNHoist
+>>> LICM
+>>> LoadCombine
+>>> LoopReroll
+>>> LoopUnswitch
+>>> LoopVersioningLICM
+>>> MemCpyOptimizer
+>>> MergedLoadStoreMotion
+>>> Sink
+>>>
+>>> The list is almost certainly larger than this, this was a pretty trivial
+>>> grep and examination.
+>>> (and doesn't take into account bugs, etc)
+>>>
+>>>
+>>
+>> (Note, this list is stuff in the Scalar directory only. Everything in
+>> Vectorize would n eed it, etc)
+>>
+>> And in case folks want more evidence that reasonable llvm developers need
+>> something that just gives easy and right answers, see
+>> <https://reviews.llvm.org/D22547>https://reviews.llvm.org/D22547 from
+>> just yesterday :)
+>>
+>> To move this along, i will go build the analysis (I already have it
+>> mostly done, actually).  If someone updates our docs to make this stuff
+>> clear and obvious, that would be wonderful :)
+>>
+>> The analysis currently computes, internally, for a given BB:
+>>
+>> EarliestLoadHoistBarrier (used to see if you can move something out of a
+>> block)
+>> LatestLoadHoistBarrier (used to find the latest safe insertion point in a
+>> block, if any)
+>> EarliestStoreSinkBarrier (insertion)
+>> LatestStoreSinkBarrier (movement)
+>>
+>>
+>> (stores are maythrow dependent, loads are
+>> isGuaranteedToTransferExecutionToSuccessor dependent)
+>>
+>> I'm still coming up with the external API, the users all want to know
+>> either:
+>>
+>> 1. Can i move a load up out of this block to a direct predecessor
+>> 2. Can i move a store down out of this block to a direct successor
+>>
+>> I would argue that we should have this analysis *only* report the EBB
+>> information.  Doing this in the form of the information you've mentioned is
+>> fine, but I would not want to see this become our deref analysis for
+>> instance.  I think that needs to be a separate analysis which is well
+>> layered on top of this one.  (i.e. once I encounter a hoist barrier, I need
+>> to then ask if a load is safe to speculate beyond that point as a separate
+>> question.)
+>>
+>>
+>> GVN's current load PRE is complex to get "right" from it's current
+>> standpoint, the APi that will provide the easiest way to fix it will be:
+>>
+>> 3. What is the latest insertion point in a block for a load, if it is
+>> safe (IE the block does not end in an instruction you cannot move the load
+>> before).
+>>
+>> Nothing is doing global store sinking right now that i see, so nothing
+>> needs the analogous store api.

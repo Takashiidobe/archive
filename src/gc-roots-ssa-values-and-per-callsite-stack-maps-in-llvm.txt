@@ -1,0 +1,946 @@
+---
+title: GC Roots, SSA Values, and Per-Callsite Stack Maps in LLVM
+topic: Compilers
+author: 7 participants
+origin: llvm-dev
+---
+From: viridia at gmail.com (Talin)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Wed, 6 Jul 2011 15:24:51 -0700
+Message-ID: <CABwJDd=0vcuMDDrkM9-U7BdegngT4R8qUM=Gv6qLdinwB8ctUA@mail.gmail.com>
+
+*Motivation & Abstract*
+
+It has been observed by a number of LLVM users that the current garbage
+collection framework requires frontends to generate complex and inefficient
+code. This is primarily due to the fact that only allocas can be stack roots
+- it is not possible to trace SSA values directly. Because of this
+limitation, a frontend wanting to support garbage collection has to manually
+copy any SSA values containing potential roots to memory before each call
+instruction (or other 'safe point'), and reload them back into SSA values
+after the call instruction.
+
+*Background: How the inability to trace SSA values degrades efficiency.*
+
+Although it would be ideal if there was a way for registers to be traced
+directly, in practice this is very difficult, for a number of reasons - for
+one thing, it requires the collector to have knowledge of the register file
+of the current processor. It is much simpler if all garbage collection roots
+can be identified by an address in memory. Doing this requires that before
+each safe point, all register values must be spilled to memory.
+
+Although this may seem inefficient, in practice it need not be: since most
+processors have a relatively small register file, chances are that only a
+few local variables will be live in registers at any given point. Regardless
+of how deep the stack is (that is, how many call frames there are and how
+many local variables there are in each frame), the most you should ever need
+to copy to memory is the entire register file - less if some of the
+registers contain non-root values such as integers, or dead values.
+
+An additional optimization can be obtained if we realize that in most
+collectors, the *current* call frame can be treated as a special case. A
+collection cycle only happens inside one of the collector's runtime utility
+functions, and those functions can be written in such a way as to not
+require tracing. So it is only the *parent* of the current call frame, and
+its ancestors, that need to be traced.
+
+Unfortunately, reaching this theoretical point of maximum efficiency
+requires a lot of knowledge about which local variables are in registers at
+any given moment, and which values are live. LLVM-based frontends do not, as
+rule, have this knowledge. This requires the frontend to be extremely
+conservative and pessimistic - it has to treat every SSA value as if it were
+in a register, and copy it to a stack location whether it really needs to or
+not. Further, because copying collectors can modify object addresses, the
+temporary copy on the stack has to be moved back into an SSA value
+afterwards.
+
+The end result is that if you look at a disassembled code for a typical
+function, the generated code is a mess - it will have dozens of additional
+allocas at the beginning of the function, each with their own call to
+llvm.gcroot(), and each initialized to a "safe" value. And each call to a
+subroutine is surrounded by a bunch of extra stores and loads. There's so
+much extra clutter that the code is hard to read.
+
+*Background: Explicit Lifetimes for Roots*
+*
+*
+Another problem with the current LLVM approach for handling stack roots has
+to do with the way that you signal to LLVM that a given stack root is going
+out of scope - which is by assigning NULL to the pointer. Theoretically,
+this extra store shouldn't be necessary, as long as your tracer can handle
+the case where different safe points within the same function can have
+different stack maps (which is fairly easy to do in the current framework).
+That is, if there was a way to communicate to LLVM the region for which a
+given stack root was in scope, then the GC strategy could simply remove that
+variable from the stack map for all safe points which are outside that
+region. No store would be needed.
+*
+*
+*Background: What is a root?*
+*
+*
+Many language runtimes make the assumption that all roots are simple
+pointers. For example, in Java, there are really only two kinds of data:
+primitive numerical types (floats and ints), and objects. Furthermore, all
+objects are type-tagged, so tracing is very simple: If you see a pointer,
+and it's non-null, trace it.
+
+However, some languages have a richer set of internal data types, which can
+impact garbage collection. Three fairly common examples come to mind:
+
+   - LISP - a pointer field can either hold an actual pointer or a small
+   integer. The least significant bit of the pointer is used to determine which
+   type it is.
+   - Tagged unions - many languages support "tagged unions" or "disjoint
+   types". These generally consist of a small struct containing a bitfield and
+   a "payload" area, where the payload area is as large as the largest type in
+   the union. The bitfield is used to determine what type is currently stored
+   in the payload - this affects garbage collection because the collector needs
+   to examine the bitfield in order to determine if the payload contains
+   pointers or not.
+   - Variable-length arrays. These generally contain a 'size' field that
+   determines how many elements are in the array. If the array contains
+   traceable objects, the collector needs to examine the 'size' field in order
+   to determine how many values to trace. (While it is possible that you could
+   get around this by initializing unused array elements to null, in practice
+   this would slow down many array operations.)
+
+Currently LLVM puts no restriction on the type of data that can be a root -
+in other words, a root is "whatever the frontend says is a root".
+Furthermore, the llvm.gcroot() intrinsic allows arbitrary metadata to be
+associated with each root, making it relatively easy to handle non-tagged
+data types - the frontend can use this metadata argument to pass a table of
+descriptors which tells the collector how to trace that specific value.
+
+Take the case of tagged unions as an example. We can declare the entire
+tagged union struct to be a "root", meaning that what gets passed to the
+collector is not the address of the payload area, but the address of the
+whole union struct. The collector knows how to examine the bitfield and
+trace the payload area because of the metadata that is associated with that
+root - it won't assume that the root address is the address of a pointer.
+
+Now, in practice, the only LLVM data types that will ever be roots are
+pointers and structs. In the latter case, this will most often be structs
+containing pointers, but this won't always be the case (Imagine a tagged
+union containing both pointer and non-pointer members, but whose largest
+member contains no pointers.)
+
+In general, it would be best if LLVM treated roots opaquely - that is, it
+should not attempt to interpret the contents of the root, but should instead
+just pass it through to the collector.
+
+*Overall Proposal: Support marking SSA values as roots (an evolutionary
+approach)*
+
+My proposal consists of three rather significant changes to LLVM:
+
+   - Allow frontends to mark SSA values - or even portions of SSA values -
+   as stack roots.
+   - For alloca roots, add a way to communicate to LLVM when a root goes out
+   of scope.
+   - Transfer the responsibility for copying stack roots to memory, from the
+   frontend to the LLVM code generators.
+
+Let me take the last point first.
+
+*Proposal Pt 3: **Copying Stack Roots to Memory*
+
+The LLVM code generators and analysis passes have a much more thorough
+knowledge of SSA value lifetimes than frontends do, and therefore could
+avoid spilling and reloading of values when it wasn't needed. So the LLVM
+libraries should take over the job of creating local allocas for holding SSA
+values during a safe point, as well as the job of copying those SSA values
+to those allocas.
+
+Of course, generating "optimal" code (as outlined in the previous section)
+would require a lot of work to the backends. But we don't need to do that
+right away. The first goal should be a "conservative, pessimistic"
+implementation that's no better or worse than what we have today (other than
+being far easier to use.) It might be possible to do this as some sort of
+stand-alone transformation/lowering pass.
+
+This is what I mean by an evolutionary approach - come up with the right
+interface between the frontends and LLVM that enables us to gradually move
+towards that eventual goal.
+
+*Proposal Pt 1: Marking SSA roots*
+
+In order for the backend to be able to properly handle SSA roots, we need
+some way to communicate to LLVM which values are roots. Currently the way
+that this is done is via the llvm.gcroot() intrinsic. The intrinsic itself
+actually does nothing - rather, the presence of the intrinsic instruction is
+used as a "marker" that is recognized by certain LLVM analysis passes.
+
+One approach would be to extend the current scheme to work with SSA values,
+possibly using a new intrinsic. This is somewhat problematic because you
+can't really have a 'do-nothing' function on SSA values - the result of the
+function is always going to be a copy of the value, not the original value
+that was passed in.
+
+A different approach would be to some how annotate an LLVM type with
+information about it's 'root-ness'. In once sense, this is logical, because
+it mirrors what the frontend does - uses the type to determine how the
+garbage collector should treat an object.
+
+However, annotating types has some major problems:
+
+   - LLVM normally folds structurally identical types together into a single
+   type. However, you might have two types which are structurally identical
+   when translated into IR, but which are supposed to be treated differently
+   from a GC standpoint. The only way to avoid this to make the annotations
+   part of the type's signature - to treat types having different annotations
+   as unique.
+   - For garbage collection we need at least 1 bit and 1 pointer per type
+   annotated. (Actually, it's technically possible that we could do without the
+   pointer, which is used to store the metadata, but it would make a frontend
+   developer's life considerably harder.) Unfortunately, increasing the size of
+   every type by that much would be a huge cost.
+   - Pointers in LLVM have an "address space" attribute, from which we can
+   steal a few bits. Unfortunately, this has two problems: Not all roots are
+   pointers, and a few bits aren't really enough.
+
+Given that, there are a few different options I can think of - none of which
+I completely like, but they are better than anything I've come up with so
+far.
+
+*Option 1: Make type annotations first-class types in LLVM*
+
+The idea here is that you would have a new kind of type expression in LLVM,
+which "wraps" an existing type and adds an annotation to it. I'm going to
+randomly pick a character that isn't used yet in the LLVM ASCII
+serialization format (#) and craft an example of what this might look like:
+
+
+   %mytype = type #( { %mytype*, i32 }, i8* %annotation )
+
+So basically this is saying that 'mytype' is an annotated struct - you can
+use it just like you would use a struct, but it's a distinct type that will
+not be folded with other structs, unless they have an identical annotation.
+
+Multiple annotations can be handled either by nested annotations (one
+annotation wrapping another), or by allowing the annotation construct to
+take multiple arguments.
+
+You can have structs that are roots embedded inside non-root structs (this
+applies to options 2a and 2b as well):
+
+   %mytype = type { int, #( { %mytype*, i32 }, i8* %annotation ) }
+
+The way to interpret this is as follows: If you have an SSA value whose type
+is "mytype" then only the second member needs to be copied to memory during
+a safe point, and the address passed to the garbage collector is the address
+of that member only.
+
+The first advantage of this approach is that it's "pay for what you use" -
+only people who use annotations have to pay the memory cost for them.
+A second advantage of this approach is that you could use it for other
+things besides garbage collection - const, volatile, thread-local, and any
+other value attributes you can think of.
+
+The big downside here is that you would have to go and update the LLVM code
+base to "unwrap" type expressions - that is, any function that takes an LLVM
+type as an argument now has to potentially strip off an arbitrary number of
+annotations before it can work with the type. This is a vast amount of work.
+
+*Option 2a: Allow annotations for Structs only*
+
+Chris Lattner's proposal for named struct types has a fortunate side effect,
+which is that we can now control whether types are folded or not.
+Unfortunately, this only applies to structs, and not pointers, which is the
+other type we are interested in. However, we can convert any arbitrary LLVM
+into a struct by simply wrapping it in a struct.
+
+So let's say that in addition to allowing structs to be named, we also allow
+arbitrary annotations to be added. (In fact, the struct name could be
+implemented as one type of annotation, so we're really only adding one extra
+field.) We make sure that any struct that is a root has a unique name, and
+add the appropriate 'root' annotation to it.
+
+This means that any garbage-collectable pointer type such X* now has to be
+transformed into { X* }. This shouldn't affect anything except that now you
+have to add an extra 0 to your GEP expressions. Ah well, such is life.
+
+*Option 2b: Annotations on structs via an auxiliary data structure.*
+*
+*
+Instead of adding the ability to annotate struct types, we build a parallel
+data structure which maps the name of the struct to its garbage collection
+metadata. The upside of this is that it involves the least number of changes
+to LLVM, but it has a couple of downsides:
+
+   - You still have to unwrap pointers before using them (via an extra 0 to
+   GEP.)
+   - This data structure needs to be serialized as part of the module.
+   - The information about the struct is no longer all in one place, the
+   various backend passes that know about stack roots now have to correlate
+   information from two different sources.
+
+*Proposal Pt 2: Marking SSA roots*
+*
+*
+The final part of the proposal is to allow the frontend to tell LLVM when an
+alloca variable has gone out of scope. This part is easy - just add another
+intrinsic, similar to llvm.gcroot, which is used as a marker.
+<!-- horizontal-rule -->
+
+From: kennethuil at gmail.com (Kenneth Uildriks)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Wed, 6 Jul 2011 17:51:21 -0500
+Message-ID: <CAN83JTrAAf0+-Gft2z2=WZ_WKNQSrc0bU1sRgu1MsiqQ9UBNyQ@mail.gmail.com>
+
+On Wed, Jul 6, 2011 at 5:24 PM, Talin <viridia at gmail.com> wrote:
+
+> One approach would be to extend the current scheme to work with SSA values,
+> possibly using a new intrinsic. This is somewhat problematic because you
+> can't really have a 'do-nothing' function on SSA values - the result of the
+> function is always going to be a copy of the value, not the original value
+> that was passed in.
+
+That doesn't seem like a huge problem.  In the common case, the
+"marked" SSA value and the "unmarked" original wouldn't be live
+simultaneously.  Uses of the unmarked version reachable from the mark
+intrinsic can either be treated as a separate value or just left
+undefined.
+
+It makes sense to also add an "unmark" intrinsic to define when the
+SSA stack root goes out of scope
+<!-- horizontal-rule -->
+
+From: sebastian.redl at getdesigned.at (Sebastian Redl)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Thu, 07 Jul 2011 10:50:47 +0200
+Message-ID: <4E157367.1010406@getdesigned.at>
+
+On 07.07.2011 08:31, Nate Fries wrote:
+> On 7/6/2011 6:24 PM, Talin wrote:
+>> The LLVM code generators and analysis passes have a much more 
+>> thorough knowledge of SSA value lifetimes than frontends do, and 
+>> therefore could avoid spilling and reloading of values when it wasn't 
+>> needed.
+> Although this would indeed be nice, it is not done by similar 
+> platforms in practice. I have investigated [very] briefly into whether 
+> the CLR or JVM implement garbage collection in their IR, and it does 
+> not seem that they do (meaning, the CLR/JVM implementation itself is 
+> responsible for garbage collection, not the code generated by the 
+> CLR/Java language compilers).
+I'm not sure this is a valid comparison. CLR and JVM IRs are typed, and 
+by nature of those VMs, *all* pointers on the stack and in registers are 
+automatically GC roots. Unlike LLVM, the JVM (and I think the CLR) 
+doesn't even have a concept of a non-GC pointer.
+
+Sebastian
+<!-- horizontal-rule -->
+
+From: todd.a.anderson at intel.com (Anderson, Todd A)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Thu, 7 Jul 2011 10:55:06 -0700
+Message-ID: <1DB50624F8348F48840F2E2CF6040A9D01901E227F@orsmsx508.amr.corp.intel.com>
+
+For the past few years, my group in Intel Labs has been working on a project similar to LLVM and C--, and perhaps our experience in handling roots and stack walking could be useful in deciding how LLVM should evolve in the GC area.  Our project is called Pillar (you can see our paper "Pillar: A Parallel Implementation Language" in Languages and Compilers for Parallel Computing 2008 for a general overview).  Pillar is a generic language and runtime designed to support managed languages and parallel languages although most of our work so far has been on the managed side.  We've implemented a JVM and a functional language on top of Pillar so it has evidenced some generality.
+
+In the Pillar language, we have a generalized ref (similar to llvm.gcroot) data type that encompases different kinds of pointers and types into the managed heap.  This could be regular pointers, a couple varieties of interior pointers, or user-defined pointer types.  The underlying compiler then generates per-callsite stack maps.  Those stack maps can indicate when a live ref (local or parameter) is at a known offset from the start of the frame and can also indicate when a live ref is present in a register.
+
+If we want to enumerate the refs of a call stack, we call a runtime function, prtYoungestActivation, and that gives us back a stack iterator for the sequence of activations.  The iterator contains the value for esp and pointers to the memory locations where ebp, eip, edi, esi, and ebx were last saved to the stack.  (For architectures other than 32-bit x86, the register-specific contents of the activation would of course be defined differently.)  In the eip case, this is saved for every activation as part of the call sequence and so provides you with the ability to determine which call site you are at.  The other registers may have been saved by the current frame or a subsequent frame.  The stack iterator also contains a virtual frame number that basically allows an unwinder to see logical activations instead of physical activations that may combine multiple logical activations via inlining.
+
+You can then call another runtime function, prtEnumerateRootsOfActivation, to ask for the roots associated with the given stack iterator's current activation to be enumerated.  To this function, you pass a PrtRseInfo struct that contains a callback that gets invoked once per live ref found and a opaque environment variable passed (unexamined) onto the callback function.  To go to the next activation on the call stack, you then call the runtime's prtNextActivation.  There are routines to determine when you've got to the bottom of the call stack as well.  In addition, there are routines for performing other (non-GC) operations the stack iterator's activation, such as looking up data associated with the SPAN construct (taken from C--) or exception handlers.
+
+We have a couple of associated constructs in this regard.  The first is the concept of code regions.  We can define regions of code and define different owners for each region.  A typical configuration is for most code to be in a region associated with our compiler, another region for code implemented in the Pillar runtime, and another region for code implemented in our GC.  You first register a code info manager with the Pillar runtime and then associate regions of code with that manager.  When you register, you provide a set of callback functions to enumerate roots, unwind to the next activation, etc.  So, the Pillar compiler's code info manager uses a callback that consults the previously generated stack maps in order to enumerate roots.  The GC could optimize its barriers and provide its own code info manager to handle enumerating roots in those barriers.
+
+Thoughts?
+
+Todd
+
+
+Below are the relevant portions from our runtime's include files.
+
+
+/* This is essentially a pointer-sized integer. */
+typedef char *PrtRegister;
+
+/* These are used to document function parameters to indicate whether they are IN, OUT, or INOUT. */
+#define PRT_IN
+#define PRT_OUT
+#define PRT_INOUT
+
+/*
+***********************************************************************************************
+* Basic constants, definitions, and types.
+***********************************************************************************************
+*/
+
+/* These are tags that the GC uses to interpret roots that are enumerated.
+   Some tags require additional parameters that need to be passed in as well.
+  The interface includes a single argument that can be used directly for a
+   single parameter, or treated as an array or struct pointer if multiple
+   parameters are required.
+   Several tags are predefined for the compiler's benefit, but the high-level
+  language is free to use them as well.
+     "Default": The root points to the canonical object address (usually the base).
+                No additional parameters are used, and the argument is ignored.
+     "Offset": The root is at a known offset from the canonical object address.
+               Subtract the int-type parameter from the root to get the canonical
+               object address.  Example: the root points to a specific field of
+               an object.
+     "Base": The root is related to an object whose canonical address is found as
+             the ref-type parameter.  Example: the root points to some array element
+             contained within the object.
+   Any tag value starting from UserDefined and beyond can be defined and used
+   by the high-level language and its associated GC implementation.
+  */
+typedef enum { PrtGcTagDefault = 0, PrtGcTagOffset = 1, PrtGcTagBase = 2, PrtGcTagUserDefined = 3 } PrtGcTag;
+
+/* Points to executable code.  It is "unsigned char *" so that arithmetic is valid. */
+typedef unsigned char *PrtCodeAddress;
+
+/* Points to a sequence of data bytes.  It is "unsigned char *" so that arithmetic is valid. */
+typedef unsigned char *PrtDataPointer;
+
+/* Forward declarations of nonexistent structures, to avoid typedef'ing to void*. */
+struct PrtCimSpecificDataStruct;
+struct PrtCodeInfoManagerStruct;
+
+/*
+* The context for stack frames that is used during stack walking. We use pointers in place of
+ * direct values to support root set enumeration.
+*/
+struct PrtStackIterator
+{
+    /* Stack pointer, eip, and frame pointer */
+    PrtRegister  esp;
+    PrtRegister *ebpPtr;
+    PrtCodeAddress *eipPtr;
+    /* Callee-save registers */
+    PrtRegister *ediPtr;
+    PrtRegister *esiPtr;
+    PrtRegister *ebxPtr;
+    /* The Pillar compiler may inline several "virtual" frames into a single "physical" frame.
+       However, the stack iterator should maintain the illusion that no inlining was done.
+       This field keeps track of which virtual frame we are at within the physical frame.
+       The value 0 means the newest, innermost frame, and the value is incremented when
+       doing a virtual unwind within the same physical frame. */
+    unsigned virtualFrameNumber;
+}; /* struct PrtStackIterator */
+
+/*
+* Type of procedures called once for each enumerated root. "rootAddr" is the address of a pointer-sized field
+* containing either a reference to a heap object or a managed pointer. "env" is an (opaque to Pillar) value
+ * that the client passed in a PrtRseInfo structure in the call
+*/
+typedef void (*PrtRseCallback)(void *env, void **rootAddr, PrtGcTag tag, void *parameter);
+
+struct PrtRseInfo
+{
+    PrtRseCallback callback;  /* invoked for each enumerated root */
+    void *env;                /* opaque value to be passed in each call to the callback function */
+}; /* struct PrtRseInfo */
+
+/*
+**********************************************************************************************************
+* Stack iteration functions
+**********************************************************************************************************
+*/
+
+/*
+ * Create a stack iterator for the current task. "si" points to client-allocated storage.
+*/
+void prtYoungestActivation(PRT_OUT struct PrtStackIterator *si);
+
+/* Go to the activation previous to (older than) the current one. */
+void prtNextActivation(PRT_INOUT struct PrtStackIterator *si);
+
+/* Return True iff no activations remain on the stack. */
+#define prtIsActivationPastEnd(si) (((si)->eipPtr == NULL)? PrtTrue : PrtFalse)
+
+/* Return the ip for the current activation. */
+#define prtGetActivationIP(si) ((PrtCodeAddress)((si)->eipPtr ? *(si)->eipPtr : 0))
+
+/* Convenience function for updating all writable fields of a stack iterator at once.
+   The advantage of using this consistently is that if the PrtStackIterator
+   ever changes, this function can be changed accordingly, and all calls to
+   it can be easily found and modified.
+*/
+void prtSetStackIteratorFields(PRT_OUT struct PrtStackIterator *context,
+                               PRT_IN PrtCodeAddress *eipPtr,
+                               PRT_IN PrtRegister esp,
+                               PRT_IN PrtRegister *ebxPtr,
+                               PRT_IN PrtRegister *ebpPtr,
+                               PRT_IN PrtRegister *esiPtr,
+                               PRT_IN PrtRegister *ediPtr,
+                               PRT_IN unsigned virtualFrameNumber);
+
+/*
+ * Returns the value associated with the smallest span tagged with "key" and containing the program point
+ * where "si" is suspended.  Returns (PrtDataPointer)NULL if there is no such span.
+ */
+PrtDataPointer prtGetSpanDescriptor(PRT_IN struct PrtStackIterator *si, PRT_IN unsigned key);
+
+/* Enumerate the roots of a frame given by the specified stack iterator. */
+void prtEnumerateRootsOfActivation(PRT_IN struct PrtStackIterator *si, PRT_IN struct PrtRseInfo *rootSetInfo);
+
+/*
+ ***********************************************************************************************
+* Code Info Manager functions
+ ***********************************************************************************************
+*/
+
+typedef struct PrtCodeInfoManagerStruct *PrtCodeInfoManager;
+/* Type of client-specified data that a client can associate with each code range with a prtCodeInfoManager. */
+typedef struct PrtCimSpecificDataStruct *PrtCimSpecificDataType;
+
+/*
+  * A set of callback functions implemented by a producer of managed code (e.g., a JIT or static compiler) that the PRT
+  * can call as part of its implementation of stack walking, root set enumeration, exception handling, etc. These are
+  * used to define a CodeInfoManager.
+  */
+struct PrtCodeInfoManagerFunctions {
+    /* Returns a string describing the current frame. */
+    char *  ( *cimGetStringForFrame)(PRT_IN struct PrtStackIterator *si,
+                                          PRT_OUT char *buffer,
+                                          PRT_IN size_t bufferSize,
+                                          PRT_IN PrtCimSpecificDataType opaqueData);
+    /* Modifies si to hold information about the frame previous to the current one. Returns True if this was successful,
+       and False if not. opaqueData is the same as the opaqueData that was passed to Pillar when the CIM registered
+       this code region. */
+    void  ( *cimGetPreviousFrame)(PRT_INOUT struct PrtStackIterator *si,
+                                        PRT_IN    PrtCimSpecificDataType opaqueData);
+    /* Enumerates the live GC roots of the current stack frame.  The activation is guaranteed to be
+       suspended at a call site. */
+    void  ( *cimEnumerateRoots)(PRT_IN struct PrtStackIterator *si,
+                                      PRT_IN struct PrtRseInfo *rootSetInfo,
+                                      PRT_IN PrtCimSpecificDataType opaqueData);
+    /* Returns the value associated with the smallest span tagged with "key" and containing the program point
+       where "si" is suspended.  "opaqueData" is the same data that the CIM passed to Pillar when it registered
+       the code region containing si's program point.  Returns (PrtDataPointer)NULL if there is no such span. */
+    PrtDataPointer  ( *cimGetSpanDescriptor)(PRT_IN struct PrtStackIterator *si,
+                                             PRT_IN unsigned key,
+                                             PRT_IN PrtCimSpecificDataType opaqueData);
+}; /* struct PrtCodeInfoManagerFunctions */
+
+
+/* Creates a new PrtCodeInfoManager and registers a set of callback functions belonging to it. */
+PrtCodeInfoManager prtRegisterCodeInfoManager(PRT_IN const char *theCimName, PRT_IN struct PrtCodeInfoManagerFunctions theCimFns);
+
+/*
+* Register the block of code in [start..end] with the given PrtCodeInfoManager.
+ * Returns True on success and False on failure (e.g., if the code's region overlaps that of already-registered code).
+* The opaqueData parameter is associated with this code region and passed back to the Cim during each of the calls
+ * to the Cim for this code region.
+*/
+void prtAddCodeRegion(PRT_IN PrtCodeInfoManager theCim,
+                       PRT_IN PrtCodeAddress start,
+                       PRT_IN PrtCodeAddress end,
+                       PRT_IN PrtCimSpecificDataType opaqueData);
+<!-- horizontal-rule -->
+
+From: todd.a.anderson at intel.com (Anderson, Todd A)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Thu, 7 Jul 2011 13:35:06 -0700
+Message-ID: <1DB50624F8348F48840F2E2CF6040A9D01901E23BA@orsmsx508.amr.corp.intel.com>
+
+On Thu, Jul 7, 2011 at 10:55 AM, Anderson, Todd A <todd.a.anderson at intel.com> wrote:
+For the past few years, my group in Intel Labs has been working on a project similar to LLVM and C--, and perhaps our experience in handling roots and stack walking could be useful in deciding how LLVM should evolve in the GC area.  Our project is called Pillar (you can see our paper "Pillar: A Parallel Implementation Language" in Languages and Compilers for Parallel Computing 2008 for a general overview).  Pillar is a generic language and runtime designed to support managed languages and parallel languages although most of our work so far has been on the managed side.  We've implemented a JVM and a functional language on top of Pillar so it has evidenced some generality.
+
+In the Pillar language, we have a generalized ref (similar to llvm.gcroot) data type that encompases different kinds of pointers and types into the managed heap.  This could be regular pointers, a couple varieties of interior pointers, or user-defined pointer types.  The underlying compiler then generates per-callsite stack maps.  Those stack maps can indicate when a live ref (local or parameter) is at a known offset from the start of the frame and can also indicate when a live ref is present in a register.
+
+I assume that by interior pointer you mean a pointer to the inside of another object?
+[TAA]
+Yes.
+If we want to enumerate the refs of a call stack, we call a runtime function, prtYoungestActivation, and that gives us back a stack iterator for the sequence of activations.  The iterator contains the value for esp and pointers to the memory locations where ebp, eip, edi, esi, and ebx were last saved to the stack.  (For architectures other than 32-bit x86, the register-specific contents of the activation would of course be defined differently.)  In the eip case, this is saved for every activation as part of the call sequence and so provides you with the ability to determine which call site you are at.  The other registers may have been saved by the current frame or a subsequent frame.  The stack iterator also contains a virtual frame number that basically allows an unwinder to see logical activations instead of physical activations that may combine multiple logical activations via inlining.
+
+That all makes sense.
+
+I would say that your framework is at a somewhat higher level than I would expect LLVM to support - by that, I mean that ideally it should be possible to use the primitives that LLVM supplies to build exactly what you have described. My own use case has slightly different requirements, and as a result I could not adopt your framework as it is - but I see no reason why I should not be able to use the same LLVM primitives to build what I need.
+
+The main difference has to do with the handling of disjoint types in my language. For example, if I declare a variable using the following syntax:
+[TAA]
+I'm not so sure we couldn't support your case.  If a disjoint type might contain a root then you could define the possible pointer in the struct as a generalized ref having a user-defined type and extraneous data.  That user-defined generalized ref type for you would indicate a disjoint union and the extraneous data could indicate the address of the discriminator in the union.  Whether the data was enregistered or wouldn't matter in that case.  The GC root callback is passed the user-defined type and extraneous data you declare the field with.
+
+I agree that much of this is at a higher level that LLVM should not have to worry about but having such a generalized ref type in the core seems important so you can handle ref params and refs in registers.  You can define it as data structures in the core and implement a library on top.
+
+
+You can then call another runtime function, prtEnumerateRootsOfActivation, to ask for the roots associated with the given stack iterator's current activation to be enumerated.  To this function, you pass a PrtRseInfo struct that contains a callback that gets invoked once per live ref found and a opaque environment variable passed (unexamined) onto the callback function.  To go to the next activation on the call stack, you then call the runtime's prtNextActivation.  There are routines to determine when you've got to the bottom of the call stack as well.  In addition, there are routines for performing other (non-GC) operations the stack iterator's activation, such as looking up data associated with the SPAN construct (taken from C--) or exception handlers.
+
+In my own case, I don't have an iterator for roots within a single activation, rather I have a static data structure that describes how to find all of the roots within the call frame. One of my design goals is to minimize the number of function calls required to trace a pointer, so the different parts of my code accept whole stack maps as arguments instead of single pointers.
+
+However, the LLVM approach to generating stack maps is flexible enough to handle either case - your GCStrategy plugin gets a list of all stack roots for each safe point, and you can transform that into whatever data structures you need.
+[TAA]
+They seem interchangeable...if you have a data structure you can just as easily write an iterator.  I'm curious if you see this as performance critical.  In my experience, GC times tend to be completely dominated by walking the live objects and not root set enumeration.
+<!-- horizontal-rule -->
+
+From: todd.a.anderson at intel.com (Anderson, Todd A)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Thu, 7 Jul 2011 14:22:19 -0700
+Message-ID: <1DB50624F8348F48840F2E2CF6040A9D01901E2401@orsmsx508.amr.corp.intel.com>
+
+If we want to enumerate the refs of a call stack, we call a runtime function, prtYoungestActivation, and that gives us back a stack iterator for the sequence of activations.  The iterator contains the value for esp and pointers to the memory locations where ebp, eip, edi, esi, and ebx were last saved to the stack.  (For architectures other than 32-bit x86, the register-specific contents of the activation would of course be defined differently.)  In the eip case, this is saved for every activation as part of the call sequence and so provides you with the ability to determine which call site you are at.  The other registers may have been saved by the current frame or a subsequent frame.  The stack iterator also contains a virtual frame number that basically allows an unwinder to see logical activations instead of physical activations that may combine multiple logical activations via inlining.
+
+That all makes sense.
+
+I would say that your framework is at a somewhat higher level than I would expect LLVM to support - by that, I mean that ideally it should be possible to use the primitives that LLVM supplies to build exactly what you have described. My own use case has slightly different requirements, and as a result I could not adopt your framework as it is - but I see no reason why I should not be able to use the same LLVM primitives to build what I need.
+
+The main difference has to do with the handling of disjoint types in my language. For example, if I declare a variable using the following syntax:
+[TAA]
+I'm not so sure we couldn't support your case.  If a disjoint type might contain a root then you could define the possible pointer in the struct as a generalized ref having a user-defined type and extraneous data.  That user-defined generalized ref type for you would indicate a disjoint union and the extraneous data could indicate the address of the discriminator in the union.  Whether the data was enregistered or not wouldn't matter in that case.  The GC root callback is passed the user-defined type and extraneous data you declare the field with.
+
+Interesting. Let me think about that. It would indeed be nice if that worked. How would you handle a case where the union member was (String *)[3] instead of just String *?:
+
+[TAA] So it is either an array of ints or an array of strings?  A generalized ref is just another type so you can declare of arrays of them.  Your discriminator could even be a bitmask that indicates which members of the array were ints and which were strings assuming you wanted to mix-and-match rather than all ints or all strings.  Either way it works.
+You can then call another runtime function, prtEnumerateRootsOfActivation, to ask for the roots associated with the given stack iterator's current activation to be enumerated.  To this function, you pass a PrtRseInfo struct that contains a callback that gets invoked once per live ref found and a opaque environment variable passed (unexamined) onto the callback function.  To go to the next activation on the call stack, you then call the runtime's prtNextActivation.  There are routines to determine when you've got to the bottom of the call stack as well.  In addition, there are routines for performing other (non-GC) operations the stack iterator's activation, such as looking up data associated with the SPAN construct (taken from C--) or exception handlers.
+
+In my own case, I don't have an iterator for roots within a single activation, rather I have a static data structure that describes how to find all of the roots within the call frame. One of my design goals is to minimize the number of function calls required to trace a pointer, so the different parts of my code accept whole stack maps as arguments instead of single pointers.
+
+However, the LLVM approach to generating stack maps is flexible enough to handle either case - your GCStrategy plugin gets a list of all stack roots for each safe point, and you can transform that into whatever data structures you need.
+[TAA]
+They seem interchangeable...if you have a data structure you can just as easily write an iterator.  I'm curious if you see this as performance critical.  In my experience, GC times tend to be completely dominated by walking the live objects and not root set enumeration.
+
+Well, I've always been a premature optimizer :) However, I use the same data structure type to describe both stack roots and heap objects - essentially I treat the stack frame as though it were another object (except that the offsets are usually negative).
+
+Oh, one other minor misunderstanding I wanted to clear up: the "llvm.gcroot" intrinsic, as it exists today, is used to mark *values*, not types, as being roots. One of the things I am proposing is to make it so that the marking of roots is type-based rather than value-based. This would, among other benefits, allow function parameters to be roots.
+
+[TAA] I would be in complete agreement here.
+<!-- horizontal-rule -->
+
+From: todd.a.anderson at intel.com (Anderson, Todd A)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Thu, 7 Jul 2011 14:56:17 -0700
+Message-ID: <1DB50624F8348F48840F2E2CF6040A9D01901E2434@orsmsx508.amr.corp.intel.com>
+
+The initial step of your evolutionary approach sounds basically equivalent to what is possible today. When you try to go beyond that you will run into a lot of issues, since the backend is untyped and doesn't even distinguish between pointers and integers. The closest thing we have to tracking liveness of SSA values throughout the backend is debug info, which is frequently incorrect (although usually not due to the code generator itself).
+
+Who is going to implement support for all of this in the code generator passes and maintain it? Will GC compatibility be a requirement for any further improvements in code generation?
+
+Cameron
+
+[TAA] I don't know who would do it but perhaps it isn't as daunting as one might expect.  We implemented most of this in the Intel compiler and ended up changing about 1-2% of the lines in the code base.  The trend seems to be for most new languages to be garbage collected.  Yes, you can do garbage collection (even accurate garbage collection) totally at the user-level but in our experience you may be leaving 10% or more performance on the table by not having a tighter integration with the underlying compiler.
+<!-- horizontal-rule -->
+
+From: fvbommel at gmail.com (Frits van Bommel)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Fri, 8 Jul 2011 00:31:58 +0200
+Message-ID: <CAEeAZ9v_VKbfj02ii8LMbt+woNib1UeVk4uKBsiZpvAnwkCF8Q@mail.gmail.com>
+
+On 8 July 2011 00:07, Kenneth Uildriks <kennethuil at gmail.com> wrote:
+> You don't need function parameters to be stack roots.  You already
+> have a stack root for those values in the calling function, right?
+
+Allowing parameters themselves to be stack roots allows an object that
+the calling function itself no longer needs to be collected once the
+called function (and everyone else, obviously) is done with it.
+
+It would also make tail calls easier to support: if parameters can't
+be stack roots, the called function would have to copy each pointer
+parameter to a stack root before doing anything else, or at least make
+sure the GC doesn't kick in before it does so. And it would have to do
+so whether or not it's ever actually tail called, because it (usually)
+can't know who calls it and how.
+
+> Anyway, declaring the function parameters as stack roots means that
+> you *must* pass pointers into the GC heap to those functions, whether
+> or not it makes any difference to the function itself.  That means,
+> among other things, that optimization passes for turning GC
+> allocations into pool allocations or local allocations become more
+> complicated.
+
+Not if the GC is smart enough to ignore pointers that don't point into
+its heap. This shouldn't be that much extra work to achieve because it
+needs to figure out what object a pointer points to anyway (at least
+if interior pointers are allowed). If a pointer doesn't point to an
+object it knows about, it can simply be ignored.
+This does depend on the structure of the GC heap though: if the GC
+knows beforehand which pointers point into its own heap the "figure
+out what object it points to" algorithm may be able to use some tricks
+that aren't safe otherwise.
+<!-- horizontal-rule -->
+
+From: viridia at gmail.com (Talin)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Mon, 11 Jul 2011 14:28:38 -0700
+Message-ID: <CABwJDdmbE8H4==w+c6qfnbmHta-JWvWmHgOiH8nOfz6bbsAtOg@mail.gmail.com>
+
+So - here's a really modest proposal:
+
+Based on Renato's suggestion, there is a way to associate arbitrary
+annotation data with any LLVM type.
+
+So what I would propose as a first step is to simply replace (or perhaps
+supplement) the current llvm.gcroot() feature with a type annotation. That
+is, LLVM would only support roots that are allocas, just it does today. The
+backend code would not change at all, except that in addition to detecting
+the presence of the llvm.gcroot marker, it would also detect the presence of
+a type annotation. That means that *every* alloca of a given type would be
+considered a root - there would be no need to insert the llvm.gcroot
+intrinsic into each function.
+
+Later we could think about supporting SSA local variables, parameters, and
+register maps. But this first step is a prerequisite for all of those other
+things, and I'm thinking that it's a relatively easy step compared to the
+others.
+
+-- Talin
+<!-- horizontal-rule -->
+
+From: viridia at gmail.com (Talin)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Mon, 18 Jul 2011 22:53:35 -0700
+Message-ID: <CABwJDdkp=KViyyFgs8McJsnxRYXBZbpizo1XZy186WTvcMGszg@mail.gmail.com>
+
+On Mon, Jul 18, 2011 at 11:00 AM, Peter Lawrence
+<peterl95124 at sbcglobal.net>wrote:
+
+> Talin,
+>           do you identify safe-points in the current or proposed llvm
+> scheme, and if so how,
+> or are they implicit as being at all call sites (which begs the question
+> what about leaves
+> in the call tree, how does GC get started at all in that case).
+>
+> The LLVM linker has a feature where you can specify what kind of safe
+points your collector requires - the options are Loop, Return, PreCall and
+PostCall. You can also override this behavior and examine each instruction
+and return a boolean indicating whether it is or isn't a safe point.
+
+Currently I only have function calls as safe points, although I may
+eventually enable loops as well. As far as leaf functions go, consider that
+the call to allocate memory is also a safe point - and if a function doesn't
+allocate any memory then we don't care if the GC is involved or not.
+
+One complication with the current scheme is that the frontend has to have a
+sense of where the safe points are going to be. Because the current scheme
+requires the frontend to insert additional loads and stores around safe
+points (for spilling register values to memory so they can be traced), the
+frontend has to be able to guess which function call might be a safe point -
+but it can't know for sure due to the fact that optimization and inlining
+(which happens much later) may cause the removal of the actual call
+instruction. The safe but inefficient approach is to insert the extra loads
+and stores around every call instruction.
+
+Peter Lawrence.
+>
+<!-- horizontal-rule -->
+
+From: peterl95124 at sbcglobal.net (Peter Lawrence)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Tue, 19 Jul 2011 10:06:31 -0700
+Message-ID: <2182A85D-0813-4DC6-8304-82F8F5D15267@sbcglobal.net>
+
+Talin,
+           how about having the front-end generate an llvm.safe.point 
+() intrinsic call at
+the desired safe points,  and having the addresses of the GC roots  
+(at that point,
+can vary from call to call) be the parameters (with noescape  
+attribute) to the intrinsic,
+
+IIUC currently the GC roots are tagged, and all analysis and  
+transform optimizations
+have to special case these tagged objects, but if instead their  
+addresses were taken at
+the safe points no special casing would have to be done -- all  
+analysis and transform
+optimizations already know how to deal with objects whose address is  
+taken,
+
+and since llvm does already have a "noescape" (not sure that's the  
+correct name?)
+attribute for parameters, these addresses won't be misinterpreted by  
+any alias
+analysis either, and llvm is free to go ahead and keep these values  
+in registers
+between safe points  -- you can stop asking how to allow GC roots as  
+SSA values,
+any traditional load-store optimization pass will do it for you for  
+free.
+
+*** without you having to insert explicit load and store  
+instructions, and having to
+somehow mark them as non-delete-able, or always omit optimization  
+passes that
+you would otherwise like to have enabled ***
+
+and also without you having to store NULL into a safe point to end  
+its lifetime.
+and I would suggest eliminating the gcroot() intrinsic as it's  
+information content
+would be redundant.
+
+
+thoughts, comments ???
+
+
+-Peter Lawrence.
+
+
+
+
+On Jul 18, 2011, at 10:53 PM, Talin wrote:
+
+> On Mon, Jul 18, 2011 at 11:00 AM, Peter Lawrence  
+> <peterl95124 at sbcglobal.net> wrote:
+> Talin,
+>           do you identify safe-points in the current or proposed  
+> llvm scheme, and if so how,
+> or are they implicit as being at all call sites (which begs the  
+> question what about leaves
+> in the call tree, how does GC get started at all in that case).
+>
+> The LLVM linker has a feature where you can specify what kind of  
+> safe points your collector requires - the options are Loop, Return,  
+> PreCall and PostCall. You can also override this behavior and  
+> examine each instruction and return a boolean indicating whether it  
+> is or isn't a safe point.
+>
+> Currently I only have function calls as safe points, although I may  
+> eventually enable loops as well. As far as leaf functions go,  
+> consider that the call to allocate memory is also a safe point -  
+> and if a function doesn't allocate any memory then we don't care if  
+> the GC is involved or not.
+>
+> One complication with the current scheme is that the frontend has  
+> to have a sense of where the safe points are going to be. Because  
+> the current scheme requires the frontend to insert additional loads  
+> and stores around safe points (for spilling register values to  
+> memory so they can be traced), the frontend has to be able to guess  
+> which function call might be a safe point - but it can't know for  
+> sure due to the fact that optimization and inlining (which happens  
+> much later) may cause the removal of the actual call instruction.  
+> The safe but inefficient approach is to insert the extra loads and  
+> stores around every call instruction.
+>
+> Peter Lawrence.
+>
+> -- 
+> -- Talin
+<!-- horizontal-rule -->
+
+From: atrick at apple.com (Andrew Trick)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Tue, 19 Jul 2011 15:59:50 -0700
+Message-ID: <797D2393-B2DE-4AB2-86A9-E4CDED06A89A@apple.com>
+
+On Jul 18, 2011, at 10:53 PM, Talin wrote:
+
+> Currently I only have function calls as safe points, although I may eventually enable loops as well. As far as leaf functions go, consider that the call to allocate memory is also a safe point - and if a function doesn't allocate any memory then we don't care if the GC is involved or not.
+
+That logic only applies to single-threaded apps (but it may still be good enough for you in practice).
+
+-Andy
+<!-- horizontal-rule -->
+
+From: atrick at apple.com (Andrew Trick)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Wed, 20 Jul 2011 11:20:10 -0700
+Message-ID: <3A257C67-CB89-4F98-A6D0-CDE3CB1F9E02@apple.com>
+
+On Jul 19, 2011, at 10:06 AM, Peter Lawrence wrote:
+
+> Talin,
+>           how about having the front-end generate an llvm.safe.point() intrinsic call at
+> the desired safe points,  and having the addresses of the GC roots (at that point,
+> can vary from call to call) be the parameters (with noescape attribute) to the intrinsic,
+> 
+> IIUC currently the GC roots are tagged, and all analysis and transform optimizations
+> have to special case these tagged objects, but if instead their addresses were taken at
+> the safe points no special casing would have to be done -- all analysis and transform
+> optimizations already know how to deal with objects whose address is taken,
+> 
+> and since llvm does already have a "noescape" (not sure that's the correct name?)
+> attribute for parameters, these addresses won't be misinterpreted by any alias
+> analysis either, and llvm is free to go ahead and keep these values in registers
+> between safe points  -- you can stop asking how to allow GC roots as SSA values,
+> any traditional load-store optimization pass will do it for you for free.
+> 
+> *** without you having to insert explicit load and store instructions, and having to
+> somehow mark them as non-delete-able, or always omit optimization passes that
+> you would otherwise like to have enabled ***
+> 
+> and also without you having to store NULL into a safe point to end its lifetime.
+> and I would suggest eliminating the gcroot() intrinsic as it's information content
+> would be redundant.
+> 
+> 
+> thoughts, comments ???
+> 
+> 
+> -Peter Lawrence.
+
+It is helpful to think of the stack/register map generation in two
+phases: before and after identifying the location of heap
+pointers. Say PrePtrMap and PostPtrMap. We don't need to know stack
+offsets and register names at that point, but do we need a 1-1 mapping
+from pointer values to identifiable physical locations. I deliberately
+avoid calling these values roots here, because we may have multiple
+live pointers derived from an object and multiple copies of the same
+pointer. GC only needs to see one of these values to trace roots, but
+each of these still needs its own entry in the stack/register map for
+a moving collector.
+
+PrePtrMap, we need a type system to precisely tag all values known to
+contain valid heap pointers. No potentially uninitialized/undefined
+values allowed here. IntPtr/PtrInt casts become control dependent.
+
+PostPtrMap, we need an IR that represents mapped pointers as live-in
+to safepoints, *and* safepoints need to be defined as clobbering all
+locations that may contain a pointer. For example, if we have a
+register map, then we can no longer move and add instruction across a
+call if it may operate on a pointer. Obviously, it's easier to avoid
+invalidating a stack map, but fundamentally the same problem. No
+amount of spilling can bail you out without updating the map.
+
+The current gcroot solution works around the lack of LLVM type system
+support for heap pointers by effectively mapping pointers very early
+(in the front end), reloading roots after safepoints (so we only need
+one map entry per root), and relying on the rules that allows callees
+to write their caller's stack under certain circumstances (someone
+needs to explain these rules to me--is it only possible when an alloca
+pointer is taken?).
+
+Your proposal is exactly the same in terms of when the heap pointers
+are identified. That leaves all of the LLVM optimizer and codegen
+running in PostPtrMap mode. The problem is that LLVM is free to make
+copies of pointers and optimize across call sites without knowing how to
+update the map.
+
+The most efficient way to support GC is to move identification of
+pointer locations as late as possible. Optimization across safepoints
+needs to be effectively disabled after that point.
+
+-Andy
+
+> 
+> 
+> 
+> 
+> On Jul 18, 2011, at 10:53 PM, Talin wrote:
+> 
+>> On Mon, Jul 18, 2011 at 11:00 AM, Peter Lawrence <peterl95124 at sbcglobal.net> wrote:
+>> Talin,
+>>           do you identify safe-points in the current or proposed llvm scheme, and if so how,
+>> or are they implicit as being at all call sites (which begs the question what about leaves
+>> in the call tree, how does GC get started at all in that case).
+>> 
+>> The LLVM linker has a feature where you can specify what kind of safe points your collector requires - the options are Loop, Return, PreCall and PostCall. You can also override this behavior and examine each instruction and return a boolean indicating whether it is or isn't a safe point.
+>> 
+>> Currently I only have function calls as safe points, although I may eventually enable loops as well. As far as leaf functions go, consider that the call to allocate memory is also a safe point - and if a function doesn't allocate any memory then we don't care if the GC is involved or not.
+>> 
+>> One complication with the current scheme is that the frontend has to have a sense of where the safe points are going to be. Because the current scheme requires the frontend to insert additional loads and stores around safe points (for spilling register values to memory so they can be traced), the frontend has to be able to guess which function call might be a safe point - but it can't know for sure due to the fact that optimization and inlining (which happens much later) may cause the removal of the actual call instruction. The safe but inefficient approach is to insert the extra loads and stores around every call instruction.
+>> 
+>> Peter Lawrence.
+>> 
+>> -- 
+>> -- Talin
+<!-- horizontal-rule -->
+
+From: fvbommel at gmail.com (Frits van Bommel)
+Subject: [LLVMdev] Improving Garbage Collection
+Date: Thu, 21 Jul 2011 08:12:02 +0200
+Message-ID: <CAEeAZ9viMVkp8ugbtuZcUSqo-SU03yMLTpM8A1kUA1h5Uq+MfA@mail.gmail.com>
+
+On 20 July 2011 20:20, Andrew Trick <atrick at apple.com> wrote:
+> safepoints need to be defined as clobbering all
+> locations that may contain a pointer.
+
+But *only* for a moving collector.
+If you're using a non-moving gc the pointers won't change, so there's
+no need to force reloading them after a safe point..
+Unless weak pointers are supported, in which case you need a way to
+mark *some* pointers as being clobbered (but not others).

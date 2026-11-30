@@ -462,7 +462,7 @@ class _BareUrlExtension(Extension):
         md.inlinePatterns.register(_BareUrlProcessor(BARE_URL_RE, md), "bare_url", 10)
 
 
-def write_entry(output, slug, entry, transcript, is_markdown=False):
+def write_entry(output, slug, entry, transcript, is_markdown=False, prev_post=None, next_post=None):
     source_link = ""
     if source := entry.get("source"):
         url = urlsplit(source)
@@ -519,6 +519,16 @@ def write_entry(output, slug, entry, transcript, is_markdown=False):
                 "body": body,
             })
 
+    prev_html = f'&larr; <a href="{prev_post[0]}.html">{escape(prev_post[1])}</a>' if prev_post else ""
+    next_html = f'<a href="{next_post[0]}.html">{escape(next_post[1])}</a> &rarr;' if next_post else ""
+    bottom_nav = (
+        '<nav class="post-nav" aria-label="Post navigation">'
+        f'<span class="post-nav-prev">{prev_html}</span>'
+        '<span class="post-nav-home"><a href="../">Archive index</a></span>'
+        f'<span class="post-nav-next">{next_html}</span>'
+        "</nav>"
+    )
+
     attribution = " · ".join(escape(entry[key]) for key in ("author", "origin", "topic") if entry[key])
     content = f"""<nav aria-label="Archive"><a href="../">Archive index</a></nav>
 <main>
@@ -530,6 +540,7 @@ def write_entry(output, slug, entry, transcript, is_markdown=False):
     {blocks}
     </div>
     <div id="plain-view" hidden></div>
+    {bottom_nav}
   </article>
 </main>
 {POST_HIGHLIGHT}"""
@@ -540,13 +551,21 @@ def write_entry(output, slug, entry, transcript, is_markdown=False):
 
 INDEX_TOPICS_SCRIPT = """<script>
   (() => {
-    const STORAGE_KEY = "archive-expanded-topics";
-    const groups = [...document.querySelectorAll("details.topic-group")];
-    if (!groups.length) return;
+    const GROUPING_KEY = "archive-index-grouping";
+    const EXPANDED_KEYS = {
+      topic: "archive-expanded-topics",
+      origin: "archive-expanded-origins",
+    };
 
-    const loadExpanded = () => {
+    const views = {
+      topic: document.getElementById("group-by-topic"),
+      origin: document.getElementById("group-by-origin"),
+    };
+    if (!views.topic || !views.origin) return;
+
+    const loadExpanded = (key) => {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = localStorage.getItem(key);
         if (!raw) return new Set();
         const parsed = JSON.parse(raw);
         return new Set(Array.isArray(parsed) ? parsed : []);
@@ -555,81 +574,137 @@ INDEX_TOPICS_SCRIPT = """<script>
       }
     };
 
-    const saveExpanded = (expanded) => {
+    const saveExpanded = (key, expanded) => {
       try {
         if (expanded.size === 0) {
-          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(key);
         } else {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify([...expanded]));
+          localStorage.setItem(key, JSON.stringify([...expanded]));
         }
       } catch {}
     };
 
-    const expanded = loadExpanded();
-    for (const details of groups) {
-      if (expanded.has(details.dataset.topic)) {
-        details.open = true;
+    const viewState = {};
+    for (const [mode, container] of Object.entries(views)) {
+      const storageKey = EXPANDED_KEYS[mode];
+      const groups = [...container.querySelectorAll("details.topic-group")];
+      const expanded = loadExpanded(storageKey);
+      for (const details of groups) {
+        if (expanded.has(details.dataset.topic)) {
+          details.open = true;
+        }
+        details.addEventListener("toggle", () => {
+          const name = details.dataset.topic;
+          if (details.open === expanded.has(name)) return;
+          if (details.open) {
+            expanded.add(name);
+          } else {
+            expanded.delete(name);
+          }
+          saveExpanded(storageKey, expanded);
+        });
       }
+      viewState[mode] = { container, groups, expanded, storageKey };
     }
 
-    for (const details of groups) {
-      details.addEventListener("toggle", () => {
-        const topic = details.dataset.topic;
-        if (details.open === expanded.has(topic)) return;
-        if (details.open) {
-          expanded.add(topic);
-        } else {
-          expanded.delete(topic);
-        }
-        saveExpanded(expanded);
-      });
-    }
+    let currentMode = "topic";
+    try {
+      if (localStorage.getItem(GROUPING_KEY) === "origin") {
+        currentMode = "origin";
+      }
+    } catch {}
 
     const controls = document.getElementById("topic-controls");
+    const toggleBtn = document.getElementById("toggle-grouping");
+    const randomBtn = document.getElementById("random-post");
     const expandAll = document.getElementById("expand-all");
     const collapseAll = document.getElementById("collapse-all");
+
+    const applyMode = (mode) => {
+      currentMode = mode;
+      const byOrigin = mode === "origin";
+      views.topic.hidden = byOrigin;
+      views.origin.hidden = !byOrigin;
+      if (toggleBtn) {
+        toggleBtn.setAttribute("aria-pressed", String(byOrigin));
+        toggleBtn.textContent = byOrigin ? "Group by category" : "Group by list/newsgroup";
+      }
+      try {
+        if (byOrigin) {
+          localStorage.setItem(GROUPING_KEY, "origin");
+        } else {
+          localStorage.removeItem(GROUPING_KEY);
+        }
+      } catch {}
+    };
+
+    applyMode(currentMode);
+
     if (controls && expandAll && collapseAll) {
       controls.hidden = false;
+      if (toggleBtn) {
+        toggleBtn.addEventListener("click", () => {
+          applyMode(currentMode === "topic" ? "origin" : "topic");
+        });
+      }
+      if (randomBtn) {
+        const links = [...views.topic.querySelectorAll("a[href]")];
+        randomBtn.addEventListener("click", () => {
+          if (!links.length) return;
+          const pick = links[Math.floor(Math.random() * links.length)];
+          window.location.href = pick.getAttribute("href");
+        });
+      }
       expandAll.addEventListener("click", () => {
+        const { groups, expanded, storageKey } = viewState[currentMode];
         expanded.clear();
         for (const details of groups) {
           details.open = true;
           expanded.add(details.dataset.topic);
         }
-        saveExpanded(expanded);
+        saveExpanded(storageKey, expanded);
       });
       collapseAll.addEventListener("click", () => {
+        const { groups, expanded, storageKey } = viewState[currentMode];
         expanded.clear();
         for (const details of groups) {
           details.open = false;
         }
-        saveExpanded(expanded);
+        saveExpanded(storageKey, expanded);
       });
     }
   })();
 </script>"""
 
 
-def write_index(output, topics, index_version):
+def _render_group_sections(grouped, attr_keys):
     sections = []
-    for topic, entries in sorted(topics.items(), key=lambda item: item[0].casefold()):
+    for group_name, entries in sorted(grouped.items(), key=lambda item: item[0].casefold()):
         items = []
         for slug, entry in sorted(entries, key=lambda item: item[1]["title"].casefold()):
-            attribution = " · ".join(escape(entry[key]) for key in ("author", "origin") if entry[key])
+            attribution = " · ".join(escape(entry[key]) for key in attr_keys if entry[key])
             suffix = f" ({attribution})" if attribution else ""
             link = f'<a href="posts/{slug}.html">{escape(entry["title"])}</a>'
             items.append(f"    <li>{link}{suffix}</li>")
         sections.append("\n".join((
-            f'<details class="topic-group" data-topic="{escape(topic)}">',
-            f'  <summary><h2>{escape(topic)}</h2> <small class="topic-count">({len(entries)})</small></summary>',
+            f'<details class="topic-group" data-topic="{escape(group_name)}">',
+            f'  <summary><h2>{escape(group_name)}</h2> <small class="topic-count">({len(entries)})</small></summary>',
             "  <ul>",
             *items,
             "  </ul>",
             "</details>",
         )))
+    return sections
+
+
+def write_index(output, topics, origins, index_version):
+    topic_sections = _render_group_sections(topics, ("author", "origin"))
+    origin_sections = _render_group_sections(origins, ("author", "topic"))
 
     controls = (
         '<div id="topic-controls" class="topic-controls" hidden>'
+        '<button type="button" id="toggle-grouping" class="view-toggle" aria-pressed="false">Group by list/newsgroup</button>'
+        '<button type="button" id="random-post" class="view-toggle">Random</button>'
         '<button type="button" id="expand-all" class="view-toggle">Expand all</button>'
         '<button type="button" id="collapse-all" class="view-toggle">Collapse all</button>'
         "</div>"
@@ -642,7 +717,12 @@ def write_index(output, topics, index_version):
         render_search(index_version),
         "<hr>",
         controls,
-        *sections,
+        '<div id="group-by-topic">',
+        *topic_sections,
+        "</div>",
+        '<div id="group-by-origin" hidden>',
+        *origin_sections,
+        "</div>",
         INDEX_TOPICS_SCRIPT,
         "</main>",
     ))
@@ -659,6 +739,7 @@ def build():
         shutil.copyfile(ROOT / "search" / "search.js", output / "search.js")
 
         topics = defaultdict(list)
+        origins = defaultdict(list)
         all_messages = []
         slugs = []
         hasher = hashlib.sha256()
@@ -666,19 +747,42 @@ def build():
             (p for p in SRC.iterdir() if p.is_file() and p.suffix in {".txt", ".md"}),
             key=lambda p: p.name,
         )
+        loaded_posts = []
         for path in source_files:
             hasher.update(path.name.encode("utf-8"))
             hasher.update(path.read_bytes())
             entry, transcript = read_post(path)
+            loaded_posts.append((path, entry, transcript))
+
+        ordered_posts = sorted(
+            loaded_posts,
+            key=lambda item: (item[1]["topic"].casefold(), item[1]["title"].casefold(), item[0].stem),
+        )
+        for idx, (path, entry, transcript) in enumerate(ordered_posts):
+            prev_post = (ordered_posts[idx - 1][0].stem, ordered_posts[idx - 1][1]["title"]) if idx > 0 else None
+            next_post = (
+                (ordered_posts[idx + 1][0].stem, ordered_posts[idx + 1][1]["title"])
+                if idx + 1 < len(ordered_posts)
+                else None
+            )
             all_messages.extend(
-                write_entry(output, path.stem, entry, transcript, is_markdown=(path.suffix == ".md"))
+                write_entry(
+                    output,
+                    path.stem,
+                    entry,
+                    transcript,
+                    is_markdown=(path.suffix == ".md"),
+                    prev_post=prev_post,
+                    next_post=next_post,
+                )
             )
             slugs.append(path.stem)
             topics[entry["topic"]].append((path.stem, entry))
+            origins[entry["origin"] or "Other"].append((path.stem, entry))
 
         index_version = hasher.hexdigest()[:12]
         write_search_seed(output, all_messages)
-        write_index(output, topics, index_version)
+        write_index(output, topics, origins, index_version)
         write_sitemap(output, slugs)
 
         if DIST.exists():

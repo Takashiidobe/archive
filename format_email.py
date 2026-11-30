@@ -214,7 +214,9 @@ def _has_strong_pre_signal(line):
     stripped = line.strip()
     if _is_control_header(stripped):
         return True
-    if re.match(r"^(?:return(?:\s+[^;]+)?|break|continue|goto\s+\w+|throw\s+[^;]+);\s*(?://.*|/\*.*\*/)?$", stripped):
+    if re.match(r"^(?:[)}\]]+|return(?:\s+[^;]+)?|break|continue|goto\s+\w+|throw\s+[^;]+);\s*(?://.*|/\*.*\*/)?$", stripped):
+        return True
+    if "///<" in stripped:
         return True
     if stripped.startswith(("+", "-")) and len(stripped) > 1 and stripped[1] in (" ", "\t", "#", "{", "}"):
         return True
@@ -393,10 +395,10 @@ class EmailParser:
                 nb_off = self._next_nonblank_offset(nb_off + 1)
             if nb_off is not None and _has_strong_pre_signal(self.peek(nb_off)):
                 return True
-        # Lookahead: C call/signature (e.g. 'foo(...)' or 'static struct ... *foo(arg,')
+        # Lookahead: C/C++ call/signature (e.g. 'foo(...)', 'Create(', or 'static struct ... *foo(arg,')
         # followed by an indented body or continuation
         if nxt is not None and nxt.startswith(("    ", "\t")):
-            if re.match(r"^\s*(?:[A-Za-z_][\w:*&<>\s]*[\s*&]+)?[A-Za-z_]\w*\s*\([^)]*(?:\)|,)\s*$", line):
+            if re.match(r"^\s*(?:[A-Za-z_][\w:*&<>\s]*[\s*&]+)?[A-Za-z_]\w*\s*\([^)]*(?:\)|,)?\s*$", line):
                 return True
         # Lookahead: numbered code line with an unclosed function call (e.g. '322: dev_err(ctrl->device,')
         num_m = _NUMBERED_LINE_RE.match(line)
@@ -751,7 +753,7 @@ _DTS_HINT_RE = re.compile(
     r"(?:\bcompatible\s*=|<\s*&[\w-]+|\b(?:pinctrl-\d+|gpios|reg|interrupts|clocks|status)\s*=)"
 )
 _HASKELL_HINT_RE = re.compile(
-    r"(?:^\s*--\s*\||::\s*(?:\[?[A-Z]\w*|forall\b)|\b(?:newtype|deriving)\b)"
+    r"(?:^\s*--\s*\||(?<![\w:])::\s*(?:\[?[A-Z]\w*|forall\b)|\b(?:newtype|deriving)\b)"
 )
 _JAVA_HINT_RE = re.compile(
     r"(?:\bSystem\.(?:out|err)\.|^\s*import\s+java\.|\bpublic\s+static\s+void\s+main\b|\b(?:BigInteger|BigDecimal|SecureRandom|ArrayList|HashMap|StringBuilder)\b|\b(?:byte|int|long|short|char|double|float|String|boolean)\s*\[\s*\]\s+\w+|\bboolean\b|\bnew\s+[A-Z]\w*\s*\()"
