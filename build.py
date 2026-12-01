@@ -154,12 +154,34 @@ def page(title, content, prefix="", search=False):
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{escape(title)}</title>
+  <script>
+    try {{
+      if (localStorage.getItem('theme') === 'dark') document.documentElement.dataset.theme = 'dark';
+    }} catch (e) {{}}
+  </script>
   <link rel="stylesheet" href="{prefix}styleless.css">
 </head>
 <body>
 <div id="top">
+<div class="theme-controls"><button class="view-toggle" id="theme-toggle" type="button" hidden></button></div>
 {content}
 </div>
+<script>
+  const themeButton = document.getElementById('theme-toggle');
+  function updateThemeButton() {{
+    const dark = document.documentElement.dataset.theme === 'dark';
+    themeButton.textContent = dark ? 'Light mode' : 'Dark mode';
+    themeButton.setAttribute('aria-pressed', String(dark));
+  }}
+  updateThemeButton();
+  themeButton.hidden = false;
+  themeButton.addEventListener('click', () => {{
+    const dark = document.documentElement.dataset.theme !== 'dark';
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    try {{ localStorage.setItem('theme', dark ? 'dark' : 'light'); }} catch (e) {{}}
+    updateThemeButton();
+  }});
+</script>
 </body>
 </html>
 """
