@@ -144,6 +144,71 @@ def _strip_quote_prefix(line):
 
 _CONTROL_KW_RE = re.compile(r"^(?:else\s+if|if|while|for|switch|catch|synchronized)\s*\(")
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+:\s+(.*)$")
+_RISCV_REG = r"(?:x(?:[12]?\d|3[01])|a[0-7]|s(?:[0-9]|1[01])|t[0-6]|zero|ra|sp|gp|tp|fp)"
+_ASM_REG = (
+    rf"(?:{_RISCV_REG}|[wxvdqsb][0-9]+(?:\.\d*[bhsd])?|[wx]zr|lr|"
+    r"%?(?:[re]?(?:ax|bx|cx|dx|si|di|bp|sp)|r\d+[dwb]?|[xyz]mm\d+|[abcd][lh]))"
+)
+_ASM_OPERANDS = re.compile(rf"(?<![\w.]){_ASM_REG}(?![\w.])", re.I)
+_ASM_INSN = re.compile(r"[a-z][\w.]*\s+([%$#\w.,:+*()\[\] -]+?)(?:\s+(?://|;|#\s).*)?$", re.I)
+_ASM_DIRECTIVE = re.compile(r"\.(?:globl|global|type|size|text|align|p2align|section|cfi_\w+)\b")
+_FILE_MARKER = re.compile(r"={3,}\s+[\w./+-]+\.(\w+)\s+={3,}$")
+_FILE_LANG = {"c": "c", "h": "c", "cc": "cpp", "cpp": "cpp", "hpp": "cpp",
+              "rs": "rust", "hs": "haskell", "ll": "llvm", "s": "asm", "sh": "bash"}
+_RUST_START = re.compile(r"(?:pub\s+)?(?:async\s+)?fn\s+\w+\s*\(|(?:let\s+(?:mut\s+)?\w+\s*[:=]|impl\b.*\{|use\s+\w+::)")
+_CPP_START = re.compile(r"(?:template\s*<|(?:class|namespace)\s+\w+.*\{|.*\bstd::\w+.*[;{]$)")
+_C_START = re.compile(r"(?:#\s*(?:define|include|ifn?def|endif)\b|[\w:*&<>]+(?:\s+[\w:*&<>]+)+\s*\([^;]*\)\s*\{$|(?:struct|enum)\s+\w+\s*\{)")
+_SHELL_PROMPT = re.compile(r"\$\s+\S")
+_SHELL_ARGS = re.compile(r"(?:[\w./+-]+\s+)?-{1,2}[A-Za-z][\w-]*(?:=|\s|$)")
+_HS_EQUATION = re.compile(r"[a-z_]\w*(?:\s+[\w'()]+)*\s+=\s+\S")
+
+
+def _assembly_line(line):
+    if _ASM_DIRECTIVE.match(line):
+        return True
+    m = _ASM_INSN.fullmatch(line)
+    if not m or not _ASM_OPERANDS.search(m[1]):
+        return False
+    if "," in m[1]:
+        return any(_ASM_OPERANDS.fullmatch(part.strip()) for part in m[1].split(","))
+    return bool(re.match(r"(?:push[qwl]?|pop[qwl]?|inc[qwl]?|dec[qwl]?|br|blr|jr|jalr|ret)\s", line, re.I))
+
+
+def _passage_language(line):
+    if _SHELL_PROMPT.match(line) or SHELL_LINE_RE.match(line):
+        return "bash"
+    if _LLVM_HINT_RE.match(line):
+        return "llvm"
+    if _RUST_START.match(line):
+        return "rust"
+    if _CPP_START.match(line):
+        return "cpp"
+    if _C_START.match(line):
+        return "c"
+    if re.match(r"(?:[a-z_][\w']*\s+::\s+\S|newtype\s+[A-Z]|deriving\s*\(|--\s*\|)", line):
+        return "haskell"
+    if _assembly_line(line):
+        return "asm"
+    return None
+
+
+def _continues_passage(lang, line):
+    if lang in ("asm", "bash"):
+        if (_assembly_line(line) or _ASM_LABEL_RE.fullmatch(line)
+                or re.fullmatch(r"(?:j[a-z]*|b(?:l|\.\w+)?|callq?)\s+[.\w$]+", line, re.I)
+                or line in {"ret", "nop", "leave", "syscall"}):
+            return True
+        return lang == "bash" and (_SHELL_ARGS.match(line) or _SHELL_PROMPT.match(line)
+                                   or SHELL_LINE_RE.match(line) or line in {"done", "fi"})
+    if lang == "llvm":
+        return _LLVM_HINT_RE.match(line) or CODE_LINE_RE.match(line) or _ASM_LABEL_RE.fullmatch(line)
+    if lang == "haskell":
+        return _HS_EQUATION.match(line) or line.startswith(("| ", "where ", "-- ")) or line == "where"
+    return (line.endswith((";", "{", "}", "};", ",")) or line.startswith(("//", "/*", "*/"))
+            or _C_START.match(line) or _CPP_START.match(line) or _RUST_START.match(line))
+
+
+_ASM_LABEL_RE = re.compile(r"^\s*(?:[\w.$]+):\s*$")
 _FILENAME_LABEL_RE = re.compile(
     r"^\s*[\w./-]+\.(?:c|h|cc|cpp|hpp|rs|go|py|java|js|ts|sh|sql):\s*$"
 )
@@ -231,6 +296,36 @@ def _has_strong_pre_signal(line):
     return False
 
 
+_DECLARATION_HEAD = re.compile(r"(?:[\w:<>*&]+(?:\s*\[\s*\])*\s+)+[\w:~]+\s*\(")
+_C_DELIMITERS = re.compile(r"""//.*|/\*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[(){};]""")
+_BODY_OPENER = re.compile(r"^\s*\{(?:\s*$|.*\}\s*;?\s*$)")
+
+
+_CODE_ENTER = 4
+_CODE_STAY = 2
+_PROSE_RUN = re.compile(r"\b[A-Za-z]{2,}(?:[ ,]+[A-Za-z]{2,}){3,}\b")
+_CODE_EXPRESSION = re.compile(r"(?:\w\s*(?:->|::|==|!=|:=|\+=|=(?!=))\s*\S|\b\w+\([^()]*\)\s*;?$)")
+
+
+def _code_score(raw, lang=None):
+    line = raw.strip()
+    if not line:
+        return 0
+    if _passage_language(line):
+        return _CODE_ENTER
+    if _DECLARATION_HEAD.match(line) and not _PROSE_RUN.search(line):
+        return 3
+    if _PROSE_RUN.search(line) and not line.startswith(("//", "/*", "-- ")):
+        return 0
+    score = int(raw[:1].isspace())
+    if (_BODY_OPENER.match(line) or _CODE_EXPRESSION.search(line)
+            or line.endswith((";", "{", "}", ")")) or re.match(r"throws\s+[A-Z]", line)):
+        score += 2
+    if lang and _continues_passage(lang, line):
+        score = max(score, _CODE_STAY)
+    return score
+
+
 def _is_indented_prose(sublines):
     """Classify a contiguous blank-separated indented sub-block as prose vs code/data."""
     if not sublines:
@@ -243,6 +338,8 @@ def _is_indented_prose(sublines):
         if HEADER_RE.match(l.lstrip()) or HEX_ADDR_RE.search(l):
             return False
     stripped = [l.strip() for l in sublines]
+    if _DECLARATION_HEAD.match(stripped[0]) and any(_BODY_OPENER.match(s) for s in stripped[1:]):
+        return False
     word_counts = [len(s.split()) for s in stripped]
     if len(sublines) == 1:
         s = stripped[0]
@@ -360,6 +457,116 @@ class EmailParser:
         nxt = self.peek(1)
         return nxt is not None and (DMESG_RE.match(nxt) or not nxt.strip())
 
+    def _c_function_end(self):
+        first = self.peek().lstrip()
+        if not (_DECLARATION_HEAD.match(first) and _C_HINT_RE.match(first)):
+            return None
+        parens = braces = 0
+        in_comment = False
+        parameters_seen = False
+        for idx in range(self.pos, self.n):
+            raw = self.lines[idx]
+            if (HEADER_RE.match(raw) or HR_LINE_RE.match(raw) or DIFF_START_RE.match(raw)
+                    or raw.lstrip().startswith("```")):
+                return None
+            if _strip_quote_prefix(raw) is not None and not (parens and re.match(r"^\s*>[= ]*[-+\d]", raw)):
+                return None
+            offset = 0
+            while offset < len(raw):
+                if in_comment:
+                    close = raw.find("*/", offset)
+                    if close < 0:
+                        break
+                    offset = close + 2
+                    in_comment = False
+                match = _C_DELIMITERS.search(raw, offset)
+                if not match:
+                    break
+                token = match[0]
+                offset = match.end()
+                if token == "/*":
+                    in_comment = True
+                elif token == "(":
+                    parens += 1
+                    parameters_seen = True
+                elif token == ")":
+                    parens -= 1
+                    if parens < 0:
+                        return None
+                elif token == "{":
+                    if not braces and (parens or not parameters_seen):
+                        return None
+                    braces += 1
+                elif token == "}":
+                    braces -= 1
+                    if braces == 0:
+                        return idx + 1
+                    if braces < 0:
+                        return None
+                elif token == ";" and not braces:
+                    return None
+            if not braces and not parens:
+                next_line = self._next_nonblank_offset(idx - self.pos + 1)
+                if next_line is None or not self.peek(next_line).lstrip().startswith("{"):
+                    return None
+        return None
+
+    def _code_passage(self):
+        first = self.peek().strip()
+        marker = _FILE_MARKER.fullmatch(first)
+        if marker:
+            for end in range(self.pos + 1, self.n):
+                line = self.lines[end]
+                if re.fullmatch(r"={3,}\s+end\s+={3,}", line.strip(), re.I):
+                    return end + 1, _FILE_LANG.get(marker[1].lower(), "text")
+                if _FILE_MARKER.fullmatch(line.strip()) or _strip_quote_prefix(line) is not None:
+                    break
+            return None
+
+        function_end = self._c_function_end()
+        if function_end is not None:
+            return function_end, "c"
+
+        lang = _passage_language(first)
+        if not lang and _ASM_LABEL_RE.fullmatch(first) and _assembly_line((self.peek(1) or "").strip()):
+            lang = "asm"
+        first_score = _code_score(self.peek(), lang)
+        if not lang and first_score < _CODE_ENTER:
+            neighbor = self.peek(1) or ""
+            if (first_score < _CODE_STAY or _strip_quote_prefix(neighbor) is not None
+                    or first_score + min(_CODE_STAY, _code_score(neighbor)) < _CODE_ENTER):
+                return None
+
+        end = self.pos + 1
+        for idx in range(end, self.n):
+            raw = self.lines[idx]
+            line = raw.strip()
+            if not line:
+                continue
+            if (HEADER_RE.match(raw) or _list_match(raw) or raw.lstrip().startswith("```")
+                    or HR_LINE_RE.match(raw) or DIFF_START_RE.match(raw)):
+                break
+            if _strip_quote_prefix(raw) is not None and not (lang == "haskell" and line.startswith("| ") and "=" in line):
+                break
+            if lang in ("asm", "bash") and _ASM_LABEL_RE.fullmatch(line):
+                following = self.lines[idx + 1].strip() if idx + 1 < self.n else ""
+                if not (_assembly_line(following) or following in {"ret", "nop"}):
+                    break
+            score = _code_score(raw, lang)
+            if idx > end:
+                neighbor = self.peek(idx + 1 - self.pos) or ""
+                if score < _CODE_STAY or score + min(_CODE_STAY, _code_score(neighbor)) < _CODE_ENTER:
+                    break
+            if score < _CODE_STAY:
+                following = self.lines[idx + 1].strip() if idx + 1 < self.n else ""
+                if not (score == 1 and following in {"}", "};", ")"}):
+                    break
+            end = idx + 1
+        if end > self.pos + 1 or lang == "asm":
+            lines = self.lines[self.pos:end]
+            return end, lang or _detect_code_language(lines) or "text"
+        return None
+
     def _is_pre_start(self, offset=0):
         line = self.peek(offset)
         if line is None or not line.strip() or _list_match(line) is not None:
@@ -452,6 +659,10 @@ class EmailParser:
                 blocks.append(HrBlock())
             elif _list_match(line) is not None:
                 blocks.append(self.parse_list())
+            elif passage := self._code_passage():
+                end, lang = passage
+                blocks.append(PreBlock(self.lines[self.pos:end], lang))
+                self.pos = end
             elif self._is_pre_start():
                 blocks.extend(self.parse_pre_or_indented_prose())
             else:
@@ -580,6 +791,7 @@ class EmailParser:
                 if (
                     _list_match(nxt) is not None
                     or _strip_quote_prefix(nxt) is not None
+                    or self._code_passage()
                     or _has_strong_pre_signal(nxt)
                     or HR_LINE_RE.match(nxt)
                 ):
@@ -734,6 +946,7 @@ class EmailParser:
             if (
                 _strip_quote_prefix(cur) is not None
                 or cur.lstrip().startswith("```")
+                or self._code_passage()
                 or self._is_pre_start()
                 or HR_LINE_RE.match(cur)
                 or self._looks_like_header_block()
@@ -756,13 +969,13 @@ _HASKELL_HINT_RE = re.compile(
     r"(?:^\s*--\s*\||(?<![\w:])::\s*(?:\[?[A-Z]\w*|forall\b)|\b(?:newtype|deriving)\b)"
 )
 _JAVA_HINT_RE = re.compile(
-    r"(?:\bSystem\.(?:out|err)\.|^\s*import\s+java\.|\bpublic\s+static\s+void\s+main\b|\b(?:BigInteger|BigDecimal|SecureRandom|ArrayList|HashMap|StringBuilder)\b|\b(?:byte|int|long|short|char|double|float|String|boolean)\s*\[\s*\]\s+\w+|\bboolean\b|\bnew\s+[A-Z]\w*\s*\()"
+    r"(?:\bSystem\.(?:out|err)\.|^\s*import\s+java\.|\bpublic\s+static\s+void\s+main\b|\b(?:BigInteger|BigDecimal|SecureRandom|ArrayList|HashMap|StringBuilder)\b|\b(?:byte|int|long|short|char|double|float|String|boolean)\s*\[\s*\]\s+\w+|^\s*throws\s+[A-Z]\w*\b|\bboolean\b|\bnew\s+[A-Z]\w*\s*\()"
 )
 _LLVM_HINT_RE = re.compile(
     r"(?:^\s*;\s*Function Attrs:|^\s*attributes\s+#\d+\s*=\s*\{|^\s*(?:define|declare)\s+(?:[\w.*<>]+\s+)*@[A-Za-z0-9_.$]+\s*\(|^\s*target\s+(?:datalayout|triple)\s*=|^\s*source_filename\s*=|^\s*[%@][A-Za-z0-9_.$]+\s*=\s*(?:(?:tail\s+|musttail\s+|notail\s+)?call|invoke|load|store|alloca|getelementptr|bitcast|inttoptr|ptrtoint|trunc|zext|sext|fptrunc|fpext|fptoui|fptosi|uitofp|sitofp|addrspacecast|icmp|fcmp|phi|select|extractvalue|insertvalue|extractelement|insertelement|shufflevector|add|sub|mul|udiv|sdiv|fdiv|urem|srem|frem|shl|lshr|ashr|and|or|xor|atomicrmw|cmpxchg|landingpad|catchpad|cleanuppad|va_arg|freeze|type\b|(?:internal|private|external|common|weak|weak_odr|linkonce|linkonce_odr|available_externally|appending|extern_weak|thread_local|unnamed_addr|local_unnamed_addr|constant|global|alias)\b)|^\s*(?:tail\s+|musttail\s+|notail\s+)?(?:call|invoke)\s+(?:[\w.*<>]+\s+)+@[A-Za-z0-9_.$]+\s*\(|^\s*!\d+\s*=\s*(?:!|distinct\s+!|metadata\s+!)|^\s*(?:ret|br|store)\s+(?:void\b|label\b|i\d+\b|ptr\b))"
 )
 _C_HINT_RE = re.compile(
-    r"(?:^\s*#(?:include|define|ifdef|ifndef|endif)\b|\b(?:struct|typedef|static|extern|inline|const|volatile|unsigned|void|int|char|long|short|size_t|uint\d+_t|int\d+_t|return|sizeof)\b)"
+    r"(?:^\s*#(?:include|define|ifdef|ifndef|endif)\b|\b(?:struct|typedef|static|extern|inline|const|volatile|unsigned|signed|float|double|void|int|char|long|short|size_t|uint\d+_t|int\d+_t|return|sizeof)\b)"
 )
 _NON_C_RE = re.compile(
     r"(?:^\s*(?:[$%]\s+|SELECT\b|INSERT\b|UPDATE\b|DELETE\b|CREATE\b|EXPLAIN\b|def\s+\w+|import\s+\w+|from\s+\w+\s+import|fn\s+\w+|let\s+(?:mut\s+)?\w+|func\s+\w+|package\s+\w+|diff\s+--git|@@\s+[-+]))",
@@ -835,15 +1048,24 @@ def _clang_format_c(code):
 
 def _format_pre_block(blk):
     """Detect language and apply clang-format for C PreBlocks."""
-    lang = _detect_code_language(blk.lines)
-    if lang != "c":
-        return PreBlock(lines=blk.lines, lang=lang) if lang else blk
-    # Skip clang-format on elided pseudocode ('...') or line-numbered snippets
-    if any(l.strip() == "..." or _NUMBERED_LINE_RE.match(l) for l in blk.lines):
-        return PreBlock(lines=blk.lines, lang="c")
-    dedented = textwrap.dedent("\n".join(blk.lines)).strip("\n")
-    formatted = _clang_format_c(dedented)
-    return PreBlock(lines=formatted.splitlines(), lang="c")
+    lang = blk.lang or _detect_code_language(blk.lines)
+    if not lang:
+        return blk
+    lines = blk.lines
+    if blk.lang or lang == "c":
+        lines = textwrap.dedent("\n".join(lines)).split("\n")
+    if lang != "c" or not lines:
+        return PreBlock(lines, lang)
+
+    marked = _FILE_MARKER.fullmatch(lines[0].strip()) and lines[-1].strip().lower().strip("= ") == "end"
+    body = lines[1:-1] if marked else lines
+    if any(line.strip() == "..." or _NUMBERED_LINE_RE.match(line)
+           or re.search(r"(?<!\|)\|[^|;]+\|\s*(?:==|!=|<=|>=|<|>)", line) for line in body):
+        return PreBlock(lines, lang)
+    formatted = _clang_format_c("\n".join(body)).splitlines()
+    if marked:
+        formatted = [lines[0], *formatted, lines[-1]]
+    return PreBlock(formatted, lang)
 
 
 def _diff_summary(lines):
