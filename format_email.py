@@ -1,9 +1,6 @@
 from dataclasses import dataclass, field
-from functools import lru_cache
 from html import escape
 import re
-import shutil
-import subprocess
 import textwrap
 
 BARE_URL_RE = re.compile(
@@ -144,13 +141,16 @@ def _strip_quote_prefix(line):
 
 _CONTROL_KW_RE = re.compile(r"^(?:else\s+if|if|while|for|switch|catch|synchronized)\s*\(")
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+:\s+(.*)$")
-_RISCV_REG = r"(?:x(?:[12]?\d|3[01])|a[0-7]|s(?:[0-9]|1[01])|t[0-6]|zero|ra|sp|gp|tp|fp)"
+_RISCV_REG = r"(?:x(?:[12]?\d|3[01])|a[0-7]|s(?:[0-9]|1[01])|t[0-6]|f(?:t\d+|a[0-7]|s\d+)|zero|ra|sp|gp|tp|fp)"
+_MIPS_REG = r"\$(?:\d+|zero|at|v[01]|a[0-3]|t\d|s[0-8]|k[01]|gp|sp|fp|ra|f\d+)"
+_SPARC_REG = r"%(?:[gilo][0-7]|f\d+|fp|sp|y)"
+_PPC_REG = r"(?:f\d+|cr[0-7]|ctr|xer)"
 _ASM_REG = (
-    rf"(?:{_RISCV_REG}|[wxvdqsb][0-9]+(?:\.\d*[bhsd])?|[wx]zr|lr|"
-    r"%?(?:[re]?(?:ax|bx|cx|dx|si|di|bp|sp)|r\d+[dwb]?|[xyz]mm\d+|[abcd][lh]))"
+    rf"(?:{_RISCV_REG}|{_MIPS_REG}|{_SPARC_REG}|{_PPC_REG}|[wxvdqsbh][0-9]+(?:\.\d*[bhsd])?|[wx]zr|lr|"
+    r"%?(?:[re]?(?:ax|bx|cx|dx|si|di|bp|sp|ip)|r\d+[dwb]?|[xyz]mm\d+|[abcd][lh]))"
 )
 _ASM_OPERANDS = re.compile(rf"(?<![\w.]){_ASM_REG}(?![\w.])", re.I)
-_ASM_INSN = re.compile(r"[a-z][\w.]*\s+([%$#\w.,:+*()\[\] -]+?)(?:\s+(?://|;|#\s).*)?$", re.I)
+_ASM_INSN = re.compile(r"[a-z][\w.]*\s+([%$#\w.,:+*()\[\]!@ -]+?)(?:\s+(?://|;|#\s|!\s).*)?$", re.I)
 _ASM_DIRECTIVE = re.compile(r"\.(?:globl|global|type|size|text|align|p2align|section|cfi_\w+)\b")
 _FILE_MARKER = re.compile(r"={3,}\s+[\w./+-]+\.(\w+)\s+={3,}$")
 _FILE_LANG = {"c": "c", "h": "c", "cc": "cpp", "cpp": "cpp", "hpp": "cpp",
@@ -167,7 +167,11 @@ def _assembly_line(line):
     if _ASM_DIRECTIVE.match(line):
         return True
     m = _ASM_INSN.fullmatch(line)
-    if not m or not _ASM_OPERANDS.search(m[1]):
+    if not m or not _ASM_OPERANDS.search(m[1]) or len(_STOPWORD_RE.findall(m[1])) >= 2:
+        return False
+    bare_words = [w for w in re.split(r"[\s,]+", m[1]) if re.fullmatch(r"[A-Za-z]{2,}", w)
+                  and not _ASM_OPERANDS.fullmatch(w)]
+    if len(bare_words) >= 3:
         return False
     if "," in m[1]:
         return any(_ASM_OPERANDS.fullmatch(part.strip()) for part in m[1].split(","))
@@ -347,6 +351,90 @@ def _is_indented_prose(sublines):
     avg_words = sum(word_counts) / len(word_counts)
     max_len = max(len(s) for s in stripped)
     return avg_words >= 5.0 and max_len >= 45
+
+
+_JOIN_PENALTY = 3.0
+_STOPWORD_RE = re.compile(
+    r"\b(?:[Tt]he|[Aa]n?|[Ii]s|are|was|of|to|[Ii]n|[Tt]hat|[Ii]t|[Ww]e|[Yy]ou|I|[Tt]his|and|or|[Bb]ut|[Ii]f|for"
+    r"|with|as|on|at|by|be|not|can|would|should|will|from|[Ss]o|[Ww]hen|[Ww]hat|which|there|has|have|just|also)\b"
+)
+_CODE_LABEL_RE = re.compile(r"(?:case\s+.+|default|public|private|protected|[A-Za-z_]\w*):")
+_CODE_TOKEN_RE = re.compile(r"(?:[%@][\w.\"]|\b0x[0-9a-fA-F]+|/\*|\*/|//|->|::|==|!=|[{}\[\];])")
+_COMMENT_LINE_RE = re.compile(r"\s*(?://|/\*|;|#\s)")
+_LABEL_CANDIDATE_RE = re.compile(r"[%.$]?[A-Za-z_][\w.$]*(?:\([^()]*\))?:")
+_INTRO_WORD_RE = re.compile(
+    r"(?:e\.g\.?|i\.e\.?|eg|ie|consider|given|pros|cons|never|note|see|like|becomes|gives|yields|into|then|thus"
+    r"|where|output|result|before|after|versus|vs|example|instead|says|wrote|follows|below|above|here)"
+)
+_IR_INSTRUCTION_RE = re.compile(r"(?:%[\w.]+\s*=\s*[a-z]|(?:ret|br|switch|unreachable|resume|store|call)\b)")
+_TYPE_HEAD_RE = re.compile(r"(?:else|do|try|(?:typedef\s+)?(?:struct|union|enum|class)\s+\w+.*|template\s*<.*)")
+
+
+def _code_affinity(raw):
+    """Signed evidence that a paragraph line belongs to adjacent code."""
+    s = raw.strip()
+    if re.fullmatch(r"[. ]+", s):
+        return 0.0
+    if s.startswith(("//", "/*", "*/", "* ")):
+        return 0.5
+    is_label = _CODE_LABEL_RE.fullmatch(s) and not _STOPWORD_RE.fullmatch(s[:-1])
+    if not re.search(r"[;{}]", s) and (s.rstrip(")\"'").endswith((".", "?", "!")) or (
+            s.endswith(":") and not s.endswith("::") and not is_label)):
+        return -10.0
+    score = _code_score(raw)
+    stopwords = len(_STOPWORD_RE.findall(s))
+    code_tokens = _CODE_TOKEN_RE.search(s)
+    if stopwords >= 2 and score < _CODE_ENTER:
+        return -2.0 if code_tokens and stopwords == 2 else -6.5 if code_tokens else -8.0
+    if score >= _CODE_STAY:
+        return score - 1.0
+    if stopwords:
+        return 0.0 if code_tokens else -4.0
+    if _TYPE_HEAD_RE.fullmatch(s):
+        return 1.0
+    if re.search(r"\b__\w+", s) or _C_HINT_RE.search(s) or re.search(r"\w\(", s):
+        return 1.0
+    return 0.5 if code_tokens else -3.5
+
+
+def _is_code_label(s, following):
+    name = s[:-1]
+    if (not _LABEL_CANDIDATE_RE.fullmatch(s) or _STOPWORD_RE.fullmatch(name) or _INTRO_WORD_RE.fullmatch(name)
+            or re.fullmatch(r"[A-Z][a-z]+", name) or not following):
+        return False
+    if any(_continues_passage("asm", n.strip()) or _LLVM_HINT_RE.match(n) or _IR_INSTRUCTION_RE.match(n.strip())
+           for n in following):
+        return True
+    nxt = following[0]
+    return bool(re.search(r"[_.$\d]", s) and nxt[:1].isspace() and _code_score(nxt) >= _CODE_STAY)
+
+
+def _merged_code_lang(lines, langs):
+    known = [lang for lang in langs if lang]
+    specific = next((lang for lang in known if lang != "text"), None)
+    return specific or _detect_code_language(lines) or (known[0] if known else None)
+
+
+@dataclass(eq=False)
+class _Span:
+    block: object
+    start: int
+    end: int
+    role: str
+
+
+def _is_wrap_continuation(prev, cur, lenient=False):
+    """Return True if unquoted cur is the re-wrapped tail of quoted line prev."""
+    if not cur.strip() or not prev.strip():
+        return False
+    if prev.rstrip().endswith("<"):
+        return True
+    if (cur[:1].isspace() or "\t" in prev or prev.rstrip().endswith((".", "?", "!", ":", ">", ")", ";", "{", "}"))
+            or re.fullmatch(r"[<\[][\w. ]*[>\]]", cur.strip()) or _list_match(cur) is not None
+            or HEADER_RE.match(cur) or HR_LINE_RE.match(cur) or cur.startswith("```")):
+        return False
+    width = 68 if lenient else 78
+    return len(prev.rstrip()) + 1 + len(cur.split()[0]) >= width
 
 
 def _split_signature(lines):
@@ -646,28 +734,117 @@ class EmailParser:
                 break
             line = self.peek()
 
+            start = self.pos
+            role = "fixed"
             if self._looks_like_header_block():
-                blocks.append(self.parse_header_block())
+                parsed = [self.parse_header_block()]
             elif _strip_quote_prefix(line) is not None:
-                blocks.append(self.parse_quote_block())
+                parsed = [self.parse_quote_block()]
             elif line.lstrip().startswith("```"):
-                blocks.append(self.parse_fenced_code())
+                parsed = [self.parse_fenced_code()]
             elif self._is_diff_start():
-                blocks.append(self.parse_diff_block())
+                parsed = [self.parse_diff_block()]
             elif HR_LINE_RE.match(line):
                 self.advance()
-                blocks.append(HrBlock())
+                parsed = [HrBlock()]
             elif _list_match(line) is not None:
-                blocks.append(self.parse_list())
+                parsed = [self.parse_list()]
             elif passage := self._code_passage():
                 end, lang = passage
-                blocks.append(PreBlock(self.lines[self.pos:end], lang))
+                parsed = [PreBlock(self.lines[self.pos:end], lang)]
                 self.pos = end
+                role = "anchor"
             elif self._is_pre_start():
-                blocks.extend(self.parse_pre_or_indented_prose())
+                parsed = self.parse_pre_or_indented_prose()
+                if len(parsed) == 1 and isinstance(parsed[0], PreBlock):
+                    role = "anchor"
+                elif isinstance(parsed[-1], ParagraphBlock) and len(parsed) == 1 and all(
+                        l.strip() for l in self.lines[start:self.pos]):
+                    role = "para"
             else:
-                blocks.append(self.parse_paragraph())
-        return blocks
+                parsed = [self.parse_paragraph()]
+                role = "para"
+            blocks.extend(_Span(b, start, self.pos, role) for b in parsed)
+        return self._absorb_code_neighbors(blocks)
+
+    def _absorb_code_neighbors(self, spans):
+        """Viterbi pass letting paragraph lines join neighboring code blocks."""
+        out = []
+        group = []
+        for span in spans:
+            if span.role == "fixed":
+                out.extend(self._decode_group(group))
+                group = []
+                out.append(span.block)
+            else:
+                group.append(span)
+        out.extend(self._decode_group(group))
+        return out
+
+    def _line_affinity(self, idx):
+        line = self.lines[idx]
+        following = []
+        for nxt in self.lines[idx + 1:idx + 4]:
+            if not nxt.strip():
+                break
+            following.append(nxt)
+        if _is_code_label(line.strip(), following):
+            return 2.0
+        return _code_affinity(line)
+
+    def _decode_group(self, group):
+        if not any(s.role == "anchor" for s in group):
+            return [s.block for s in group]
+        items = [(idx, span) for span in group for idx in range(span.start, span.end)
+                 if self.lines[idx].strip()]
+        emissions = [(0.0, self._line_affinity(idx)) if span.role == "para"
+                     else (float("-inf"), 0.0) for idx, span in items]
+        scores = list(emissions[0])
+        back = []
+        for k in range(1, len(items)):
+            penalty = _JOIN_PENALTY if items[k][0] == items[k - 1][0] + 1 else 0.0
+            step, nxt = [], []
+            for state in (0, 1):
+                stay, switch = scores[state], scores[1 - state] - penalty
+                step.append(state if stay >= switch else 1 - state)
+                nxt.append(max(stay, switch) + emissions[k][state])
+            back.append(step)
+            scores = nxt
+        labels = [0 if scores[0] >= scores[1] else 1]
+        for step in reversed(back):
+            labels.append(step[labels[-1]])
+        labels.reverse()
+
+        runs = []
+        for lab, (idx, span) in zip(labels, items):
+            if runs:
+                prev_lab, run = runs[-1]
+                prev_idx, prev_span = run[-1]
+                opens_with_comment = idx == span.start and _COMMENT_LINE_RE.match(self.lines[idx])
+                if lab == prev_lab and (span is prev_span or (lab and (
+                        "para" in (span.role, prev_span.role) or idx == prev_idx + 1 or opens_with_comment))):
+                    run.append((idx, span))
+                    continue
+            runs.append((lab, [(idx, span)]))
+
+        out = []
+        for lab, run in runs:
+            run_spans = list(dict.fromkeys(span for _, span in run))
+            anchors = [s for s in run_spans if s.role == "anchor"]
+            if lab and anchors:
+                if len(run_spans) == 1:
+                    out.append(anchors[0].block)
+                else:
+                    lines = self.lines[run[0][0]:run[-1][0] + 1]
+                    out.append(PreBlock(lines, _merged_code_lang(lines, [s.block.lang for s in anchors])))
+                continue
+            for span in run_spans:
+                own = [idx for idx, s in run if s is span]
+                if len(own) == span.end - span.start:
+                    out.append(span.block)
+                else:
+                    out.append(ParagraphBlock([self.lines[i].strip() for i in own]))
+        return out
 
     def parse_header_block(self):
         hdrs = []
@@ -723,7 +900,12 @@ class EmailParser:
         while not self.eof():
             q = _strip_quote_prefix(self.peek())
             if q is None:
-                break
+                prev = self.lines[self.pos - 1]
+                lenient = _strip_quote_prefix(self.peek(1) or "") is not None or _strip_quote_prefix(prev) is None
+                if not _is_wrap_continuation(prev, self.peek(), lenient):
+                    break
+                inner[-1] = f"{inner[-1].rstrip()} {self.advance().strip()}"
+                continue
             inner.append(q)
             self.advance()
         inner = self._merge_wrapped_quote_orphans(inner)
@@ -961,7 +1143,6 @@ class EmailParser:
 # --- HTML Renderer ---
 
 
-_CLANG_FORMAT = shutil.which("clang-format")
 _DTS_HINT_RE = re.compile(
     r"(?:\bcompatible\s*=|<\s*&[\w-]+|\b(?:pinctrl-\d+|gpios|reg|interrupts|clocks|status)\s*=)"
 )
@@ -1021,51 +1202,20 @@ def _detect_code_language(lines):
         return "java"
 
     has_c_kw = any(_C_HINT_RE.search(l) for l in lines)
-    if has_c_kw and (has_braces or semicolons >= 2 or "#include" in text):
+    ir_sigils = re.search(r"(?<![\w)\]])[%@][A-Za-z_.\d]", re.sub(r'"(?:\\.|[^"\\])*"', '""', text))
+    if has_c_kw and not ir_sigils and (has_braces or semicolons >= 2 or "#include" in text):
         return "c"
     return None
 
 
-@lru_cache(maxsize=2048)
-def _clang_format_c(code):
-    """Run clang-format on a C snippet, returning formatted text or original on failure."""
-    if not _CLANG_FORMAT:
-        return code
-    try:
-        res = subprocess.run(
-            [_CLANG_FORMAT, "--assume-filename=snippet.c"],
-            input=code,
-            text=True,
-            capture_output=True,
-            timeout=2,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.rstrip("\n")
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return code
-
-
 def _format_pre_block(blk):
-    """Detect language and apply clang-format for C PreBlocks."""
+    """Detect a PreBlock's language and dedent recognized code."""
     lang = blk.lang or _detect_code_language(blk.lines)
     if not lang:
         return blk
-    lines = blk.lines
     if blk.lang or lang == "c":
-        lines = textwrap.dedent("\n".join(lines)).split("\n")
-    if lang != "c" or not lines:
-        return PreBlock(lines, lang)
-
-    marked = _FILE_MARKER.fullmatch(lines[0].strip()) and lines[-1].strip().lower().strip("= ") == "end"
-    body = lines[1:-1] if marked else lines
-    if any(line.strip() == "..." or _NUMBERED_LINE_RE.match(line)
-           or re.search(r"(?<!\|)\|[^|;]+\|\s*(?:==|!=|<=|>=|<|>)", line) for line in body):
-        return PreBlock(lines, lang)
-    formatted = _clang_format_c("\n".join(body)).splitlines()
-    if marked:
-        formatted = [lines[0], *formatted, lines[-1]]
-    return PreBlock(formatted, lang)
+        return PreBlock(textwrap.dedent("\n".join(blk.lines)).split("\n"), lang)
+    return PreBlock(blk.lines, lang)
 
 
 def _diff_summary(lines):
