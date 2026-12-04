@@ -1,0 +1,715 @@
+---
+title: Replacing PostgreSQL Spinlocks with Queued Lightweight Locks
+topic: Database systems
+author: 4 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/1054.1001520600@sss.pgh.pa.us/
+---
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Spinlock performance improvement proposal
+Date: 2001-09-26 16:10:00
+Message-ID: <1054.1001520600@sss.pgh.pa.us>
+
+At the just-past OSDN database conference, Bruce and I were annoyed by
+some benchmark results showing that Postgres performed poorly on an
+8-way SMP machine.  Based on past discussion, it seems likely that the
+culprit is the known inefficiency in our spinlock implementation.
+After chewing on it for awhile, we came up with an idea for a solution.
+
+The following proposal should improve performance substantially when
+there is contention for a lock, but it creates no portability risks
+because it uses the same system facilities (TAS and SysV semaphores)
+that we have always relied on.  Also, I think it'd be fairly easy to
+implement --- I could probably get it done in a day.
+
+Comments anyone?
+
+			regards, tom lane
+
+Plan:
+
+Replace most uses of spinlocks with "lightweight locks" (LW locks)
+implemented by a new lock manager.  The principal remaining use of true
+spinlocks (TAS locks) will be to provide mutual exclusion of access to
+LW lock structures.  Therefore, we can assume that spinlocks are never
+held for more than a few dozen instructions --- and never across a kernel
+call.
+
+It's pretty easy to rejigger the spinlock code to work well when the lock
+is never held for long.  We just need to change the spinlock retry code
+so that it does a tight spin (continuous retry) for a few dozen cycles ---
+ideally, the total delay should be some small multiple of the max expected
+lock hold time.  If lock still not acquired, yield the CPU via a select()
+call (10 msec minimum delay) and repeat.  Although this looks inefficient,
+it doesn't matter on a uniprocessor because we expect that backends will
+only rarely be interrupted while holding the lock, so in practice a held
+lock will seldom be encountered.  On SMP machines the tight spin will win
+since the lock will normally become available before we give up and yield
+the CPU.
+
+Desired properties of the LW lock manager include:
+	* very fast fall-through when no contention for lock
+	* waiting proc does not spin
+	* support both exclusive and shared (read-only) lock modes
+	* grant lock to waiters in arrival order (no starvation)
+	* small lock structure to allow many LW locks to exist.
+
+Proposed contents of LW lock structure:
+
+	spinlock mutex (protects LW lock state and PROC queue links)
+	count of exclusive holders (always 0 or 1)
+	count of shared holders (0 .. MaxBackends)
+	queue head pointer (NULL or ptr to PROC object)
+	queue tail pointer (could do without this to save space)
+
+If a backend sees it must wait to acquire the lock, it adds its PROC
+struct to the end of the queue, releases the spinlock mutex, and then
+sleeps by P'ing its per-backend wait semaphore.  A backend releasing the
+lock will check to see if any waiter should be granted the lock.  If so,
+it will update the lock state, release the spinlock mutex, and finally V
+the wait semaphores of any backends that it decided should be released
+(which it removed from the lock's queue while holding the sema).  Notice
+that no kernel calls need be done while holding the spinlock.  Since the
+wait semaphore will remember a V occurring before P, there's no problem
+if the releaser is fast enough to release the waiter before the waiter
+reaches its P operation.
+
+We will need to add a few fields to PROC structures:
+	* Flag to show whether PROC is waiting for an LW lock, and if so
+	  whether it waits for read or write access
+	* Additional PROC queue link field.
+We can't reuse the existing queue link field because it is possible for a
+PROC to be waiting for both a heavyweight lock and a lightweight one ---
+this will occur when HandleDeadLock or LockWaitCancel tries to acquire
+the LockMgr module's lightweight lock (formerly spinlock).
+
+It might seem that we also need to create a second wait semaphore per
+backend, one to wait on HW locks and one to wait on LW locks.  But I
+believe we can get away with just one, by recognizing that a wait for an
+LW lock can never be interrupted by a wait for a HW lock, only vice versa.
+After being awoken (V'd), the LW lock manager must check to see if it was
+actually granted the lock (easiest way: look at own PROC struct to see if
+LW lock wait flag has been cleared).  If not, the V must have been to
+grant us a HW lock --- but we still have to sleep to get the LW lock.  So
+remember this happened, then loop back and P again.  When we finally get
+the LW lock, if there was an extra P operation then V the semaphore once
+before returning.  This will allow ProcSleep to exit the wait for the HW
+lock when we return to it.
+
+Fine points:
+
+While waiting for an LW lock, we need to show in our PROC struct whether
+we are waiting for read or write access.  But we don't need to remember
+this after getting the lock; if we know we have the lock, it's easy to
+see by inspecting the lock whether we hold read or write access.
+
+ProcStructLock cannot be replaced by an LW lock, since a backend cannot
+use an LW lock until it has obtained a PROC struct and a semaphore,
+both of which are protected by this lock.  It seems okay to use a plain
+spinlock for this purpose.  NOTE: it's okay for SInvalLock to be an LW
+lock, as long as the LW mgr does not depend on accessing the SI array
+of PROC objects, but only chains through the PROCs themselves.
+
+Another tricky point is that some of the setup code executed by the
+postmaster may try to to grab/release LW locks.  Here, we can probably
+allow a special case for MyProc=NULL.  It's likely that we should never
+see a block under these circumstances anyway, so finding MyProc=NULL when
+we need to block may just be a fatal error condition.
+
+A nastier case is checkpoint processes; these expect to grab BufMgr and
+WAL locks.  Perhaps okay for them to do plain sleeps in between attempts
+to grab the locks?  This says that the MyProc=NULL case should release
+the spinlock mutex, sleep 10 msec, try again, rather than any sort of error
+or expectation of no conflict.  Are there any cases where this represents
+a horrid performance loss?  Checkpoint itself seems noncritical.
+
+Alternative is for checkpoint to be allowed to create a PROC struct (but
+not to enter it in SI list) so's it can participate normally in LW lock
+operations.  That seems a good idea anyway, actually, so that the PROC
+struct's facility for releasing held LW locks at elog time will work
+inside the checkpointer.  (But that means we need an extra sema too?
+Okay, but don't want an extra would-be backend to obtain the extra sema
+and perhaps cause a checkpoint proc to fail.  So must allocate the PROC
+and sema for checkpoint process separately from those reserved for
+backends.)
+<!-- horizontal-rule -->
+
+From: Neil Padgett <npadgett(at)redhat(dot)com>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-26 18:46:16
+Message-ID: <3BB22278.5F5F37DF@redhat.com>
+
+Tom Lane wrote:
+>
+> At the just-past OSDN database conference, Bruce and I were annoyed by
+> some benchmark results showing that Postgres performed poorly on an
+> 8-way SMP machine.  Based on past discussion, it seems likely that the
+> culprit is the known inefficiency in our spinlock implementation.
+> After chewing on it for awhile, we came up with an idea for a solution.
+>
+> The following proposal should improve performance substantially when
+> there is contention for a lock, but it creates no portability risks
+> because it uses the same system facilities (TAS and SysV semaphores)
+> that we have always relied on.  Also, I think it'd be fairly easy to
+> implement --- I could probably get it done in a day.
+>
+> Comments anyone?
+
+We have been doing some scalability testing just recently here at Red
+Hat. The machine I was using was a 4-way 550 MHz Xeon SMP machine, I
+also ran the machine in uniprocessor mode to make some comparisons. All
+runs were made on Red Hat Linux running 2.4.x series kernels. I've
+examined a number of potentially interesting cases -- I'm still
+analyzing the results, but some of the initial results might be
+interesting:
+
+- We have tried benchmarking the following: TAS spinlocks (existing
+implementation), SysV semaphores (existing implementation), Pthread
+Mutexes. Pgbench runs were conducted for 1 to 512 simultaneous backends.
+
+  For these three cases we found:
+  - TAS spinlocks fared the best of all three lock types, however above
+100 clients the Pthread mutexes were lock step in performance. I expect
+this is due to the cost of any system calls being      negligible
+relative to lock wait time.
+  - SysV semaphore implementation faired terribly as expected. However,
+it is worse, relative to the TAS spinlocks on SMP than on uniprocessor.
+
+- Since the above seemed to indicate that the lock implementation may
+not be the problem (Pthread mutexes are supposed to be implemented to be
+less bang-bang than the Postgres TAS spinlocks, IIRC), I decided to
+profile Postgres. After much trouble, I got results for it using
+oprofile, a kernel profiler for Linux. Unfortunately, I can only profile
+for uniprocessor right now using oprofile, as it doesn't support SMP
+boxes yet. (soon, I hope.)
+
+Initial results (top five -- if you would like a complete profile, let
+me know):
+Each sample counts as 1 samples.
+  %   cumulative   self              self     total
+ time   samples   samples    calls  T1/call  T1/call  name
+ 26.57  42255.02 42255.02
+FindLockCycleRecurse
+  5.55  51081.02  8826.00                             s_lock_sleep
+  5.07  59145.03  8064.00                             heapgettup
+  4.48  66274.03  7129.00                             hash_search
+  4.48  73397.03  7123.00                             s_lock
+  2.85  77926.03  4529.00
+HeapTupleSatisfiesSnapshot
+  2.07  81217.04  3291.00                             SHMQueueNext
+  1.85  84154.04  2937.00                             AllocSetAlloc
+  1.84  87085.04  2931.00                             fmgr_isbuiltin
+  1.64  89696.04  2611.00                             set_ps_display
+  1.51  92101.04  2405.00                             FunctionCall2
+  1.47  94442.04  2341.00                             XLogInsert
+  1.39  96649.04  2207.00                             _bt_compare
+  1.22  98597.04  1948.00                             SpinAcquire
+  1.22 100544.04  1947.00                             LockBuffer
+  1.21 102469.04  1925.00                             tag_hash
+  1.01 104078.05  1609.00                             LockAcquire
+.
+.
+.
+
+(The samples are proportional to execution time.)
+
+This would seem to point to the deadlock detector. (Which some have
+fingered as a possible culprit before, IIRC.)
+
+However, this seems to be a red herring. Removing the deadlock detector
+had no effect. In fact, benchmarking showed removing it yielded no
+improvement in transaction processing rate on uniprocessor or SMP
+systems. Instead, it seems that the deadlock detector simply amounts to
+"something to do" for the blocked backend while it waits for lock
+acquisition.
+
+Profiling bears this out:
+
+Flat profile:
+
+Each sample counts as 1 samples.
+  %   cumulative   self              self     total
+ time   samples   samples    calls  T1/call  T1/call  name
+ 12.38  14112.01 14112.01                             s_lock_sleep
+ 10.18  25710.01 11598.01                             s_lock
+  6.47  33079.01  7369.00                             hash_search
+  5.88  39784.02  6705.00                             heapgettup
+  5.32  45843.02  6059.00
+HeapTupleSatisfiesSnapshot
+  2.62  48830.02  2987.00                             AllocSetAlloc
+  2.48  51654.02  2824.00                             fmgr_isbuiltin
+  1.89  53813.02  2159.00                             XLogInsert
+  1.86  55938.02  2125.00                             _bt_compare
+  1.72  57893.03  1955.00                             SpinAcquire
+  1.61  59733.03  1840.00                             LockBuffer
+  1.60  61560.03  1827.00                             FunctionCall2
+  1.56  63339.03  1779.00                             tag_hash
+  1.46  65007.03  1668.00                             set_ps_display
+  1.20  66372.03  1365.00                             SearchCatCache
+  1.14  67666.03  1294.00                             LockAcquire
+.
+.
+.
+
+Our current suspicion isn't that the lock implementation is the only
+problem (though there is certainly room for improvement), or perhaps
+isn't even the main problem. For example, there has been some suggestion
+that perhaps some component of the database is causing large lock
+contention. My opinion is that rather than guessing and taking stabs in
+the dark, we need to take a more reasoned approach to these things.
+IMHO, the next step should be to apply instrumentation (likely via some
+neat macros) to all lock acquires / releases. Then, it will be possible
+to determine what components are the greatest consumers of locks, and to
+determine whether it is a component problem or a systemic problem. (i.e.
+some component vs. simply just the lock implementation.)
+
+Neil
+
+--
+Neil Padgett
+Red Hat Canada Ltd.                       E-Mail:  npadgett(at)redhat(dot)com
+2323 Yonge Street, Suite #300,
+Toronto, ON  M4P 2C9
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-26 21:17:12
+Message-ID: <13231.1001539032@sss.pgh.pa.us>
+
+Neil Padgett <npadgett(at)redhat(dot)com> writes:
+> Well. Currently the runs are the typical pg_bench runs.
+
+With what parameters?  If you don't initialize the pg_bench database
+with "scale" proportional to the number of clients you intend to use,
+then you'll naturally get huge lock contention.  For example, if you
+use scale=1, there's only one "branch" in the database.  Since every
+transaction wants to update the branch's balance, every transaction
+has to write-lock that single row, and so everybody serializes on that
+one lock.  Under these conditions it's not surprising to see lots of
+lock waits and lots of useless runs of the deadlock detector ...
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-27 00:46:51
+Message-ID: <14704.1001551611@sss.pgh.pa.us>
+
+Ian Lance Taylor <ian(at)airs(dot)com> writes:
+> (Actually, though, Postgres is already vulnerable to erratic behaviour
+> because any backend process can corrupt the shared buffer pool.)
+
+Not to mention the other parts of shared memory.
+
+Nonetheless, our experience has been that cross-backend failures due to
+memory clobbers in shared memory are very infrequent --- certainly far
+less often than we see localized-to-a-backend crashes.  Probably this is
+because the shared memory is (a) small compared to the rest of the
+address space and (b) only accessed by certain specific modules within
+Postgres.
+
+I'm convinced that switching to a thread model would result in a
+significant degradation in our ability to recover from coredump-type
+failures, even given the (implausible) assumption that we introduce no
+new bugs during the conversion.  I'm also *un*convinced that such a
+conversion will yield significant performance benefits, unless we
+introduce additional cross-thread dependencies (and more fragility
+and lock contention) by tactics such as sharing catalog caches across
+threads.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-27 04:19:20
+Message-ID: <15403.1001564360@sss.pgh.pa.us>
+
+"D. Hageman" <dhageman(at)dracken(dot)com> writes:
+> If you look at Myron Scott's post today you will see that it had other
+> advantages going for it (like auto-vacuum!) and disadvantages ... rogue
+> thread corruption (already debated today).
+
+But note that Myron did a number of things that are (IMHO) orthogonal
+to process-to-thread conversion, such as adding prepared statements,
+a separate thread/process/whateveryoucallit for buffer writing, ditto
+for vacuuming, etc.  I think his results cannot be taken as indicative
+of the benefits of threads per se --- these other things could be
+implemented in a pure process model too, and we have no data with which
+to estimate which change bought how much.
+
+Threading certainly should reduce the context switch time, but this
+comes at the price of increased overhead within each context (since
+access to thread-local variables is not free).  It's by no means
+obvious that there's a net win there.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Myron Scott <mscott(at)sacadia(dot)com>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-27 05:24:29
+Message-ID: <Pine.GSO.4.10.10109262146500.1111-100000@goldengate.kojoworldwide.com.>
+
+> But note that Myron did a number of things that are (IMHO) orthogonal
+
+yes, I did :)
+
+> to process-to-thread conversion, such as adding prepared statements,
+> a separate thread/process/whateveryoucallit for buffer writing, ditto
+> for vacuuming, etc.  I think his results cannot be taken as indicative
+> of the benefits of threads per se --- these other things could be
+> implemented in a pure process model too, and we have no data with which
+> to estimate which change bought how much.
+>
+
+If you are comparing just process vs. thread, I really don't think I
+gained much for performance and ended up with some pretty unmanageable
+code.
+
+The one thing that led to most of the gains was scheduling all the writes
+to one thread which, as noted by Tom,  you could do on the process model.
+Besides, Most of the advantage in doing this was taken away with the
+addition of WAL in 7.1.
+
+The other real gain that I saw with threading was limiting the number of
+open files but
+that led me to alter much of the file manager in order to synchronize
+access to the files which probably slowed things a bit.
+
+To be honest, I don't think I, personally,
+would try this again. I went pretty far off
+the beaten path with this thing.  It works well for what I am doing
+( a limited number of SQL statements run many times over ) but there
+probably was a better way.  I'm thinking now that I should have tried to
+add a CORBA interface for connections. I would have been able to
+accomplish my original goals without creating a deadend for myself.
+
+Thanks all for a great project,
+
+Myron
+mscott(at)sacadia(dot)com
+<!-- horizontal-rule -->
+
+From: Neil Padgett <npadgett(at)redhat(dot)com>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-27 18:42:42
+Message-ID: <3BB37322.A9B97FB4@redhat.com>
+
+Tom Lane wrote:
+>
+> Neil Padgett <npadgett(at)redhat(dot)com> writes:
+> > Well. Currently the runs are the typical pg_bench runs.
+>
+> With what parameters?  If you don't initialize the pg_bench database
+> with "scale" proportional to the number of clients you intend to use,
+> then you'll naturally get huge lock contention.  For example, if you
+> use scale=1, there's only one "branch" in the database.  Since every
+> transaction wants to update the branch's balance, every transaction
+> has to write-lock that single row, and so everybody serializes on that
+> one lock.  Under these conditions it's not surprising to see lots of
+> lock waits and lots of useless runs of the deadlock detector ...
+
+The results you saw with the large number of useless runs of the
+deadlock detector had a scale factor of 2. With a scale factor 2, the
+performance fall-off began at about 100 clients. So, I reran the 512
+client profiling run with a scale factor of 12. (2:100 as 10:500 -- so
+12 might be an appropriate scale factor with some cushion?) This does,
+of course, reduce the contention. However, the throughput is still only
+about twice as much, which sounds good, but is still a small fraction of
+the throughput realized on the same machine with a small number of
+clients. (This is the uniprocessor machine.)
+
+The new profile looks like this (uniprocessor machine):
+Flat profile:
+
+Each sample counts as 1 samples.
+  %   cumulative   self              self     total
+ time   samples   samples    calls  T1/call  T1/call  name
+  9.44  10753.00 10753.00                             pg_fsync (I'd
+attribute this to the slow disk in the machine -- scale 12 yields a lot
+of tuples.)
+  6.63  18303.01  7550.00                             s_lock_sleep
+  6.56  25773.01  7470.00                             s_lock
+  5.88  32473.01  6700.00                             heapgettup
+  5.28  38487.02  6014.00
+HeapTupleSatisfiesSnapshot
+  4.83  43995.02  5508.00                             hash_destroy
+  2.77  47156.02  3161.00                             load_file
+  1.90  49322.02  2166.00                             XLogInsert
+  1.86  51436.02  2114.00                             _bt_compare
+  1.82  53514.02  2078.00                             AllocSetAlloc
+  1.72  55473.02  1959.00                             LockBuffer
+  1.50  57180.02  1707.00                             init_ps_display
+  1.40  58775.03  1595.00
+DirectFunctionCall9
+  1.26  60211.03  1436.00                             hash_search
+  1.14  61511.03  1300.00                             GetSnapshotData
+  1.11  62780.03  1269.00                             SpinAcquire
+  1.10  64028.03  1248.00                             LockAcquire
+  1.04  70148.03  1190.00                             heap_fetch
+  0.91  71182.03  1034.00                             _bt_orderkeys
+  0.89  72201.03  1019.00                             LockRelease
+  0.75  73058.03   857.00
+InitBufferPoolAccess
+.
+.
+.
+
+I reran the benchmarks on the SMP machine with a scale of 12 instead of
+2. The numbers still show a clear performance drop off at approximately
+100 clients, albeit not as sharp. (But still quite pronounced.) In terms
+of raw performance, the numbers are comparable. The scale factor
+certainly helped -- but it still seems that we might have a problem
+here.
+
+Thoughts?
+
+Neil
+
+--
+Neil Padgett
+Red Hat Canada Ltd.                       E-Mail:  npadgett(at)redhat(dot)com
+2323 Yonge Street, Suite #300,
+Toronto, ON  M4P 2C9
+<!-- horizontal-rule -->
+
+From: Bruce Momjian <pgman(at)candle(dot)pha(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-28 19:21:24
+Message-ID: <200109281921.f8SJLP813007@candle.pha.pa.us>
+
+> We have been doing some scalability testing just recently here at Red
+> Hat. The machine I was using was a 4-way 550 MHz Xeon SMP machine, I
+> also ran the machine in uniprocessor mode to make some comparisons. All
+> runs were made on Red Hat Linux running 2.4.x series kernels. I've
+> examined a number of potentially interesting cases -- I'm still
+> analyzing the results, but some of the initial results might be
+> interesting:
+
+Let me add a little historical information here.  I think the first
+report of bad performance on SMP machines was from Tatsuo, where he had
+1000 backends running in pgbench.  He was seeing poor
+transactions/second with little CPU or I/O usage.  It was clear
+something was wrong.
+
+Looking at the code, it was easy to see that on SMP machines, the
+spinlock select() was a problem.  Later tests on various OS's found that
+no matter how small your select interval was, select() couldn't sleep
+for less than one cpu tick, which is tyically 100Hz or 10ms.  At that
+point we knew that the spinlock backoff code was a serious problem.  On
+multi-processor machines that could hit the backoff code on lock
+failure, there where hudreds of threads sleeping for 10ms, then all
+waking up, one gets the lock, and the others sleep again.
+
+On single-cpu machines, the backoff code doesn't get hit too much, but
+it is still a problem.  Tom's implementation changes backoffs in all
+cases by placing them in a semaphore queue and reducing the amount of
+code protected by the spinlock.
+
+We have these TODO items out of this:
+
+* Improve spinlock code [performance]
+        o use SysV semaphores or queue of backends waiting on the lock
+        o wakeup sleeper or sleep for less than one clock tick
+        o spin for lock on multi-cpu machines, yield on single cpu machines
+        o read/write locks
+
+--
+  Bruce Momjian                        |  http://candle.pha.pa.us
+  pgman(at)candle(dot)pha(dot)pa(dot)us               |  (610) 853-3000
+  +  If your life is a hard drive,     |  830 Blythe Avenue
+  +  Christ can be your backup.        |  Drexel Hill, Pennsylvania 19026
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-29 05:37:08
+Message-ID: <21557.1001741828@sss.pgh.pa.us>
+
+I wrote:
+> The following proposal should improve performance substantially when
+> there is contention for a lock, but it creates no portability risks
+> ...
+
+I have committed changes to implement this proposal.  I'm not seeing
+any significant performance difference on pgbench on my single-CPU
+system ... but pgbench is I/O bound anyway on this hardware, so that's
+not very surprising.  I'll be interested to see what other people
+observe.  (Tatsuo, care to rerun that 1000-client test?)
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-29 14:25:18
+Message-ID: <23098.1001773518@sss.pgh.pa.us>
+
+"Vadim Mikheev" <vmikheev(at)sectorbase(dot)com> writes:
+>> I have committed changes to implement this proposal.  I'm not seeing
+>> any significant performance difference on pgbench on my single-CPU
+>> system ... but pgbench is I/O bound anyway on this hardware, so that's
+>> not very surprising.  I'll be interested to see what other people
+>> observe.  (Tatsuo, care to rerun that 1000-client test?)
+
+> What is your system? CPU, memory, IDE/SCSI, OS?
+> Scaling factor and # of clients?
+
+HP C180, SCSI-2 disks, HPUX 10.20.  I used scale factor 10 and between
+1 and 10 clients.  Now that I think about it, I was running with the
+default NBuffers (64), which probably constrained performance too.
+
+> BTW1 - shouldn't we rewrite pgbench to use threads instead of
+> "libpq async queries"? At least as option. I'd say that with 1000
+> clients current pgbench implementation is very poor.
+
+Well, it uses select() to wait for activity, so as long as all query
+responses arrive as single packets I don't see the problem.  Certainly
+rewriting pgbench without making libpq thread-friendly won't help a bit.
+
+> BTW2 - shouldn't we learn if there are really portability/performance
+> issues in using POSIX mutex-es (and cond. variables) in place of
+> TAS (and SysV semaphores)?
+
+Sure, that'd be worth looking into on a long-term basis.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Bruce Momjian <pgman(at)candle(dot)pha(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-29 18:37:49
+Message-ID: <200109291837.f8TIbn600131@candle.pha.pa.us>
+
+> I wrote:
+> > The following proposal should improve performance substantially when
+> > there is contention for a lock, but it creates no portability risks
+> > ...
+>
+> I have committed changes to implement this proposal.  I'm not seeing
+> any significant performance difference on pgbench on my single-CPU
+> system ... but pgbench is I/O bound anyway on this hardware, so that's
+> not very surprising.  I'll be interested to see what other people
+> observe.  (Tatsuo, care to rerun that 1000-client test?)
+
+I ran with 20 clients:
+
+	$ pgbench -i test
+	$ pgbench -c 20 -t 100 test
+
+and see no difference in tps performance between the two lock
+implementations.  I have a Dual PIII 550MHz i386 BSD/OS machine with
+SCSI disks.
+
+--
+  Bruce Momjian                        |  http://candle.pha.pa.us
+  pgman(at)candle(dot)pha(dot)pa(dot)us               |  (610) 853-3000
+  +  If your life is a hard drive,     |  830 Blythe Avenue
+  +  Christ can be your backup.        |  Drexel Hill, Pennsylvania 19026
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-09-29 18:59:42
+Message-ID: <5676.1001789982@sss.pgh.pa.us>
+
+Bruce Momjian <pgman(at)candle(dot)pha(dot)pa(dot)us> writes:
+> No scale factor, as I illustrated from the initialization command I
+> used.  Standard buffers too.  Let me know what values I should use for
+> testing.
+
+Scale factor has to be >= max number of clients you use, else you're
+just measuring serialization on the "branch" rows.
+
+I think the default NBuffers (64) is too low to give meaningful
+performance numbers, too.  I've been thinking that maybe we should
+raise it to 1000 or so by default.  This would trigger startup failures
+on platforms with small SHMMAX, but we could tell people to use -B until
+they get around to fixing their kernel settings.  It's been a long time
+since we fit into a 1-MB shared memory segment at the default settings
+anyway, so maybe it's time to select somewhat-realistic defaults.
+What we have now is neither very useful nor the lowest common
+denominator...
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-10-01 16:19:06
+Message-ID: <23919.1001953146@sss.pgh.pa.us>
+
+Bruce Momjian <pgman(at)candle(dot)pha(dot)pa(dot)us> writes:
+>> Tom Lane wrote:
+> I think the default NBuffers (64) is too low to give meaningful
+> performance numbers, too.  I've been thinking that maybe we should
+> raise it to 1000 or so by default.
+
+>> Maybe something simple like pg_ctl shell script message, or something
+>> proper like a postmaster start-up check.
+
+> Yes, this seems like the way to go, probably something in the postmaster
+> log file.
+
+Except that a lot of people send postmaster stderr to /dev/null.
+I think bleating about untuned parameters in the postmaster log will be
+next to useless, because it won't do a thing except for people who are
+clueful enough to (a) direct the log someplace useful and (b) look at it
+carefully.  Those folks are not the ones who need help about tuning.
+
+We already have quite detailed error messages for shmget/semget
+failures, eg
+
+$ postmaster -B 200000
+IpcMemoryCreate: shmget(key=5440001, size=1668366336, 03600) failed: Invalid argument
+
+This error can be caused by one of three things:
+
+1. The maximum size for shared memory segments on your system was
+   exceeded.  You need to raise the SHMMAX parameter in your kernel
+   to be at least 4042162176 bytes.
+
+2. The requested shared memory segment was too small for your system.
+   You need to lower the SHMMIN parameter in your kernel.
+
+3. The requested shared memory segment already exists but is of the
+   wrong size.  This can occur if some other application on your system
+   is also using shared memory.
+
+The PostgreSQL Administrator's Guide contains more information about
+shared memory configuration.
+
+This is still missing a bet since it fails to mention the option of
+adjusting -B and -N instead of changing kernel parameters, but that's
+easily fixed.  I propose that we reword this message and the semget
+one to mention first the option of changing -B/-N and second the option
+of changing kernel parameters.  Then we could consider raising the
+default -B setting to something more realistic.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: Spinlock performance improvement proposal
+Date: 2001-10-01 18:55:25
+Message-ID: <25695.1001962525@sss.pgh.pa.us>
+
+Bruce Momjian <pgman(at)candle(dot)pha(dot)pa(dot)us> writes:
+> From postmaster startup, by default, could we try larger amounts of
+> buffer memory until it fails then back off and allocate that?  Seems
+> like a nice default to me.
+
+Chewing all available memory is the very opposite of a nice default,
+I'd think.
+
+The real problem here is that some platforms will let us have huge shmem
+segments, and some will only let us have tiny ones, and neither of those
+is a reasonable default behavior.  Allowing the platform to determine
+our sizing is the wrong way round IMHO; the dbadmin should have a clear
+idea of what he's getting, and silent adjustment of the B/N parameters
+will not give him that.
+
+			regards, tom lane

@@ -1,0 +1,2730 @@
+---
+title: 'PostgreSQL’s List-to-Array Redesign: Performance, API Compatibility, and Pointer
+  Safety'
+topic: Programming Languages
+author: 7 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/11587.1550975080@sss.pgh.pa.us/
+---
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: POC: converting Lists into arrays
+Date: 2019-02-24 02:24:40
+Message-ID: <11587.1550975080@sss.pgh.pa.us>
+
+For quite some years now there's been dissatisfaction with our List
+data structure implementation.  Because it separately palloc's each
+list cell, it chews up lots of memory, and it's none too cache-friendly
+because the cells aren't necessarily adjacent.  Moreover, our typical
+usage is to just build a list by repeated lappend's and never modify it,
+so that the flexibility of having separately insertable/removable list
+cells is usually wasted.
+
+Every time this has come up, I've opined that the right fix is to jack
+up the List API and drive a new implementation underneath, as we did
+once before (cf commit d0b4399d81).  I thought maybe it was about time
+to provide some evidence for that position, so attached is a POC patch
+that changes Lists into expansible arrays, while preserving most of
+their existing API.
+
+The big-picture performance change is that this makes list_nth()
+a cheap O(1) operation, while lappend() is still pretty cheap;
+on the downside, lcons() becomes O(N), as does insertion or deletion
+in the middle of a list.  But we don't use lcons() very much
+(and maybe a lot of the existing usages aren't really necessary?),
+while insertion/deletion in long lists is a vanishingly infrequent
+operation.  Meanwhile, making list_nth() cheap is a *huge* win.
+
+The most critical thing that we lose by doing this is that when a
+List is modified, all of its cells may need to move, which breaks
+a lot of code that assumes it can insert or delete a cell while
+hanging onto a pointer to a nearby cell.  In almost every case,
+this takes the form of doing list insertions or deletions inside
+a foreach() loop, and the pointer that's invalidated is the loop's
+current-cell pointer.  Fortunately, with list_nth() now being so cheap,
+we can replace these uses of foreach() with loops using an integer
+index variable and fetching the next list element directly with
+list_nth().  Most of these places were loops around list_delete_cell
+calls, which I replaced with a new function list_delete_nth_cell
+to go along with the emphasis on the integer index.
+
+I don't claim to have found every case where that could happen,
+although I added debug support in list.c to force list contents
+to move on every list modification, and this patch does pass
+check-world with that support turned on.  I fear that some such
+bugs remain, though.
+
+There is one big way in which I failed to preserve the old API
+syntactically: lnext() now requires a pointer to the List as
+well as the current ListCell, so that it can figure out where
+the end of the cell array is.  That requires touching something
+like 150 places that otherwise wouldn't have had to be touched,
+which is annoying, even though most of those changes are trivial.
+
+I thought about avoiding that by requiring Lists to keep a "sentinel"
+value in the cell after the end of the active array, so that lnext()
+could look for the sentinel to detect list end.  However, that idea
+doesn't really work, because if the list array has been moved, the
+spot where the sentinel had been could have been reallocated and
+filled with something else.  So this'd offer no defense against the
+possibility of a stale ListCell pointer, which is something that
+we absolutely need defenses for.  As the patch stands we can have
+quite a strong defense, because we can check whether the presented
+ListCell pointer actually points into the list's current data array.
+
+Another annoying consequence of lnext() needing a List pointer is that
+the List arguments of foreach() and related macros are now evaluated
+each time through the loop.  I could only find half a dozen places
+where that was actually unsafe (all fixed in the draft patch), but
+it's still bothersome.  I experimented with ways to avoid that, but
+the only way I could get it to work was to define foreach like this:
+
+#define foreach(cell, l)        for (const List *cell##__foreach = foreach_setup(l, &cell);          cell != NULL; cell = lnext(cell##__foreach, cell))
+
+static inline const List *
+foreach_setup(const List *l, ListCell **cell)
+{
+    *cell = list_head(l);
+    return l;
+}
+
+That works, but there are two problems.  The lesser one is that a
+not-very-bright compiler might think that the "cell" variable has to
+be forced into memory, because its address is taken.  The bigger one is
+that this coding forces the "cell" variable to be exactly "ListCell *";
+you can't add const or volatile qualifiers to it without getting
+compiler warnings.  There are actually more places that'd be affected
+by that than by the need to avoid multiple evaluations.  I don't think
+the const markings would be a big deal to lose, and the two places in
+do_autovacuum that need "volatile" (because of a nearby PG_TRY) could
+be rewritten to not use foreach.  So I'm tempted to do that, but it's
+not very pretty.  Maybe somebody can think of a better solution?
+
+There's a lot of potential follow-on work that I've not touched yet:
+
+1. This still involves at least two palloc's for every nonempty List,
+because I kept the header and the data array separate.  Perhaps it's
+worth allocating those in one palloc.  However, right now there's an
+assumption that the header of a nonempty List doesn't move when you
+change its contents; that's embedded in the API of the lappend_cell
+functions, and more than likely there's code that depends on that
+silently because it doesn't bother to store the results of other
+List functions back into the appropriate pointer.  So if we do that
+at all I think it'd be better tackled in a separate patch; and I'm
+not really convinced it's worth the trouble and extra risk of bugs.
+
+2. list_qsort() is now absolutely stupidly defined.  It should just
+qsort the list's data array in-place.  But that requires an API
+break for the caller-supplied comparator, since there'd be one less
+level of indirection.  I think we should change this, but again it'd
+be better done as an independent patch to make it more visible in the
+git history.
+
+3. There are a number of places where we've built flat arrays
+paralleling Lists, such as the planner's simple_rte_array.  That's
+pointless now and could be undone, buying some code simplicity.
+Various other micro-optimizations could doubtless be done too;
+I've not looked hard.
+
+I haven't attempted any performance measurements on this, but at
+least in principle it should speed things up a bit, especially
+for complex test cases involving longer Lists.  I don't have any
+very suitable test cases at hand, anyway.
+
+I think this is too late for v12, both because of the size of the
+patch and because of the likelihood that it introduces a few bugs.
+I'd like to consider pushing it early in the v13 cycle, though.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 18:02:03
+Message-ID: <CA+TgmoZVhSnXwXah-Atdn7mD3L+RNT_j4raq99wDejq7zR-vew@mail.gmail.com>
+
+On Sat, Feb 23, 2019 at 9:24 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Every time this has come up, I've opined that the right fix is to jack
+> up the List API and drive a new implementation underneath, as we did
+> once before (cf commit d0b4399d81).  I thought maybe it was about time
+> to provide some evidence for that position, so attached is a POC patch
+> that changes Lists into expansible arrays, while preserving most of
+> their existing API.
+
+I'm not really convinced that this is the way to go.  The thing is,
+any third-party code people have that uses a List may simply break.
+If you kept the existing List and changed a bunch of existing code to
+use a new Vector implementation, or Thomas's SimpleVector stuff, then
+that wouldn't happen.  The reason why people - or at least me - have
+been reluctant to accept that you can just jack up the API and drive a
+new implementation underneath is that the new implementation will
+involve breaking guarantees on which existing code relies; indeed,
+your email makes it pretty clear that this is the case.  If you could
+replace the existing implementation without breaking any code, that
+would be a no-brainer but there's no real way to do that and get the
+performance benefits you're seeking to obtain.
+
+It is also perhaps worth mentioning that reimplementing a List as an
+array means that it is... not a list.  That is a pretty odd state of
+affairs, and to me is another sign that we want to leave the existing
+thing alone and convert some/most/all core code to use a new thing.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 18:30:56
+Message-ID: <CA+TgmoYft0QrxuwBhEXm5b9huB36KXEHJ+1cSyCifuQse7RLnw@mail.gmail.com>
+
+On Mon, Feb 25, 2019 at 1:17 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> I'm not following your point here.  If we change key data structures
+> (i.e. parsetrees, plan trees, execution trees) to use some other list-ish
+> API, that *in itself* breaks everything that accesses those data
+> structures.  The approach I propose here isn't zero-breakage, but it
+> requires far fewer places to be touched than a complete API replacement
+> would do.
+
+Sure, but if you have third-party code that touches those things,
+it'll fail to compile.  With your proposed approach, there seems to be
+a risk that it will compile but not work.
+
+> Yup.  So are you saying that we'll never redesign parsetrees again?
+> We break things regularly, as long as the cost/benefit justifies it.
+
+I'm mostly objecting to the degree that the breakage is *silent*.
+
+> I completely disagree.  Your proposal is probably an order of magnitude
+> more painful than the approach I suggest here, while not really offering
+> any additional performance benefit (or if you think there would be some,
+> you haven't explained how).  Strictly on cost/benefit grounds, it isn't
+> ever going to happen that way.
+
+Why would it be ten times more painful, exactly?
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 18:59:36
+Message-ID: <2320.1551121176@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> On Mon, Feb 25, 2019 at 1:17 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> I'm not following your point here.  If we change key data structures
+>> (i.e. parsetrees, plan trees, execution trees) to use some other list-ish
+>> API, that *in itself* breaks everything that accesses those data
+>> structures.  The approach I propose here isn't zero-breakage, but it
+>> requires far fewer places to be touched than a complete API replacement
+>> would do.
+
+> Sure, but if you have third-party code that touches those things,
+> it'll fail to compile.  With your proposed approach, there seems to be
+> a risk that it will compile but not work.
+
+Failing to compile isn't really a benefit IMO.  Now, if we could avoid
+the *semantic* differences (like whether it's safe to hold onto a pointer
+into a List while doing FOO on the list), then we'd have something.
+The biggest problem with what I'm proposing is that it doesn't always
+manage to do that --- but any other implementation is going to break
+such assumptions too.  I do not think that forcing cosmetic changes
+on people is going to do much to help them revisit possibly-hidden
+assumptions like those.  What will help is to provide debugging aids to
+flush out such assumptions, which I've endeavored to do in this patch.
+And I would say that any competing proposal is going to be a failure
+unless it provides at-least-as-effective support for flushing out bugs
+in naive updates of existing List-using code.
+
+>> I completely disagree.  Your proposal is probably an order of magnitude
+>> more painful than the approach I suggest here, while not really offering
+>> any additional performance benefit (or if you think there would be some,
+>> you haven't explained how).  Strictly on cost/benefit grounds, it isn't
+>> ever going to happen that way.
+
+> Why would it be ten times more painful, exactly?
+
+Because it involves touching ten times more code (and that's a very
+conservative estimate).  Excluding changes in pg_list.h + list.c,
+what I posted touches approximately 600 lines of code (520 insertions,
+644 deletions to be exact).  For comparison's sake, there are about
+1800 uses of foreach in the tree, each of which would require at least
+3 changes to replace (the foreach itself, the ListCell variable
+declaration, and at least one lfirst() reference in the loop body).
+So we've already blown past 5000 lines worth of changes if we want to
+do it another way ... and that's just *one* component of the List API.
+Nor is there any reason to think the changes would be any more mechanical
+than what I had to do here.  (No fair saying that I already found the
+trouble spots, either.  A different implementation would likely break
+assumptions in different ways.)
+
+If I said your proposal involved two orders of magnitude more work,
+I might not be far off the mark.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 19:59:06
+Message-ID: <CAH2-Wz=xPuBfXezetjmrdH4HN0T8j7pzALtvu0+wnqs=xDKsSQ@mail.gmail.com>
+
+On Mon, Feb 25, 2019 at 10:59 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Because it involves touching ten times more code (and that's a very
+> conservative estimate).  Excluding changes in pg_list.h + list.c,
+> what I posted touches approximately 600 lines of code (520 insertions,
+> 644 deletions to be exact).  For comparison's sake, there are about
+> 1800 uses of foreach in the tree, each of which would require at least
+> 3 changes to replace (the foreach itself, the ListCell variable
+> declaration, and at least one lfirst() reference in the loop body).
+
+If we knew that the list code was the bottleneck in a handful of
+cases, then I'd come down on Robert's side here. It would then be
+possible to update the relevant bottlenecked code in an isolated
+fashion, while getting the lion's share of the benefit. However, I
+don't think that that's actually possible. The costs of using Lists
+everywhere are real and measurable, but it's also highly distributed.
+At least, that's my recollection from previous discussion from several
+years back. I remember talking about this with Andres in early 2016.
+
+> So we've already blown past 5000 lines worth of changes if we want to
+> do it another way ... and that's just *one* component of the List API.
+
+If you want to stop third party code from compiling, you can find a
+way to do that without really changing your approach. Nothing stops
+you from changing some symbol names minimally, and then making
+corresponding mechanical changes to all of the client code within the
+tree. Third party code authors would then follow this example, with
+the expectation that it's probably going to be a totally mechanical
+process.
+
+I'm not necessarily advocating that approach. I'm simply pointing out
+that a compromise is quite possible.
+
+> Nor is there any reason to think the changes would be any more mechanical
+> than what I had to do here.  (No fair saying that I already found the
+> trouble spots, either.  A different implementation would likely break
+> assumptions in different ways.)
+
+The idea of making a new vector/array implementation that is a more or
+less drop in replacement for List seems okay to me. C++ has both a
+std::list and a std::vector, and they support almost the same
+interface. Obviously the situation is different here, since you're
+retrofitting a new implementation with different performance
+characteristics, rather than implementing both in a green field
+situation. But it's not that different.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 20:55:53
+Message-ID: <20190225205553.h5okqenaoo7ziu6a@alap3.anarazel.de>
+
+Hi,
+
+On 2019-02-25 13:59:36 -0500, Tom Lane wrote:
+> Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> > On Mon, Feb 25, 2019 at 1:17 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> >> I'm not following your point here.  If we change key data structures
+> >> (i.e. parsetrees, plan trees, execution trees) to use some other list-ish
+> >> API, that *in itself* breaks everything that accesses those data
+> >> structures.  The approach I propose here isn't zero-breakage, but it
+> >> requires far fewer places to be touched than a complete API replacement
+> >> would do.
+>
+> > Sure, but if you have third-party code that touches those things,
+> > it'll fail to compile.  With your proposed approach, there seems to be
+> > a risk that it will compile but not work.
+>
+> Failing to compile isn't really a benefit IMO.
+
+It's a huge benefit. It's a lot of effort to look through all source
+code for potential breakages. Especially if all list usages, rather than
+some planner detail that comparatively few extensions touch, needs to be
+audited.
+
+> >> I completely disagree.  Your proposal is probably an order of magnitude
+> >> more painful than the approach I suggest here, while not really offering
+> >> any additional performance benefit (or if you think there would be some,
+> >> you haven't explained how).  Strictly on cost/benefit grounds, it isn't
+> >> ever going to happen that way.
+>
+> > Why would it be ten times more painful, exactly?
+>
+> Because it involves touching ten times more code (and that's a very
+> conservative estimate).  Excluding changes in pg_list.h + list.c,
+> what I posted touches approximately 600 lines of code (520 insertions,
+> 644 deletions to be exact).  For comparison's sake, there are about
+> 1800 uses of foreach in the tree, each of which would require at least
+> 3 changes to replace (the foreach itself, the ListCell variable
+> declaration, and at least one lfirst() reference in the loop body).
+> So we've already blown past 5000 lines worth of changes if we want to
+> do it another way ... and that's just *one* component of the List API.
+> Nor is there any reason to think the changes would be any more mechanical
+> than what I had to do here.  (No fair saying that I already found the
+> trouble spots, either.  A different implementation would likely break
+> assumptions in different ways.)
+
+FWIW, rewrites of this kind can be quite nicely automated using
+coccinelle [1]. One sometimes needs to do a bit of mop-up with variable
+names, but otherwise it should be mostly complete.
+
+Greetings,
+
+Andres Freund
+
+[1] http://coccinelle.lip6.fr/
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 21:43:24
+Message-ID: <20190225214324.ixn4r7rjoudmoylc@alap3.anarazel.de>
+
+Hi,
+
+On 2019-02-25 22:35:37 +0100, Tomas Vondra wrote:
+> So let's say we want to measure the improvement this patch gives us.
+> What would be some reasonable (and corner) cases to benchmark? I do have
+> some ideas, but as you've been looking at this in the past, perhaps you
+> have something better.
+
+I think queries over tables with a fair number of columns very easily
+stress test the list overhead around targetlists - I don't have a
+profile lying around, but the overhead of targetlist processing
+(ExecTypeFromTL etc) at execution time clearly shows up. Larger
+individual expressions can easily show up via eval_const_expressions()
+etc and ExecInitExpr().  Both probably can be separated into benchmarks
+with prepared statements (ExecTypeFromTl() and ExecInitExpr() will show
+up, but planner work obviously not), and non-prepared benchmarks will
+stress the planner more.  I suspect there's also a few planner benefits
+with large numbers of paths, but I don't quite remember the profiles
+well enough to construct a benchmark from memory.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 23:00:21
+Message-ID: <20190225230021.ajgwjpsrxrl7chvw@alap3.anarazel.de>
+
+Hi,
+
+On 2019-02-23 21:24:40 -0500, Tom Lane wrote:
+> For quite some years now there's been dissatisfaction with our List
+> data structure implementation.  Because it separately palloc's each
+> list cell, it chews up lots of memory, and it's none too cache-friendly
+> because the cells aren't necessarily adjacent.
+
+Indeed. Might be worthwhile to note that linked list, even if stored in
+adjacent memory, are *still* not very friendly for out-of-order CPUs, as
+they introduce a dependency between fetching the pointer to the next
+element, and processing the next element. Whereas for arrays etc CPUs
+start executing instructions for the next element, before finishing the
+last one.
+
+> Every time this has come up, I've opined that the right fix is to jack
+> up the List API and drive a new implementation underneath, as we did
+> once before (cf commit d0b4399d81).
+
+Btw, should we remove the ENABLE_LIST_COMPAT stuff independent of this
+discussion? Seems like we could even just do that for 12.
+
+> The big-picture performance change is that this makes list_nth()
+> a cheap O(1) operation, while lappend() is still pretty cheap;
+> on the downside, lcons() becomes O(N), as does insertion or deletion
+> in the middle of a list.  But we don't use lcons() very much
+> (and maybe a lot of the existing usages aren't really necessary?),
+> while insertion/deletion in long lists is a vanishingly infrequent
+> operation.  Meanwhile, making list_nth() cheap is a *huge* win.
+
+Right.
+
+> The most critical thing that we lose by doing this is that when a
+> List is modified, all of its cells may need to move, which breaks
+> a lot of code that assumes it can insert or delete a cell while
+> hanging onto a pointer to a nearby cell.
+
+We could probably "fix" both this, and the cost of making such
+modifications, by having more of an list-of-arrays style
+representation. When adding/removing middle-of-the-"list" elements, we
+could chop that array into two (by modifying metadata, not freeing), and
+shove the new data into a new array inbetween.  But I don't think that'd
+overall be a win, even if it'd get us out of the silent API breakage
+business.
+
+> Another annoying consequence of lnext() needing a List pointer is that
+> the List arguments of foreach() and related macros are now evaluated
+> each time through the loop.  I could only find half a dozen places
+> where that was actually unsafe (all fixed in the draft patch), but
+> it's still bothersome.  I experimented with ways to avoid that, but
+> the only way I could get it to work was to define foreach like this:
+
+Yea, that problem is why the ilist stuff has the iterator
+datastructure. That was before we allowed variable defs in for
+though...
+
+> #define foreach(cell, l)        for (const List *cell##__foreach = foreach_setup(l, &cell);          cell != NULL; cell = lnext(cell##__foreach, cell))
+>
+> static inline const List *
+> foreach_setup(const List *l, ListCell **cell)
+> {
+>     *cell = list_head(l);
+>     return l;
+> }
+>
+> That works, but there are two problems.  The lesser one is that a
+> not-very-bright compiler might think that the "cell" variable has to
+> be forced into memory, because its address is taken.
+
+I don't think that's a huge problem. I don't think there are any
+platforms we really care about with such compilers? And I can't imagine
+that being the only performance problem on such a platform.
+
+> The bigger one is
+> that this coding forces the "cell" variable to be exactly "ListCell *";
+> you can't add const or volatile qualifiers to it without getting
+> compiler warnings.  There are actually more places that'd be affected
+> by that than by the need to avoid multiple evaluations.  I don't think
+> the const markings would be a big deal to lose, and the two places in
+> do_autovacuum that need "volatile" (because of a nearby PG_TRY) could
+> be rewritten to not use foreach.  So I'm tempted to do that, but it's
+> not very pretty.
+
+Hm, that's a bit ugly, indeed.
+
+> Maybe somebody can think of a better solution?
+
+We could cast away const & volatile on most compilers, and do better on
+gcc & clang, I guess. We could use typeof() and similar games to add the
+relevant qualifiers. Or alternatively, also optionally of course, use
+C11 _Generic trickery for defining the type.  But that seems
+unsatisfying (but safe, I think).
+
+> There's a lot of potential follow-on work that I've not touched yet:
+>
+> 1. This still involves at least two palloc's for every nonempty List,
+> because I kept the header and the data array separate.  Perhaps it's
+> worth allocating those in one palloc.  However, right now there's an
+> assumption that the header of a nonempty List doesn't move when you
+> change its contents; that's embedded in the API of the lappend_cell
+> functions, and more than likely there's code that depends on that
+> silently because it doesn't bother to store the results of other
+> List functions back into the appropriate pointer.  So if we do that
+> at all I think it'd be better tackled in a separate patch; and I'm
+> not really convinced it's worth the trouble and extra risk of bugs.
+
+Hm, I think if we force external code to audit their code, we better
+also do this. This is a significant number of allocations, and I don't
+think it'd be good to spread this out over two releases.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-25 23:41:17
+Message-ID: <9751.1551138077@sss.pgh.pa.us>
+
+I wrote:
+> Andres Freund <andres(at)anarazel(dot)de> writes:
+>>> 1. This still involves at least two palloc's for every nonempty List,
+>>> because I kept the header and the data array separate.  Perhaps it's
+>>> worth allocating those in one palloc.
+
+>> Hm, I think if we force external code to audit their code, we better
+>> also do this. This is a significant number of allocations, and I don't
+>> think it'd be good to spread this out over two releases.
+
+> If we choose to do it, I'd agree with doing both in the same major release
+> cycle, so that extensions see just one breakage.  But I think it'd still
+> best be developed as a follow-on patch.
+
+By the by ... this idea actively breaks the mechanism I'd proposed for
+preserving foreach's behavior of evaluating the List reference only once.
+If we save a hidden copy of whatever the user says the List reference
+is, and then he assigns a new value to it mid-loop, we're screwed if
+the list header can move.
+
+Now do you see why I'm a bit afraid of this?  Perhaps it's worth doing,
+but it's going to introduce a whole new set of code breakages that are
+going to be just as hard to audit for as anything else discussed in
+this thread.  (Example: outer function creates a nonempty list, and
+passes it down to some child function that appends to the list, and
+there's no provision for returning the possibly-modified list header
+pointer back up.)  I'm not really convinced that saving one more palloc
+per List is worth it.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-26 02:53:26
+Message-ID: <CAKJS1f8h2vs8M0cgFsgfivfkjvudU5-MZO1gJB2uf0m8_9VCpQ@mail.gmail.com>
+
+On Sun, 24 Feb 2019 at 15:24, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> I haven't attempted any performance measurements on this, but at
+> least in principle it should speed things up a bit, especially
+> for complex test cases involving longer Lists.  I don't have any
+> very suitable test cases at hand, anyway.
+
+I've not yet looked at the code, but I thought I'd give this a quick benchmark.
+
+Using the attached patch (as text file so as not to upset the CFbot),
+which basically just measures and logs the time taken to run
+pg_plan_query. Using this, I ran make installcheck 3 times unpatched
+and same again with the patch. I pulled the results of each run into a
+spreadsheet and took the average of each of the 3 runs then took the
+sum of the total average planning time over the 20334 individual
+results.
+
+Results patched atop of 067786cea:
+
+Total average time unpatched:  0.739808667 seconds
+Total average time patched:  0.748144333 seconds.
+
+Surprisingly it took 1.13% longer.  I did these tests on an AWS
+md5.large instance.
+
+If required, I can send the entire spreadsheet. It's about 750 KB.
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-26 05:34:04
+Message-ID: <18476.1551159244@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> Using the attached patch (as text file so as not to upset the CFbot),
+> which basically just measures and logs the time taken to run
+> pg_plan_query. ...
+> Surprisingly it took 1.13% longer.  I did these tests on an AWS
+> md5.large instance.
+
+Interesting.  Seems to suggest that maybe the cases I discounted
+as being infrequent aren't so infrequent?  Another possibility
+is that the new coding adds more cycles to foreach() loops than
+I'd hoped for.
+
+Anyway, it's just a POC; the main point at this stage is to be
+able to make such comparisons at all.  If it turns out that we
+*can't* make this into a win, then all that bellyaching about
+how inefficient Lists are was misinformed ...
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-26 23:51:19
+Message-ID: <16812.1551225079@sss.pgh.pa.us>
+
+I wrote:
+> I had an idea that perhaps is worth considering --- upthread I rejected
+> the idea of deleting lnext() entirely, but what if we did so?  We could
+> redefine foreach() to not use it:
+
+> #define foreach(cell, l) \
+>     for (int cell##__index = 0; \
+>          (cell = list_nth_cell(l, cell##__index)) != NULL; \
+>          cell##__index++)
+
+> I think this would go a very long way towards eliminating the hazards
+> associated with iterating around a list-modification operation.
+
+I spent some time trying to modify my patch to work that way, but
+abandoned the idea before completing it, because it became pretty
+clear that it is a bad idea.  There are at least two issues:
+
+1. In many places, the patch as I had it only required adding an
+additional parameter to lnext() calls.  Removing lnext() altogether is
+far more invasive, requiring restructuring loop logic in many places
+where we otherwise wouldn't need to.  Since most of the point of this
+proposal is to not have a larger patch footprint than we have to, that
+seemed like a step in the wrong direction.
+
+2. While making foreach() work this way might possibly help in avoiding
+writing bad code in the first place, a loop of this form is really
+just about as vulnerable to being broken by list insertions/deletions
+as what I had before.  If you don't make suitable adjustments to the
+integer index after an insertion/deletion then you're liable to skip
+over, or double-visit, some list entries; and there's nothing here to
+help you notice that you need to do that.  Worse, doing things like
+this utterly destroys our chance of detecting such errors, because
+there's no state being kept that's in any way checkable.
+
+I was driven to realize point 2 by noticing, while trying to get rid
+of some lnext calls, that I'd mostly failed in the v1 patch to fix
+loops that contain embedded list_delete() calls other than
+list_delete_cell().  This is because the debug support I'd added failed
+to force relocation of lists after a deletion (unlike the insertion
+cases).  It won't take much to add such relocation, and I'll go do that;
+but with an integer-index-based loop implementation we've got no chance
+of having debug support that could catch failure to update the loop index.
+
+So I think that idea is a failure, and going forward with the v1
+approach has better chances.
+
+I did find a number of places where getting rid of explicit lnext()
+calls led to just plain cleaner code.  Most of these were places that
+could be using forboth() or forthree() and just weren't.  There's
+also several places that are crying out for a forfour() macro, so
+I'm not sure why we've stubbornly refused to provide it.  I'm a bit
+inclined to just fix those things in the name of code readability,
+independent of this patch.
+
+I also noticed that there's quite a lot of places that are testing
+lnext(cell) for being NULL or not.  What that really means is whether
+this cell is last in the list or not, so maybe readability would be
+improved by defining a macro along the lines of list_cell_is_last().
+Any thoughts about that?
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-28 04:41:39
+Message-ID: <CAKJS1f9y9+8HPhYM0Z1SBoF2f0pKkdCGBXRX49zW00SLvRqg4g@mail.gmail.com>
+
+On Tue, 26 Feb 2019 at 18:34, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>
+> David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> > Using the attached patch (as text file so as not to upset the CFbot),
+> > which basically just measures and logs the time taken to run
+> > pg_plan_query. ...
+> > Surprisingly it took 1.13% longer.  I did these tests on an AWS
+> > md5.large instance.
+>
+> Interesting.  Seems to suggest that maybe the cases I discounted
+> as being infrequent aren't so infrequent?  Another possibility
+> is that the new coding adds more cycles to foreach() loops than
+> I'd hoped for.
+
+I went and had a few adventures with this patch to see if I could
+figure out why the small ~1% regression exists.  Profiling did not
+prove very useful as I saw none of the list functions come up.  I had
+suspected it was the lcons() calls being expensive because then need
+to push the elements up one place each time, not something that'll
+scale well with larger lists.  After changing things so that a new
+"first" element index in the List would allow new_head_cell() to just
+move everything to the end of the list and mark the start of the
+actual data...  I discovered that slowed things down further... Likely
+due to all the additional arithmetic work required to find the first
+element.
+
+I then tried hacking at the foreach() macro after wondering if the
+lnext() call was somehow making things difficult for the compiler to
+predict what cell would come next. I experimented with the following
+monstrosity:
+
+for ((cell) = list_head(l); ((cell) && (cell) < &((List *)
+l)->elements[((List *) l)->first + ((List *) l)->length]) || (cell =
+NULL) != NULL; cell++)
+
+it made things worse again...  It ended up much more ugly than I
+thought it would have as I had to account for an empty list being NIL
+and the fact that we need to make cell NULL after the loop is over.
+
+I tried a few other things... I didn't agree with your memmove() in
+list_concat(). I think memcpy() is fine, even when the list pointers
+are the same since we never overwrite any live cell values. Strangely
+I found memcpy slower than memmove... ?
+
+The only thing that I did to manage to speed the patch up was to ditch
+the additional NULL test in lnext().  I don't see why that's required
+since lnext(NULL) would have crashed with the old implementation.
+Removing this changed the 1.13% regression into a ~0.8% regression,
+which at least does show that the foreach() implementation can have an
+effect on performance.
+
+> Anyway, it's just a POC; the main point at this stage is to be
+> able to make such comparisons at all.  If it turns out that we
+> *can't* make this into a win, then all that bellyaching about
+> how inefficient Lists are was misinformed ...
+
+My primary concern is how much we bend over backwards because
+list_nth() performance is not O(1). I know from my work on
+partitioning that ExecInitRangeTable()'s building of
+es_range_table_array has a huge impact for PREPAREd plans for simple
+PK lookup SELECT queries to partitioned tables with a large number of
+partitions, where only 1 of which will survive run-time pruning. I
+could get the execution speed of such a query with 300 partitions to
+within 94% of the non-partitioned version if the rtable could be
+looked up O(1) in the executor natively, (that some changes to
+ExecCheckRTPerms() to have it skip rtable entries that don't require
+permission checks.).
+
+Perhaps if we're not going to see gains from the patch alone then
+we'll need to tag on some of the additional stuff that will take
+advantage of list_nth() being fast and test the performance of it all
+again.
+
+Attached is the (mostly worthless) series of hacks I made to your
+patch.  It might save someone some time if they happened to wonder the
+same thing as I did.
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andrew Gierth <andrew(at)tao11(dot)riddles(dot)org(dot)uk>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-28 05:42:13
+Message-ID: <87imx4eb4m.fsf@news-spur.riddles.org.uk>
+
+>>>>> "David" == David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+
+ David> I went and had a few adventures with this patch to see if I
+ David> could figure out why the small ~1% regression exists.
+
+Just changing the number of instructions (even in a completely unrelated
+place that's not called during the test) can generate performance
+variations of this size, even when there's no real difference.
+
+To get a reliable measurement of timing changes less than around 3%,
+what you have to do is this: pick some irrelevant function and add
+something like an asm directive that inserts a variable number of NOPs,
+and do a series of test runs with different values.
+
+See http://tinyurl.com/op9qg8a for an example of the kind of variation
+that one can get; this plot records timing runs where each different
+padding size was tested 3 times (non-consecutively, so you can see how
+repeatable the test result is for each size), each timing is actually
+the average of the last 10 of 11 consecutive runs of the test.
+
+To establish a 1% performance benefit or regression you need to show
+that there's still a difference _AFTER_ taking this kind of
+spooky-action-at-a-distance into account. For example, in the test shown
+at the link, if a substantive change to the code moved the upper and
+lower bounds of the output from (6091,6289) to (6030,6236) then one
+would be justified in claiming it as a 1% improvement.
+
+Such is the reality of modern CPUs.
+
+--
+Andrew (irc:RhodiumToad)
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-02-28 06:27:15
+Message-ID: <29352.1551335235@sss.pgh.pa.us>
+
+Andrew Gierth <andrew(at)tao11(dot)riddles(dot)org(dot)uk> writes:
+> To get a reliable measurement of timing changes less than around 3%,
+> what you have to do is this: pick some irrelevant function and add
+> something like an asm directive that inserts a variable number of NOPs,
+> and do a series of test runs with different values.
+
+Good point.  If you're looking at a microbenchmark that only exercises
+a small amount of code, it can be way worse than that.  I was reminded
+of this the other day while fooling with the problem discussed in
+https://www.postgresql.org/message-id/flat/6970(dot)1545327857(at)sss(dot)pgh(dot)pa(dot)us
+in which we were spending huge amounts of time in a tight loop in
+match_eclasses_to_foreign_key_col.  I normally run with --enable-cassert
+unless I'm trying to collect performance data; so I rebuilt with
+--disable-cassert, and was bemused to find out that that test case ran
+circa 20% *slower* in the non-debug build.  This is silly on its face,
+and even more so when you notice that match_eclasses_to_foreign_key_col
+itself contains no Asserts and so its machine code is unchanged by the
+switch.  (I went to the extent of comparing .s files to verify this.)
+So that had to have been down to alignment/cacheline issues triggered
+by moving said function around.  I doubt the case would be exactly
+reproducible on different hardware or toolchain, but another platform
+would likely show similar issues on some case or other.
+
+tl;dr: even a 20% difference might be nothing more than an artifact.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-02 23:11:43
+Message-ID: <24783.1551568303@sss.pgh.pa.us>
+
+Here's a v3 incorporating Andres' idea of trying to avoid a separate
+palloc for the list cell array.  In a 64-bit machine we can have up
+to five ListCells in the initial allocation without actually increasing
+space consumption at all compared to the old code.  So only when a List
+grows larger than that do we need more than one palloc.
+
+I'm still having considerable difficulty convincing myself that this
+is enough of a win to justify the bug hazards we'll introduce, though.
+On test cases like "pg_bench -S" it seems to be pretty much within the
+noise level of being the same speed as HEAD.  I did see a nice improvement
+in the test case described in
+https://www.postgresql.org/message-id/6970.1545327857@sss.pgh.pa.us
+but considering that that's still mostly a tight loop in
+match_eclasses_to_foreign_key_col, it doesn't seem very interesting
+as an overall figure of merit.
+
+I wonder what test cases Andres has been looking at that convince
+him that we need a reimplementation of Lists.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-03 04:34:24
+Message-ID: <20190303043424.itzy3ge52xrkpmpr@alap3.anarazel.de>
+
+Hi,
+
+On 2019-03-02 18:11:43 -0500, Tom Lane wrote:
+> I wonder what test cases Andres has been looking at that convince
+> him that we need a reimplementation of Lists.
+
+My main observation was from when the expression evaluation was using
+lists all over. List iteration overhead was very substantial there. But
+that's not a problem anymore, because all of those are gone now due to
+the expression rewrite.  I personally wasn't actually advocating for a
+new list implementation, I was/am advocating that we should move some
+tasks over to a more optimized representation.
+
+I still regularly see list overhead matter in production workloads. A
+lot of it being memory allocator overhead, which is why I'm concerned
+with a rewrite that doesn't reduce the number of memory allocations. And
+a lot of it is stuff that you won't see in pgbench - e.g. there's a lot
+of production queries that join a bunch of tables with a few dozen
+columns, where e.g. all the targetlists are much longer than what you'd
+see in pgbench -S.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-04 01:18:38
+Message-ID: <CAKJS1f9Up=bXH5jxgnx8oZ+icMiOyby+YAdGTZ+OKZMFcRDo0w@mail.gmail.com>
+
+On Mon, 4 Mar 2019 at 07:29, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>
+> Andres Freund <andres(at)anarazel(dot)de> writes:
+> > I still regularly see list overhead matter in production workloads. A
+> > lot of it being memory allocator overhead, which is why I'm concerned
+> > with a rewrite that doesn't reduce the number of memory allocations.
+>
+> Well, I did that in the v3 patch, and it still hasn't moved the needle
+> noticeably in any test case I've tried.  At this point I'm really
+> struggling to see a reason why we shouldn't just mark this patch rejected
+> and move on.  If you have test cases that suggest differently, please
+> show them don't just handwave.
+
+I think we discussed this before, but... if this patch is not a win by
+itself (and we've already seen it's not really causing much in the way
+of regression, if any), then we need to judge it on what else we can
+do to exploit the new performance characteristics of List.  For
+example list_nth() is now deadly fast.
+
+My primary interest here is getting rid of a few places where we build
+an array version of some List so that we can access the Nth element
+more quickly. What goes on in ExecInitRangeTable() is not particularly
+great for queries to partitioned tables with a large number of
+partitions where only one survives run-time pruning.  I've hacked
+together a patch to show you what wins we can have with the new list
+implementation.
+
+Using the attached, (renamed to .txt to not upset CFbot) I get:
+
+setup:
+
+create table hashp (a int, b int) partition by hash (a);
+select 'create table hashp'||x||' partition of hashp for values with
+(modulus 10000, remainder '||x||');' from generate_Series(0,9999) x;
+\gexec
+alter table hashp add constraint hashp_pkey PRIMARY KEY (a);
+
+postgresql.conf
+plan_cache_mode = force_generic_plan
+max_parallel_workers_per_gather=0
+max_locks_per_transaction=256
+
+bench.sql
+
+\set p random(1,10000)
+select * from hashp where a = :p;
+
+master:
+
+tps = 189.499654 (excluding connections establishing)
+tps = 195.102743 (excluding connections establishing)
+tps = 194.338813 (excluding connections establishing)
+
+your List reimplementation v3 + attached
+
+tps = 12852.003735 (excluding connections establishing)
+tps = 12791.834617 (excluding connections establishing)
+tps = 12691.515641 (excluding connections establishing)
+
+The attached does include [1], but even with just that the performance
+is not as good as with the arraylist plus the follow-on exploits I
+added.  Now that we have a much faster bms_next_member() some form of
+what in there might be okay.
+
+A profile shows that in this workload we're still spending 42% of the
+12k TPS in hash_seq_search().  That's due to LockReleaseAll() having a
+hard time of it due to the bloated lock table from having to build the
+generic plan with 10k partitions. [2] aims to fix that, so likely
+we'll be closer to 18k TPS, or about 100x faster.
+
+In fact, I should test that...
+
+tps = 18763.977940 (excluding connections establishing)
+tps = 18589.531558 (excluding connections establishing)
+tps = 19011.295770 (excluding connections establishing)
+
+Yip, about 100x.
+
+I think these are worthy goals to aspire to.
+
+[1] https://commitfest.postgresql.org/22/1897/
+[2] https://commitfest.postgresql.org/22/1993/
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-04 19:01:33
+Message-ID: <20190304190133.vtv7vifuhkaqwh67@alap3.anarazel.de>
+
+Hi,
+
+On 2019-03-02 18:11:43 -0500, Tom Lane wrote:
+> On test cases like "pg_bench -S" it seems to be pretty much within the
+> noise level of being the same speed as HEAD.
+
+I think that might be because it's bottleneck is just elsewhere
+(e.g. very context switch heavy, very few lists of any length).
+
+FWIW, even just taking context switches out of the equation leads to
+a ~5-6 %benefit in a simple statement:
+
+DO $f$BEGIN FOR i IN 1..500000 LOOP EXECUTE $s$SELECT aid, bid, abalance, filler FROM pgbench_accounts WHERE aid = 2045530;$s$;END LOOP;END;$f$;
+
+master:
++    6.05%  postgres  postgres            [.] AllocSetAlloc
++    5.52%  postgres  postgres            [.] base_yyparse
++    2.51%  postgres  postgres            [.] palloc
++    1.82%  postgres  postgres            [.] hash_search_with_hash_value
++    1.61%  postgres  postgres            [.] core_yylex
++    1.57%  postgres  postgres            [.] SearchCatCache1
++    1.43%  postgres  postgres            [.] expression_tree_walker.part.4
++    1.09%  postgres  postgres            [.] check_stack_depth
++    1.08%  postgres  postgres            [.] MemoryContextAllocZeroAligned
+
+patch v3:
++    5.77%  postgres  postgres            [.] base_yyparse
++    4.88%  postgres  postgres            [.] AllocSetAlloc
++    1.95%  postgres  postgres            [.] hash_search_with_hash_value
++    1.89%  postgres  postgres            [.] core_yylex
++    1.64%  postgres  postgres            [.] SearchCatCache1
++    1.46%  postgres  postgres            [.] expression_tree_walker.part.0
++    1.45%  postgres  postgres            [.] palloc
++    1.18%  postgres  postgres            [.] check_stack_depth
++    1.13%  postgres  postgres            [.] MemoryContextAllocZeroAligned
++    1.04%  postgres  libc-2.28.so        [.] _int_malloc
++    1.01%  postgres  postgres            [.] nocachegetattr
+
+And even just pgbenching the EXECUTEd statement above gives me a
+reproducible ~3.5% gain when using -M simple, and ~3% when using -M
+prepared.
+
+Note than when not using prepared statement (a pretty important
+workload, especially as long as we don't have a pooling solution that
+actually allows using prepared statement across connections), even after
+the patch most of the allocator overhead is still from list allocations,
+but it's near exclusively just the "create a new list" case:
+
++    5.77%  postgres  postgres            [.] base_yyparse
+-    4.88%  postgres  postgres            [.] AllocSetAlloc
+   - 80.67% AllocSetAlloc
+      - 68.85% AllocSetAlloc
+         - 57.65% palloc
+            - 50.30% new_list (inlined)
+               - 37.34% lappend
+                  + 12.66% pull_var_clause_walker
+                  + 8.83% build_index_tlist (inlined)
+                  + 8.80% make_pathtarget_from_tlist
+                  + 8.73% get_quals_from_indexclauses (inlined)
+                  + 8.73% distribute_restrictinfo_to_rels
+                  + 8.68% RewriteQuery
+                  + 8.56% transformTargetList
+                  + 8.46% make_rel_from_joinlist
+                  + 4.36% pg_plan_queries
+                  + 4.30% add_rte_to_flat_rtable (inlined)
+                  + 4.29% build_index_paths
+                  + 4.23% match_clause_to_index (inlined)
+                  + 4.22% expression_tree_mutator
+                  + 4.14% transformFromClause
+                  + 1.02% get_index_paths
+               + 17.35% list_make1_impl
+               + 16.56% list_make1_impl (inlined)
+               + 15.87% lcons
+               + 11.31% list_copy (inlined)
+               + 1.58% lappend_oid
+            + 12.90% expression_tree_mutator
+            + 9.73% get_relation_info
+            + 4.71% bms_copy (inlined)
+            + 2.44% downcase_identifier
+            + 2.43% heap_tuple_untoast_attr
+            + 2.37% add_rte_to_flat_rtable (inlined)
+            + 1.69% btbeginscan
+            + 1.65% CreateTemplateTupleDesc
+            + 1.61% core_yyalloc (inlined)
+            + 1.59% heap_copytuple
+            + 1.54% text_to_cstring (inlined)
+            + 0.84% ExprEvalPushStep (inlined)
+            + 0.84% ExecInitRangeTable
+            + 0.84% scanner_init
+            + 0.83% ExecInitRangeTable
+            + 0.81% CreateQueryDesc
+            + 0.81% _bt_search
+            + 0.77% ExecIndexBuildScanKeys
+            + 0.66% RelationGetIndexScan
+            + 0.65% make_pathtarget_from_tlist
+
+Given how hard it is to improve performance with as flatly distributed
+costs as the above profiles, I actually think these are quite promising
+results.
+
+I'm not even convinced that it makes all that much sense to measure
+end-to-end performance here, it might be worthwhile to measure with a
+debugging function that allows to exercise parsing, parse-analysis,
+rewrite etc at configurable loop counts. Given the relatively evenly
+distributed profiles were going to have to make a few different
+improvements to make headway, and it's hard to see benefits of
+individual ones if you look at the overall numbers.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-04 19:06:12
+Message-ID: <20190304190612.vgqqsowzkrh22623@alap3.anarazel.de>
+
+Hi,
+
+On 2019-03-04 13:11:35 -0500, Tom Lane wrote:
+> The concern I have is mostly about the use of lists as core infrastructure
+> in parsetree, plantree, etc data structures.  I think any idea that we'd
+> replace those piecemeal is borderline insane: it's simply not worth it
+> from a notational and bug-risk standpoint to glue together some parts of
+> those structures differently from the way other parts are glued together.
+
+I don't buy this. I think e.g. redisgning the way we represent
+targetlists would be good (it's e.g. insane that we recompute
+descriptors out of them all the time), and would reduce their allocator
+costs.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-04 21:28:40
+Message-ID: <26464.1551734920@sss.pgh.pa.us>
+
+Andres Freund <andres(at)anarazel(dot)de> writes:
+> I don't buy this. I think e.g. redisgning the way we represent
+> targetlists would be good (it's e.g. insane that we recompute
+> descriptors out of them all the time), and would reduce their allocator
+> costs.
+
+Maybe we're not on the same page here, but it seems to me that that'd be
+addressable with pretty localized changes (eg, adding more fields to
+TargetEntry, or keeping a pre-instantiated output tupdesc in each Plan
+node).  But if the concern is about the amount of palloc bandwidth going
+into List cells, we're not going to be able to improve that with localized
+data structure changes; it'll take something like the patch I've proposed.
+
+I *have* actually done some tests of the sort you proposed, driving
+just the planner and not any of the rest of the system, but I still
+didn't find much evidence of big wins.  I find it interesting that
+you get different results.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-04 22:11:01
+Message-ID: <20190304221101.hdg4vj5fo4eewh3b@alap3.anarazel.de>
+
+Hi,
+
+On 2019-03-04 16:28:40 -0500, Tom Lane wrote:
+> Andres Freund <andres(at)anarazel(dot)de> writes:
+> > I don't buy this. I think e.g. redisgning the way we represent
+> > targetlists would be good (it's e.g. insane that we recompute
+> > descriptors out of them all the time), and would reduce their allocator
+> > costs.
+>
+> Maybe we're not on the same page here, but it seems to me that that'd be
+> addressable with pretty localized changes (eg, adding more fields to
+> TargetEntry, or keeping a pre-instantiated output tupdesc in each Plan
+> node).  But if the concern is about the amount of palloc bandwidth going
+> into List cells, we're not going to be able to improve that with localized
+> data structure changes; it'll take something like the patch I've proposed.
+
+What I'm saying is that it'd be reasonable to replace the use of list
+for targetlists with 'list2' without a wholesale replacement of all the
+list code, and it'd give us benefits.
+
+> I find it interesting that you get different results.
+
+What I reported weren't vanilla pgbench -S results, so there's that
+difference. If measure the DO loop based test I posted, do you see a
+difference?
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-04 23:42:47
+Message-ID: <CAKJS1f-pNfoUJrmU8vgD1WrKLqs9WxOVLQ0RpSWu9h6W9RnypA@mail.gmail.com>
+
+On Tue, 5 Mar 2019 at 11:11, Andres Freund <andres(at)anarazel(dot)de> wrote:
+> On 2019-03-04 16:28:40 -0500, Tom Lane wrote:
+> > Andres Freund <andres(at)anarazel(dot)de> writes:
+> > > I don't buy this. I think e.g. redisgning the way we represent
+> > > targetlists would be good (it's e.g. insane that we recompute
+> > > descriptors out of them all the time), and would reduce their allocator
+> > > costs.
+> >
+> > Maybe we're not on the same page here, but it seems to me that that'd be
+> > addressable with pretty localized changes (eg, adding more fields to
+> > TargetEntry, or keeping a pre-instantiated output tupdesc in each Plan
+> > node).  But if the concern is about the amount of palloc bandwidth going
+> > into List cells, we're not going to be able to improve that with localized
+> > data structure changes; it'll take something like the patch I've proposed.
+>
+> What I'm saying is that it'd be reasonable to replace the use of list
+> for targetlists with 'list2' without a wholesale replacement of all the
+> list code, and it'd give us benefits.
+
+So you think targetlists are the only case to benefit from an array
+based list? (Ignoring the fact that I already showed another case)
+When we discover the next thing to benefit, then the replacement will
+be piecemeal, just the way Tom would rather not do it.  I personally
+don't want to be up against huge resistance when I discover that
+turning a single usage of a List into List2 is better.  We'll need to
+consider backpatching pain / API breakage *every single time*.
+
+A while ago I did have a go at changing some List implementations for
+my then proposed ArrayList and it was beyond a nightmare, as each time
+I changed one I realised I needed to change another. In the end, I
+just gave up. Think of all the places we have forboth() and
+forthree(), we'll need to either provide a set of macros that take
+various combinations of List and List2 or do some conversion
+beforehand.  With respect, if you don't believe me, please take my
+ArrayList patch [1] and have a go at changing targetlists to use
+ArrayLists all the way from the parser through to the executor. I'll
+be interested in the diff stat once you're done.
+
+It's true that linked lists are certainly better for some stuff;
+list_concat() is going to get slower, lcons() too, but likely we can
+have a bonus lcons() elimination round at some point. I see quite a
+few of them that look like they could be changed to lappend().  I also
+just feel that if we insist on more here then we'll get about nothing.
+I'm also blocked on my partition performance improvement goals on
+list_nth() being O(N), so I'm keen to see progress here and do what I
+can to help with that.  With list_concat() I find that pretty scary
+anyway. Using it means we can have a valid list that does not get it's
+length updated when someone appends a new item. Most users of that do
+list_copy() to sidestep that and other issues... which likely is
+something we'd want to rip out with Tom's patch.
+
+[1] https://www.postgresql.org/message-id/CAKJS1f_2SnXhPVa6eWjzy2O9A=ocwgd0Cj-LQeWpGtrWqbUSDA@mail.gmail.com
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-03-04 23:54:02
+Message-ID: <20190304235402.nod3gbotk2qtd4nh@alap3.anarazel.de>
+
+Hi,
+
+On 2019-03-05 12:42:47 +1300, David Rowley wrote:
+> So you think targetlists are the only case to benefit from an array
+> based list? (Ignoring the fact that I already showed another case)
+
+No, that's not what I'm trying to say at all. I think there's plenty
+cases where it'd be beneficial. In this subthread we're just arguing
+whether it's somewhat feasible to not change everything, and I'm still
+fairly convinced that's possible; but I'm not arguing that that's the
+best way.
+
+> It's true that linked lists are certainly better for some stuff;
+> list_concat() is going to get slower, lcons() too, but likely we can
+> have a bonus lcons() elimination round at some point. I see quite a
+> few of them that look like they could be changed to lappend().  I also
+> just feel that if we insist on more here then we'll get about nothing.
+> I'm also blocked on my partition performance improvement goals on
+> list_nth() being O(N), so I'm keen to see progress here and do what I
+> can to help with that.  With list_concat() I find that pretty scary
+> anyway. Using it means we can have a valid list that does not get it's
+> length updated when someone appends a new item. Most users of that do
+> list_copy() to sidestep that and other issues... which likely is
+> something we'd want to rip out with Tom's patch.
+
+Yes, I think you have a point that progress here would be good and that
+it's worth some pain. But the names will make even less sense if we just
+shunt in an array based approach under the already obscure list
+API. Obviously the individual pain of that is fairly small, but over the
+years and everybody reading PG code, it's also substantial.  So I'm
+torn.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-05-25 00:53:47
+Message-ID: <14626.1558745627@sss.pgh.pa.us>
+
+Here's a new version of the Lists-as-arrays patch.  It's rebased up to
+HEAD, and I also realized that I could fix the problem with multiple
+evaluation of the List arguments of foreach etc. by using structure
+assignment.  So that gets rid of a large chunk of the semantic gotchas
+that were in the previous patch.  You still have to be careful about
+code that deletes list entries within a foreach() over the list ---
+but nearly all such code is using list_delete_cell, which means
+you'll have to touch it anyway because of the API change for that
+function.
+
+Previously, the typical logic for deletion-within-a-loop involved
+either advancing or not advancing a "prev" pointer that was used
+with list_delete_cell.  The way I've recoded that here changes those
+loops to use an integer list index that gets incremented or not.
+
+Now, it turns out that the new formulation of foreach() is really
+strictly equivalent to
+
+	for (int pos = 0; pos < list_length(list); pos++)
+	{
+		whatever-type item = list_nth(list, pos);
+		...
+	}
+
+which means that it could cope fine with deletion of the current
+list element if we were to provide some supported way of not
+incrementing the list index counter.  That is, instead of
+code that looks more or less like this:
+
+	for (int pos = 0; pos < list_length(list); pos++)
+	{
+		whatever-type item = list_nth(list, pos);
+		...
+		if (delete_cur)
+		{
+			list = list_delete_nth_cell(list, pos);
+			pos--;   /* keep loop in sync with deletion */
+		}
+	}
+
+we could write, say:
+
+	foreach(lc, list)
+	{
+		whatever-type item = lfirst(lc);
+		...
+		if (delete_cur)
+		{
+			list = list_delete_cell(list, lc);
+			foreach_backup(lc); /* keep loop in sync with deletion */
+		}
+	}
+
+which is the same thing under the hood.  I'm not quite sure if that way
+is better or not.  It's more magical than explicitly manipulating a list
+index, but it's also shorter and therefore less subject to typos.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-05-25 16:46:19
+Message-ID: <31372.1558802779@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> If we're doing an API break for this, wouldn't it be better to come up
+> with something that didn't have to shuffle list elements around every
+> time one is deleted?
+
+Agreed that as long as there's an API break anyway, we could consider
+more extensive changes for this use-case.  But ...
+
+> For example, we could have a foreach_delete() that instead of taking a
+> pointer to a ListCell, it took a ListDeleteIterator which contained a
+> ListCell pointer and a Bitmapset, then just have a macro that marks a
+> list item as deleted (list_delete_current(di)) and have a final
+> cleanup at the end of the loop.
+
+... I'm not quite sold on this particular idea.  The amount of added
+bitmapset manipulation overhead seems rather substantial in comparison
+to the memmove work saved.  It might win for cases involving very
+long lists with many entries being deleted in one operation, but
+I don't think that's a common scenario for us.  It's definitely a
+loss when there's just one item to be deleted, which I think is a
+common case.  (Of course, callers expecting that could just not
+use this multi-delete API.)
+
+> Or maybe we should worry about having the list in an inconsistent
+> state during the loop?  e.g if the list is getting passed into a
+> function call to do something.
+
+Not following that?  If I understand your idea correctly, the list
+doesn't actually get changed until the cleanup step.  If we pass it to
+another operation that independently deletes some members meanwhile,
+that's trouble; but it'd be trouble for the existing code, and for my
+version of the patch too.
+
+FWIW, I don't really see a need to integrate this idea into the
+loop logic as such.  You could just define it as "make a bitmap
+of the list indexes to delete, then call
+"list = list_delete_multi(list, bitmapset)".  It would be
+helpful perhaps if we provided official access to the current
+list index that the foreach macro is maintaining internally.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-06-14 02:05:19
+Message-ID: <CAKJS1f_44wvWpY3ryy1xrCB_ue74tN30YmsEWFe+UwomNku9FQ@mail.gmail.com>
+
+On Fri, 14 Jun 2019 at 13:54, Bruce Momjian <bruce(at)momjian(dot)us> wrote:
+>
+> On Sat, May 25, 2019 at 11:48:47AM -0400, Tom Lane wrote:
+> > I wrote:
+> > > Here's a new version of the Lists-as-arrays patch.
+> >
+> > The cfbot noticed a set-but-not-used variable that my compiler hadn't
+> > whined about.  Here's a v5 to pacify it.  No other changes.
+>
+> Have you tested the performance impact?
+
+I did some and posted earlier in the thread:
+https://postgr.es/m/CAKJS1f8h2vs8M0cgFsgfivfkjvudU5-MZO1gJB2uf0m8_9VCpQ@mail.gmail.com
+
+It came out only slightly slower over the whole regression test run,
+which I now think is surprisingly good considering how much we've
+tuned the code over the years with the assumption that List is a
+singly linked list.  We'll be able to get rid of things like
+PlannerInfo's simple_rte_array and append_rel_array along with
+EState's es_range_table_array.
+
+I'm particularly happy about getting rid of es_range_table_array since
+initialising a plan with many partitions ends up costing quite a bit
+just to build that array. Run-time pruning might end up pruning all
+but one of those, so getting rid of something that's done per
+partition is pretty good.  (There's also the locking, but that's
+another problem).
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-06-14 02:32:23
+Message-ID: <898.1560479543@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> On Fri, 14 Jun 2019 at 13:54, Bruce Momjian <bruce(at)momjian(dot)us> wrote:
+>> Have you tested the performance impact?
+
+> I did some and posted earlier in the thread:
+> https://postgr.es/m/CAKJS1f8h2vs8M0cgFsgfivfkjvudU5-MZO1gJB2uf0m8_9VCpQ@mail.gmail.com
+
+> It came out only slightly slower over the whole regression test run,
+> which I now think is surprisingly good considering how much we've
+> tuned the code over the years with the assumption that List is a
+> singly linked list.  We'll be able to get rid of things like
+> PlannerInfo's simple_rte_array and append_rel_array along with
+> EState's es_range_table_array.
+
+Yeah.  I have not made any attempt at all in the current patch to
+re-tune the code, or clean up places that are maintaining parallel
+Lists and arrays (such as the ones David mentions).  So it's not
+entirely fair to take the current state of the patch as representative
+of where performance would settle once we've bought into the new
+method.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-01 23:27:21
+Message-ID: <25258.1562023641@sss.pgh.pa.us>
+
+I spent some time experimenting with the idea mentioned upthread of
+adding a macro to support deletion of a foreach loop's current element
+(adjusting the loop's state behind the scenes).  This turns out to work
+really well: it reduces the complexity of fixing existing loops around
+element deletions quite a bit.  Whereas in existing code you have to not
+use foreach() at all, and you have to track both the next list element and
+the previous undeleted element, now you can use foreach() and you don't
+have to mess with extra variables at all.
+
+A good example appears in the trgm_regexp.c changes below.  Typically
+we've coded such loops with a handmade expansion of foreach, like
+
+	prev = NULL;
+	cell = list_head(state->enterKeys);
+	while (cell)
+	{
+		TrgmStateKey *existingKey = (TrgmStateKey *) lfirst(cell);
+
+		next = lnext(cell);
+		if (need to delete)
+			state->enterKeys = list_delete_cell(state->enterKeys,
+							cell, prev);
+		else
+			prev = cell;
+		cell = next;
+	}
+
+My previous patch would have had you replace this with a loop using
+an integer list-position index.  You can still do that if you like,
+but it's less change to convert the loop to a foreach(), drop the
+prev/next variables, and replace the list_delete_cell call with
+foreach_delete_current:
+
+	foreach(cell, state->enterKeys)
+	{
+		TrgmStateKey *existingKey = (TrgmStateKey *) lfirst(cell);
+
+		if (need to delete)
+			state->enterKeys = foreach_delete_current(state->enterKeys,
+								cell);
+	}
+
+So I think this is a win, and attached is v7.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-03 06:56:25
+Message-ID: <CAKJS1f9RUaLrujzpqf15gg_7Wo9-ai7b3-MR=bMH7a-pOWdeZA@mail.gmail.com>
+
+On Tue, 2 Jul 2019 at 11:27, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> My previous patch would have had you replace this with a loop using
+> an integer list-position index.  You can still do that if you like,
+> but it's less change to convert the loop to a foreach(), drop the
+> prev/next variables, and replace the list_delete_cell call with
+> foreach_delete_current:
+>
+>         foreach(cell, state->enterKeys)
+>         {
+>                 TrgmStateKey *existingKey = (TrgmStateKey *) lfirst(cell);
+>
+>                 if (need to delete)
+>                         state->enterKeys = foreach_delete_current(state->enterKeys,
+>                                                                 cell);
+>         }
+>
+> So I think this is a win, and attached is v7.
+
+It's pretty nice to get rid of those. I also like you've handled the
+changes in SRFs.
+
+I've now read over the entire patch and have noted down the following:
+
+1. MergeAttributes() could do with a comment mention why you're not
+using foreach() on the outer loop. I almost missed the
+list_delete_nth_cell() call that's a few branches deep in the outer
+loop.
+
+2. In expandTupleDesc(), couldn't you just change the following:
+
+int i;
+for (i = 0; i < offset; i++)
+{
+if (aliascell)
+aliascell = lnext(eref->colnames, aliascell);
+}
+
+to:
+
+aliascell = offset < list_length(eref->colnames) ?
+list_nth_cell(eref->colnames, offset) : NULL;
+
+3. Worth Assert(list != NIL); in new_head_cell() and new_tail_cell() ?
+
+4. Do you think it would be a good idea to document that the 'pos' arg
+in list_insert_nth and co must be <= list_length(). I know you've
+mentioned that in insert_new_cell, but that's static and
+list_insert_nth is not. I think it would be better not to have to
+chase down comments of static functions to find out how to use an
+external function.
+
+5. Why does enlarge_list() return List *? Can't it just return void?
+I noticed this after looking at add_new_cell_after() and reading your
+cautionary comment and then looking at lappend_cell(). At first, it
+seemed that lappend_cell() could end up reallocating List to make way
+for the new cell, but from looking at enlarge_list() it seems we
+always maintain the original allocation of the header. So why bother
+returning List * in that function?
+
+6. Is there a reason to use memmove() in list_concat() rather than
+just memcpy()? I don't quite believe the comment you've written. As
+far as I can see you're not overwriting any useful memory so the order
+of the copy should not matter.
+
+7. The last part of the following comment might not age well.
+
+/*
+* Note: unlike the individual-list-cell deletion functions, we never make
+* any effort to move the surviving list cells to new storage.  This is
+* because none of them can move in this operation, so it's the same as
+* the old implementation in terms of what callers may assume.
+*/
+
+The old comment about extending the list seems more fitting.
+
+9. I see your XXX comment in list_qsort(), but wouldn't it be better
+to just invent list_qsort_internal() as a static function and just
+have it qsort the list in-place, then make list_qsort just return
+list_qsort_internal(list_copy(list)); and keep the XXX comment so that
+the fixup would just remove the list_copy()? That way, when it comes
+to fixing that inefficiency we can just cut and paste the internal
+implementation into list_qsort(). It'll be much less churn, especially
+if you put the internal version directly below the external one.
+
+10. I wonder if we can reduce a bit of pain for extension authors by
+back patching a macro that wraps up a lnext() call adding a dummy
+argument for the List.  That way they don't have to deal with their
+own pre-processor version dependent code. Downsides are we'd need to
+keep the macro into the future, however, it's just 1 line of code...
+
+I also did some more benchmarking of the patch. Basically, I patched
+with the attached file (converted to .txt not to upset the CFbot) then
+ran make installcheck. This was done on an AWS m5d.large instance.
+The patch runs the planner 10 times then LOGs the average time of
+those 10 runs. Taking the sum of those averages I see:
+
+Master: 0.482479 seconds
+Patched: 0.471949 seconds
+
+Which makes the patched version 2.2% faster than master on that run.
+I've resisted attaching the spreadsheet since there are almost 22k
+data points per run.
+
+Apart from the 10 points above, I think the patch is good to go.
+
+I also agree with keeping the further improvements like getting rid of
+the needless list_copy() in list_concat() calls as a followup patch. I
+also agree with Tom about moving quickly with this one.  Reviewing it
+in detail took me a long time, I'd really rather not do it again after
+leaving it to rot for a while.
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-03 19:20:15
+Message-ID: <2305.1562181615@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> I also did some more benchmarking of the patch. ...
+> Which makes the patched version 2.2% faster than master on that run.
+
+BTW, further on the subject of performance --- I'm aware of at least
+these topics for follow-on patches:
+
+* Fix places that are maintaining arrays parallel to Lists for
+access-speed reasons (at least simple_rte_array, append_rel_array,
+es_range_table_array).
+
+* Look at places using lcons/list_delete_first to maintain FIFO lists.
+The patch makes these O(N^2) for long lists.  If we can reverse the list
+order and use lappend/list_truncate instead, it'd be better.  Possibly in
+some places the list ordering is critical enough to make this impractical,
+but I suspect it's an easy win in most.
+
+* Rationalize places that are using combinations of list_copy and
+list_concat, probably by inventing an additional list-concatenation
+primitive that modifies neither input.
+
+* Adjust API for list_qsort(), as discussed, to save indirections and
+avoid constructing an intermediate pointer array.  I also seem to recall
+one place in the planner that's avoiding using list_qsort by manually
+flattening a list into an array, qsort'ing, and rebuilding the list :-(
+
+I don't think that any one of these fixes would move the needle very
+much on "typical" simple workloads, but it's reasonable to hope that in
+aggregate they'd make for a noticeable improvement.  In the meantime,
+I'm gratified that the initial patch at least doesn't seem to have lost
+any ground.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-15 19:49:50
+Message-ID: <29361.1563220190@sss.pgh.pa.us>
+
+I wrote:
+> BTW, further on the subject of performance --- I'm aware of at least
+> these topics for follow-on patches:
+> ...
+> * Adjust API for list_qsort(), as discussed, to save indirections and
+> avoid constructing an intermediate pointer array.  I also seem to recall
+> one place in the planner that's avoiding using list_qsort by manually
+> flattening a list into an array, qsort'ing, and rebuilding the list :-(
+
+Here's a proposed patch for that.  There are only two existing calls
+of list_qsort(), it turns out.  I didn't find the described spot in
+the planner (I believe I was thinking of choose_bitmap_and(), but its
+usage isn't quite as described).  However, I found about four other
+places that were doing pretty much exactly that, so the attached
+also simplifies those places to use list_qsort().
+
+(There are some other places that could perhaps be changed also,
+but it would require more invasive hacking than I wanted to do here,
+with less-clear benefits.)
+
+A possibly controversial point is that I made list_qsort() sort the
+given list in-place, rather than building a new list as it has
+historically.  For every single one of the existing and new callers,
+copying the input list is wasteful, because they were just leaking
+the input list anyway.  But perhaps somebody feels that we should
+preserve the "const input" property?  I thought that changing the
+function to return void, as done here, might be a good idea to
+ensure that callers notice its API changed --- otherwise they'd
+only get a warning about incompatible signature of the passed
+function pointer, which they might not notice; in fact I'm not
+totally sure all compilers would even give such a warning.
+
+If there's not complaints about that, I'm just going to go ahead
+and push this --- it seems simple enough to not need much review.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-16 18:52:22
+Message-ID: <10784.1563303142@sss.pgh.pa.us>
+
+I wrote:
+> * Rationalize places that are using combinations of list_copy and
+> list_concat, probably by inventing an additional list-concatenation
+> primitive that modifies neither input.
+
+I poked around to see what we have in this department.  There seem to
+be several identifiable use-cases:
+
+* Concat two Lists that are freshly built, or at least not otherwise
+referenced.  In the old code, list_concat serves fine, leaking the
+second List's header but not any of its cons cells.  As of 1cff1b95a,
+the second List's storage is leaked completely.  We could imagine
+inventing a list_concat variant that list_free's its second input,
+but I'm unconvinced that that's worth the trouble.  Few if any
+callers can't stand to leak any storage, and if there are any where
+it seems worth the trouble, adding an explicit list_free seems about
+as good as calling a variant of list_concat.  (If we do want such a
+variant, we need a name for it.  list_join, maybe, by analogy to
+bms_join?)
+
+* Concat two lists where there exist other pointers to the second list,
+but it's okay if the lists share cons cells afterwards.  As of the
+new code, they don't actually share any storage, which seems strictly
+better.  I don't think we need to do anything here, except go around
+and adjust the comments that explain that that's what's happening.
+
+* Concat two lists where there exist other pointers to the second list,
+and it's not okay to share storage.  This is currently implemented by
+list_copy'ing the second argument, but we can just drop that (and
+adjust comments where needed).
+
+* Concat two lists where we mustn't modify either input list.
+This is currently implemented by list_copy'ing both arguments.
+I'm inclined to replace this pattern with a function like
+"list_concat_copy(const List *, const List *)", although settling
+on a suitable name might be difficult.
+
+* There's a small number of places that list_copy the first argument
+but not the second.  I believe that all of these are either of the form
+"x = list_concat(list_copy(y), x)", ie replacing the only reference to
+the second argument, or are relying on the "it's okay to share storage"
+assumption to not copy a second argument that has other references.
+I think we can just replace these with list_concat_copy.  We'll leak
+the second argument's storage in the cases where another list is being
+prepended onto a working list, but I doubt it's worth fussing over.
+(But, if this is repeated a lot of times, maybe it is worth fussing
+over?  Conceivably you could leak O(N^2) storage while building a
+long working list, if you prepend many shorter lists onto it.)
+
+* Note that some places are applying copyObject() not list_copy().
+In these places the idea is to make duplicates of pointed-to structures
+not just the list proper.  These should be left alone, I think.
+When the copyObject is applied to the second argument, we're leaking
+the top-level List in the copy result, but again it's not worth
+fussing over.
+
+Comments?
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-16 23:06:51
+Message-ID: <21272.1563318411@sss.pgh.pa.us>
+
+I wrote:
+> * Look at places using lcons/list_delete_first to maintain FIFO lists.
+> The patch makes these O(N^2) for long lists.  If we can reverse the list
+> order and use lappend/list_truncate instead, it'd be better.  Possibly in
+> some places the list ordering is critical enough to make this impractical,
+> but I suspect it's an easy win in most.
+
+Attached are two patches that touch all the places where it seemed like
+an easy win to stop using lcons and/or list_delete_first.
+
+0001 adds list_delete_last() as a mirror image to list_delete_first(),
+and changes all the places where it seemed 100% safe to do so (ie,
+there's no behavioral change because the list order is demonstrably
+immaterial).
+
+0002 changes some additional places where it's maybe a bit less safe,
+ie there's a potential for user-visible behavioral change because
+processing will occur in a different order.  In particular, the proposed
+change in execExpr.c causes aggregates and window functions that are in
+the same plan node to be executed in a different order than before ---
+but it seems to me that this order is saner.  (Note the change in the
+expected regression results, in a test that's intentionally sensitive to
+the execution order.)  And anyway when did we guarantee anything about
+that?
+
+I refrained from changing lcons to lappend in get_relation_info, because
+that demonstrably causes the planner to change its choices when two
+indexes look equally attractive, and probably people would complain
+about that.  I think that the other changes proposed in 0002 are pretty
+harmless --- for example, in get_tables_to_cluster the order depends
+initially on the results of a seqscan of pg_index, so anybody who's
+expecting stability is in for rude surprises anyhow.  Also, the proposed
+changes in plancat.c, parse_agg.c, selfuncs.c almost certainly have no
+user-visible effect, but maybe there could be changes at the
+roundoff-error level due to processing estimates in a different order?
+
+There are a bunch of places that are using list_delete_first to remove
+the next-to-process entry from a List used as a queue.  In principle,
+we could invert the order of those queues and then use list_delete_last,
+but I thought this would probably be too confusing: it's natural to
+think of the front of the list as being the head of the queue.  I doubt
+that any of those queues get long enough for it to be a serious
+performance problem to leave them as-is.
+
+(Actually, I doubt that any of these changes will really move the
+performance needle in the real world.  It's more a case of wanting
+the code to present good examples not bad ones.)
+
+Thoughts?  Anybody want to object to any of the changes in 0002?
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-17 03:02:52
+Message-ID: <CAKJS1f9-p4R_b2__ugSpiJR3h_TRTw4pb+q8jk=yhEhnT5AMYQ@mail.gmail.com>
+
+On Wed, 17 Jul 2019 at 11:06, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> 0002 changes some additional places where it's maybe a bit less safe,
+> ie there's a potential for user-visible behavioral change because
+> processing will occur in a different order.  In particular, the proposed
+> change in execExpr.c causes aggregates and window functions that are in
+> the same plan node to be executed in a different order than before ---
+> but it seems to me that this order is saner.  (Note the change in the
+> expected regression results, in a test that's intentionally sensitive to
+> the execution order.)  And anyway when did we guarantee anything about
+> that?
+
+I've only looked at 0002. Here are my thoughts:
+
+get_tables_to_cluster:
+Looks fine. It's a heap scan. Any previous order was accidental, so if
+it causes issues then we might need to think of using a more
+well-defined order for CLUSTER;
+
+get_rels_with_domain:
+This is a static function. Changing the order of the list seems to
+only really affect the error message that a failed domain constraint
+validation could emit. Perhaps this might break someone else's tests,
+but they should just be able to update their expected results.
+
+ExecInitExprRec:
+As you mention, the order of aggregate evaluation is reversed. I agree
+that the new order is saner. I can't think why we'd be doing it in
+backwards order beforehand.
+
+get_relation_statistics:
+RelationGetStatExtList does not seem to pay much attention to the
+order it returns its results, so I don't think the order we apply
+extended statistics was that well defined before. We always attempt to
+use the stats with the most matching columns in
+choose_best_statistics(), so I think
+for people to be affected they'd either multiple stats with the same
+sets of columns or a complex clause that equally well matches two sets
+of stats, and in that case the other columns would be matched to the
+other stats later... I'd better check that... erm... actually that's
+not true. I see statext_mcv_clauselist_selectivity() makes no attempt
+to match the clause list to another set of stats after finding the
+first best match. I think it likely should do that.
+estimate_multivariate_ndistinct() seems to have an XXX comment
+mentioning thoughts about the stability of which stats are used, but
+nothing is done.
+
+parseCheckAggregates:
+I can't see any user-visible change to this one. Not even in error messages.
+
+estimate_num_groups:
+Similar to get_relation_statistics(), I see that
+estimate_multivariate_ndistinct() is only called once and we don't
+attempt to match up the remaining clauses with more stats. I can't
+imagine swapping lcons for lappend here will upset anyone. The
+behaviour does not look well defined already. I think we should likely
+change the "if (estimate_multivariate_ndistinct(root, rel,
+&relvarinfos," to "while ...", then drop the else. Not for this patch
+though...
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-21 13:32:00
+Message-ID: <CAKJS1f8ZcsLVgkF4wOfRyMYTcPgLFiUAOedFC+U2vK_aFZk-BA@mail.gmail.com>
+
+On Wed, 17 Jul 2019 at 11:06, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> (Actually, I doubt that any of these changes will really move the
+> performance needle in the real world.  It's more a case of wanting
+> the code to present good examples not bad ones.)
+
+In spirit with the above, I'd quite like to fix a small bad example
+that I ended up with in nodeAppend.c and nodeMergeappend.c for
+run-time partition pruning.
+
+The code in question performs a loop over a list and checks
+bms_is_member() on each element and only performs an action if the
+member is present in the Bitmapset.
+
+It would seem much more efficient just to perform a bms_next_member()
+type loop then just fetch the list item with list_nth(), at least this
+is certainly the case when only a small number of the list items are
+indexed by the Bitmapset. With these two loops in particular, when a
+large number of list items are in the set the cost of the work goes up
+greatly, so it does not seem unreasonable to optimise the case for
+when just a few match.
+
+A quick test shows that it's hardly groundbreaking performance-wise,
+but test 1 does seem measurable above the noise.
+
+-- Setup
+plan_cache_mode = force_generic_plan
+max_locks_per_transaction = 256
+
+create table ht (a int primary key, b int, c int) partition by hash (a);
+select 'create table ht' || x::text || ' partition of ht for values
+with (modulus 8192, remainder ' || (x)::text || ');' from
+generate_series(0,8191) x;
+\gexec
+
+-- Test 1: Just one member in the Bitmapset.
+
+test1.sql:
+\set p 1
+select * from ht where a = :p
+
+Master:
+
+$ pgbench -n -f test1.sql -T 60 -M prepared postgres
+tps = 297.267191 (excluding connections establishing)
+tps = 298.276797 (excluding connections establishing)
+tps = 296.264459 (excluding connections establishing)
+tps = 298.968037 (excluding connections establishing)
+tps = 298.575684 (excluding connections establishing)
+
+Patched:
+
+$ pgbench -n -f test1.sql -T 60 -M prepared postgres
+tps = 300.924254 (excluding connections establishing)
+tps = 299.360196 (excluding connections establishing)
+tps = 300.197024 (excluding connections establishing)
+tps = 299.741215 (excluding connections establishing)
+tps = 299.748088 (excluding connections establishing)
+
+0.71% faster
+
+-- Test 2: when all list items are found in the Bitmapset.
+
+test2.sql:
+select * from ht;
+
+Master:
+
+$ pgbench -n -f test2.sql -T 60 -M prepared postgres
+tps = 12.526578 (excluding connections establishing)
+tps = 12.528046 (excluding connections establishing)
+tps = 12.491347 (excluding connections establishing)
+tps = 12.538292 (excluding connections establishing)
+tps = 12.528959 (excluding connections establishing)
+
+Patched:
+
+$ pgbench -n -f test2.sql -T 60 -M prepared postgres
+tps = 12.503670 (excluding connections establishing)
+tps = 12.516133 (excluding connections establishing)
+tps = 12.404925 (excluding connections establishing)
+tps = 12.514567 (excluding connections establishing)
+tps = 12.541484 (excluding connections establishing)
+
+0.21% slower
+
+With that removed the slowness of test 1 is almost entirely in
+AcquireExecutorLocks() and ExecCheckRTPerms(). We'd be up close to
+about 30k tps instead of 300 tps if there was some solution to those
+problems. I think it makes sense to remove the inefficient loops and
+leave the just final two bottlenecks, in the meantime.
+
+Patch attached.
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-22 01:15:06
+Message-ID: <CAKJS1f_OgANSMp+W_FXJWCN3yLMCE_pLfv-Y-U16vwaPtgL0Og@mail.gmail.com>
+
+On Mon, 22 Jul 2019 at 02:45, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> One small question is whether it loses if most of the subplans
+> are present in the bitmap.  I imagine that would be close enough
+> to break-even, but it might be worth trying to test to be sure.
+> (I'd think about breaking out just the loops in question and
+> testing them stand-alone, or else putting in an outer loop to
+> repeat them, since as you say the surrounding work probably
+> dominates.)
+
+My 2nd test was for when all subplans were present in the bitmap. It
+did show a very slight slowdown for the case were all subplans were
+present in the bitmapset. However, yeah, it seems like a good idea to
+try it a million times to help show the true cost.
+
+I did:
+
+int x = 0;
+
+/* Patched version */
+for (j = 0; j < 1000000; j++)
+{
+    i = -1;
+    while ((i = bms_next_member(validsubplans, i)) >= 0)
+    {
+        Plan    *initNode = (Plan *) list_nth(node->appendplans, i);
+        x++;
+    }
+}
+
+/* Master version */
+for (j = 0; j < 1000000; j++)
+{
+    ListCell *lc;
+    i = 0;
+    foreach(lc, node->appendplans)
+    {
+        Plan    *initNode;
+        if (bms_is_member(i, validsubplans))
+       {
+            initNode = (Plan *)lfirst(lc);
+            x++;
+        }
+    }
+}
+
+elog(DEBUG1, "%d", x); /* stop the compiler optimizing away the loops */
+
+I separately commented out each one of the outer loops away before
+performing the test again.
+
+plan_cache_mode = force_generic_plan
+
+-- Test 1 (one matching subplan) --
+
+prepare q1(int) as select * from ht where a = $1;
+execute q1(1);
+
+Master version:
+
+Time: 14441.332 ms (00:14.441)
+Time: 13829.744 ms (00:13.830)
+Time: 13753.943 ms (00:13.754)
+
+Patched version:
+
+Time: 41.250 ms
+Time: 40.976 ms
+Time: 40.853 ms
+
+-- Test 2 (all matching subplans (8192 of them)) --
+
+prepare q2 as select * from ht;
+execute q2;
+
+Master version:
+
+Time: 14825.304 ms (00:14.825)
+Time: 14701.601 ms (00:14.702)
+Time: 14650.969 ms (00:14.651)
+
+Patched version:
+
+Time: 44551.811 ms (00:44.552)
+Time: 44357.915 ms (00:44.358)
+Time: 43454.958 ms (00:43.455)
+
+So the bms_next_member() loop is slower when the bitmapset is fully
+populated with all subplans, but way faster when there's just 1
+member.  In realiy, the ExecInitNode() call drowns most of it out.
+Plus a plan with more subnodes is going take longer to execute and
+then shutdown the plan after too.
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-22 04:37:36
+Message-ID: <29072.1563770256@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> On Mon, 22 Jul 2019 at 02:45, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> One small question is whether it loses if most of the subplans
+>> are present in the bitmap.  I imagine that would be close enough
+>> to break-even, but it might be worth trying to test to be sure.
+
+> ...
+> -- Test 2 (all matching subplans (8192 of them)) --
+
+> Master version:
+
+> Time: 14825.304 ms (00:14.825)
+> Time: 14701.601 ms (00:14.702)
+> Time: 14650.969 ms (00:14.651)
+
+> Patched version:
+
+> Time: 44551.811 ms (00:44.552)
+> Time: 44357.915 ms (00:44.358)
+> Time: 43454.958 ms (00:43.455)
+
+> So the bms_next_member() loop is slower when the bitmapset is fully
+> populated with all subplans, but way faster when there's just 1
+> member.
+
+Interesting.  I wonder if bms_next_member() could be made any quicker?
+Still, I agree that this is negligible compared to the actual work
+needed per live subplan, and the fact that the cost scales per live
+subplan is a good thing.  So no objection to this patch, but a mental
+note to take another look at bms_next_member() someday.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-22 08:34:13
+Message-ID: <CAKJS1f8dYW=RWoTGQx10Mgbe4dgO1L+kvXs4rFtrjgLsufMfAw@mail.gmail.com>
+
+On Mon, 22 Jul 2019 at 08:01, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>
+> I wrote:
+> >> * Rationalize places that are using combinations of list_copy and
+> >> list_concat, probably by inventing an additional list-concatenation
+> >> primitive that modifies neither input.
+>
+> > I poked around to see what we have in this department.  There seem to
+> > be several identifiable use-cases:
+> > [ ... analysis ... ]
+>
+> Here's a proposed patch based on that.  I added list_concat_copy()
+> and then simplified callers as appropriate.
+
+I looked over this and only noted down one thing:
+
+In estimate_path_cost_size, can you explain why list_concat_copy() is
+needed here? I don't see remote_param_join_conds being used after
+this, so might it be better to just get rid of remote_param_join_conds
+and pass remote_conds to classifyConditions(), then just
+list_concat()?
+
+/*
+* The complete list of remote conditions includes everything from
+* baserestrictinfo plus any extra join_conds relevant to this
+* particular path.
+*/
+remote_conds = list_concat_copy(remote_param_join_conds,
+fpinfo->remote_conds);
+
+classifyConditions() seems to create new lists, so it does not appear
+that you have to worry about modifying the existing lists.
+
+> It turns out there are a *lot* of places where list_concat() callers
+> are now leaking the second input list (where before they just leaked
+> that list's header).  So I've got mixed emotions about the choice not
+> to add a variant function that list_free's the second input.  On the
+> other hand, the leakage probably amounts to nothing significant in
+> all or nearly all of these places, and I'm concerned about the
+> readability/understandability loss of having an extra version of
+> list_concat.  Anybody have an opinion about that?
+
+In some of these places, for example, the calls to
+generate_join_implied_equalities_normal() and
+generate_join_implied_equalities_broken(), I wonder, since these are
+static functions if we could just change the function signature to
+accept a List to append to.  This could save us from having to perform
+any additional pallocs at all, so there'd be no need to free anything
+or worry about any leaks.  The performance of the code would be
+improved too.   There may be other cases where we can do similar, but
+I wouldn't vote we change signatures of non-static functions for that.
+
+If we do end up with another function, it might be nice to stay away
+from using "concat" in the name. I think we might struggle if there
+are too many variations on concat and there's a risk we'll use the
+wrong one.  If we need this then perhaps something like
+list_append_all() might be a better choice... I'm struggling to build
+a strong opinion on this though. (I know that because I've deleted
+this paragraph 3 times and started again, each time with a different
+opinion.)
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-22 14:50:20
+Message-ID: <25111.1563807020@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> I looked over this and only noted down one thing:
+
+> In estimate_path_cost_size, can you explain why list_concat_copy() is
+> needed here? I don't see remote_param_join_conds being used after
+> this, so might it be better to just get rid of remote_param_join_conds
+> and pass remote_conds to classifyConditions(), then just
+> list_concat()?
+
+Hm, you're right, remote_param_join_conds is not used after that,
+so we could just drop the existing list_copy() and make it
+
+        remote_conds = list_concat(remote_param_join_conds,
+                                   fpinfo->remote_conds);
+
+I'm disinclined to change the API of classifyConditions(),
+if that's what you were suggesting.
+
+>> It turns out there are a *lot* of places where list_concat() callers
+>> are now leaking the second input list (where before they just leaked
+>> that list's header).  So I've got mixed emotions about the choice not
+>> to add a variant function that list_free's the second input.
+
+> In some of these places, for example, the calls to
+> generate_join_implied_equalities_normal() and
+> generate_join_implied_equalities_broken(), I wonder, since these are
+> static functions if we could just change the function signature to
+> accept a List to append to.
+
+I'm pretty disinclined to do that, too.  Complicating function APIs
+for marginal performance gains isn't something that leads to
+understandable or maintainable code.
+
+> If we do end up with another function, it might be nice to stay away
+> from using "concat" in the name. I think we might struggle if there
+> are too many variations on concat and there's a risk we'll use the
+> wrong one.  If we need this then perhaps something like
+> list_append_all() might be a better choice... I'm struggling to build
+> a strong opinion on this though. (I know that because I've deleted
+> this paragraph 3 times and started again, each time with a different
+> opinion.)
+
+Yeah, the name is really the sticking point here; if we could think
+of a name that was easy to understand then the whole thing would be
+much easier to accept.  The best I've been able to come up with is
+"list_join", by analogy to bms_join for bitmapsets ... but that's
+not great.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-22 17:29:32
+Message-ID: <20190722172932.GA25586@alvherre.pgsql>
+
+On 2019-Jul-22, Tom Lane wrote:
+
+> David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+
+> > If we do end up with another function, it might be nice to stay away
+> > from using "concat" in the name. I think we might struggle if there
+> > are too many variations on concat and there's a risk we'll use the
+> > wrong one.  If we need this then perhaps something like
+> > list_append_all() might be a better choice... I'm struggling to build
+> > a strong opinion on this though. (I know that because I've deleted
+> > this paragraph 3 times and started again, each time with a different
+> > opinion.)
+>
+> Yeah, the name is really the sticking point here; if we could think
+> of a name that was easy to understand then the whole thing would be
+> much easier to accept.  The best I've been able to come up with is
+> "list_join", by analogy to bms_join for bitmapsets ... but that's
+> not great.
+
+So with this patch we end up with:
+
+list_union (copies list1, appends list2 element not already in list1)
+list_concat_unique (appends list2 elements not already in list)
+list_concat (appends all list2 elements)
+list_concat_copy (copies list1, appends all list2 elements)
+
+This seems a little random -- for example we end up with "union" being
+the same as "concat_copy" except for the copy; and the analogy between
+those two seems to exactly correspond to that between "concat_unique"
+and "concat".  I would propose to use the name list_union, with flags
+being "unique" (or "uniquify" if that's a word, or even just "all" which
+seems obvious to people with a SQL background), and something that
+suggests "copy_first".
+
+Maybe we can offer a single name that does the four things, selecting
+the exact semantics with boolean flags?  (We can provide the old names
+as macros, to avoid unnecessarily breaking other code).  Also, perhaps
+it would make sense to put them all closer in the source file.
+
+--
+Álvaro Herrera                https://www.2ndQuadrant.com/
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-07-22 17:46:26
+Message-ID: <3890.1563817586@sss.pgh.pa.us>
+
+Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> writes:
+> So with this patch we end up with:
+
+> list_union (copies list1, appends list2 element not already in list1)
+> list_concat_unique (appends list2 elements not already in list)
+> list_concat (appends all list2 elements)
+> list_concat_copy (copies list1, appends all list2 elements)
+
+> This seems a little random -- for example we end up with "union" being
+> the same as "concat_copy" except for the copy; and the analogy between
+> those two seems to exactly correspond to that between "concat_unique"
+> and "concat".
+
+Yeah, list_concat_unique is kind of weird here.  Its header comment
+even points out that it's much like list_union:
+
+ * This is almost the same functionality as list_union(), but list1 is
+ * modified in-place rather than being copied. However, callers of this
+ * function may have strict ordering expectations -- i.e. that the relative
+ * order of those list2 elements that are not duplicates is preserved.
+
+I think that last sentence is bogus --- does anybody really think
+people have been careful not to assume anything about the ordering
+of list_union results?
+
+> I would propose to use the name list_union, with flags
+> being "unique" (or "uniquify" if that's a word, or even just "all" which
+> seems obvious to people with a SQL background), and something that
+> suggests "copy_first".
+
+I really dislike using "union" for something that doesn't have the
+same semantics as SQL's UNION (ie guaranteed duplicate elimination);
+so I've never been that happy with "list_union" and "list_difference".
+Propagating that into things that aren't doing any dup-elimination
+at all seems very wrong.
+
+Also, a big -1 for replacing these calls with something with
+extra parameter(s).  That's going to be verbose, and not any
+more readable, and probably slower because the called code
+will have to figure out what to do.
+
+Perhaps there's an argument for doing something to change the behavior
+of list_union and list_difference and friends.  Not sure --- it could
+be a foot-gun for back-patching.  I'm already worried about the risk
+of back-patching code that assumes the new semantics of list_concat.
+(Which might be a good argument for renaming it to something else?
+Just not list_union, please.)
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-08-01 00:16:06
+Message-ID: <31806.1564618566@sss.pgh.pa.us>
+
+I wrote:
+> One idea is that we could do something like
+>     foreach_variant(identifier, list_value)
+>     {
+>        type *v = (type *) lfirst_variant(identifier);
+>        ...
+>     }
+> where the "identifier" isn't actually a variable name but just something
+> we use to construct the ForEachState variable's name.  (The only reason
+> we need it is to avoid confusion in cases with nested foreach's.)
+
+On second thought, there seems no strong reason why you should need
+to fetch the current value of a foreach-ish loop that's not the most
+closely nested one.  So forget the dummy identifier, and consider
+this straw-man proposal:
+
+#define aforeach(list_value) ...
+
+(I'm thinking "anonymous foreach", but bikeshedding welcome.)  This
+is just like the current version of foreach(), except it uses a
+fixed name for the ForEachState variable and doesn't attempt to
+assign to a "cell" variable.
+
+#define aforeach_current() ...
+
+Retrieves the current value of the most-closely-nested aforeach
+loop, based on knowing the fixed name of aforeach's loop variable.
+This replaces "lfirst(lc)", and we'd also need aforeach_current_int()
+and so on for the other variants of lfirst().
+
+So usage would look like, say,
+
+	aforeach(my_list)
+	{
+		type *my_value = (type *) aforeach_current();
+		...
+	}
+
+We'd also want aforeach_delete_current() and aforeach_current_index(),
+to provide functionality equivalent to foreach_delete_current() and
+foreach_current_index().
+
+These names are a bit long, and maybe we should try to make them
+shorter, but more shortness might also mean less clarity.
+
+BTW, I think we could make equivalent macros in the old regime,
+which would be a good thing because then it would be possible to
+back-patch code using this notation.
+
+Thoughts?
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-08-08 21:55:50
+Message-ID: <17220.1565301350@sss.pgh.pa.us>
+
+I wrote:
+> BTW, further on the subject of performance --- I'm aware of at least
+> these topics for follow-on patches:
+
+> * Fix places that are maintaining arrays parallel to Lists for
+> access-speed reasons (at least simple_rte_array, append_rel_array,
+> es_range_table_array).
+
+Attached is a patch that removes simple_rte_array in favor of just
+accessing the query's rtable directly.  I concluded that there was
+not much point in messing with simple_rel_array or append_rel_array,
+because they are not in fact just mirrors of some List.  There's no
+List at all of baserel RelOptInfos, and while we do have a list of
+AppendRelInfos, it's a compact, random-order list not one indexable
+by child relid.
+
+Having done this, though, I'm a bit discouraged about whether to commit
+it.  In light testing, it's not any faster than HEAD and in complex
+queries seems to actually be a bit slower.  I suspect the reason is
+that we've effectively replaced
+	root->simple_rte_array[i]
+with
+	root->parse->rtable->elements[i-1]
+and the two extra levels of indirection are taking their toll.
+
+It'd be possible to get rid of one of those indirections by maintaining a
+copy of root->parse->rtable directly in PlannerInfo; but that throws away
+most of the intellectual appeal of not having two sources of truth to
+maintain, and it won't completely close the performance gap.
+
+Other minor objections include:
+
+* Many RTE accesses now look randomly different from adjacent
+RelOptInfo accesses.
+
+* The inheritance-expansion code is a bit sloppy about how much it will
+expand these arrays, which means it's possible in corner cases for
+length(parse->rtable) to be less than root->simple_rel_array_size-1.
+This resulted in a crash in add_other_rels_to_query, which was assuming
+it could fetch a possibly-null RTE pointer from indexes up to
+simple_rel_array_size-1.  While that wasn't hard to fix, I wonder
+whether any third-party code has similar assumptions.
+
+So on the whole, I'm inclined not to do this.  There are some cosmetic
+bits of this patch that I do want to commit though: I found some
+out-of-date comments, and I realized that it's pretty dumb not to
+just merge setup_append_rel_array into setup_simple_rel_arrays.
+The division of labor there is inconsistent with the fact that
+there's no such division in expand_planner_arrays.
+
+I still have hopes for getting rid of es_range_table_array though,
+and will look at that tomorrow or so.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <david(dot)rowley(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-08-09 00:52:15
+Message-ID: <CAKJS1f8wOXdiSWKemGSdqAn_oJq1hNdx=nfZzD0E9zeRUe=p3w@mail.gmail.com>
+
+On Fri, 9 Aug 2019 at 09:55, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Attached is a patch that removes simple_rte_array in favor of just
+> accessing the query's rtable directly.  I concluded that there was
+> not much point in messing with simple_rel_array or append_rel_array,
+> because they are not in fact just mirrors of some List.  There's no
+> List at all of baserel RelOptInfos, and while we do have a list of
+> AppendRelInfos, it's a compact, random-order list not one indexable
+> by child relid.
+>
+> Having done this, though, I'm a bit discouraged about whether to commit
+> it.  In light testing, it's not any faster than HEAD and in complex
+> queries seems to actually be a bit slower.  I suspect the reason is
+> that we've effectively replaced
+>         root->simple_rte_array[i]
+> with
+>         root->parse->rtable->elements[i-1]
+> and the two extra levels of indirection are taking their toll.
+
+If there are no performance gains from this then -1 from me.  We're
+all pretty used to it the way it is
+
+> I realized that it's pretty dumb not to
+> just merge setup_append_rel_array into setup_simple_rel_arrays.
+> The division of labor there is inconsistent with the fact that
+> there's no such division in expand_planner_arrays.
+
+ha, yeah I'd vote for merging those. It was coded that way originally
+until someone objected! :)
+
+> I still have hopes for getting rid of es_range_table_array though,
+> and will look at that tomorrow or so.
+
+Yes, please. I've measured that to be quite an overhead with large
+partitioning setups. However, that was with some additional code which
+didn't lock partitions until it was ... well .... too late... as it
+turned out. But it seems pretty good to remove code that could be a
+future bottleneck if we ever manage to do something else with the
+locking of all partitions during UPDATE/DELETE.
+
+--
+ David Rowley                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-08-09 21:03:12
+Message-ID: <14960.1565384592@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> On Fri, 9 Aug 2019 at 09:55, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> I still have hopes for getting rid of es_range_table_array though,
+>> and will look at that tomorrow or so.
+
+> Yes, please. I've measured that to be quite an overhead with large
+> partitioning setups. However, that was with some additional code which
+> didn't lock partitions until it was ... well .... too late... as it
+> turned out. But it seems pretty good to remove code that could be a
+> future bottleneck if we ever manage to do something else with the
+> locking of all partitions during UPDATE/DELETE.
+
+I poked at this, and attached is a patch, but again I'm not seeing
+that there's any real performance-based argument for it.  So far
+as I can tell, if we've got a lot of RTEs in an executable plan,
+the bulk of the startup time is going into lock (re) acquisition in
+AcquirePlannerLocks, and/or permissions scanning in ExecCheckRTPerms;
+both of those have to do work for every RTE including ones that
+run-time pruning drops later on.  ExecInitRangeTable just isn't on
+the radar.
+
+If we wanted to try to improve things further, it seems like we'd
+have to find a way to not lock unreferenced partitions at all,
+as you suggest above.  But combining that with run-time pruning seems
+like it'd be pretty horrid from a system structural standpoint: if we
+acquire locks only during execution, what happens if we find we must
+invalidate the query plan?
+
+Anyway, the attached might be worth committing just on cleanliness
+grounds, to avoid two-sources-of-truth issues in the executor.
+But it seems like there's no additional performance win here
+after all ... unless you've got a test case that shows differently?
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-08-09 22:35:20
+Message-ID: <20190809223520.GA28783@alvherre.pgsql>
+
+On 2019-Aug-09, Tom Lane wrote:
+
+> I poked at this, and attached is a patch, but again I'm not seeing
+> that there's any real performance-based argument for it.  So far
+> as I can tell, if we've got a lot of RTEs in an executable plan,
+> the bulk of the startup time is going into lock (re) acquisition in
+> AcquirePlannerLocks, and/or permissions scanning in ExecCheckRTPerms;
+> both of those have to do work for every RTE including ones that
+> run-time pruning drops later on.  ExecInitRangeTable just isn't on
+> the radar.
+
+I'm confused.  I thought that the point of doing this wasn't that we
+wanted to improve performance, but rather that we're now able to remove
+the array without *losing* performance.  I mean, those arrays were there
+to improve performance for code that wanted fast access to specific list
+items, but now we have fast access to the list items without it.  So a
+measurement that finds no performance difference is good news, and we
+can get rid of the now-pointless optimization ...
+
+--
+Álvaro Herrera                https://www.2ndQuadrant.com/
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-08-12 15:25:37
+Message-ID: <5272.1565623537@sss.pgh.pa.us>
+
+David Rowley <david(dot)rowley(at)2ndquadrant(dot)com> writes:
+> On Fri, 9 Aug 2019 at 04:24, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> Has anyone got further thoughts about naming around list_concat
+>> and friends?
+>> If not, I'm inclined to go ahead with the concat-improvement patch as
+>> proposed in [1], modulo the one improvement David spotted.
+>> [1] https://www.postgresql.org/message-id/6704.1563739305@sss.pgh.pa.us
+
+> I'm okay with the patch once that one improvement is done.
+
+Pushed with that fix.
+
+> I think if we want to think about freeing the 2nd input List then we
+> can do that in another commit. Removing the redundant list_copy()
+> calls seems quite separate from that.
+
+The reason I was holding off is that this patch obscures the distinction
+between places that needed to preserve the second input (which were
+doing list_copy on it) and those that didn't (and weren't).  If somebody
+wants to rethink the free-second-input business they'll now have to do
+a bit of software archaeology to determine which calls to change.  But
+I don't think we're going to bother.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: converting Lists into arrays
+Date: 2019-08-12 16:07:10
+Message-ID: <31590.1565626030@sss.pgh.pa.us>
+
+Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> writes:
+> On 2019-Aug-09, Tom Lane wrote:
+>> I poked at this, and attached is a patch, but again I'm not seeing
+>> that there's any real performance-based argument for it.
+
+> I'm confused.  I thought that the point of doing this wasn't that we
+> wanted to improve performance, but rather that we're now able to remove
+> the array without *losing* performance.  I mean, those arrays were there
+> to improve performance for code that wanted fast access to specific list
+> items, but now we have fast access to the list items without it.  So a
+> measurement that finds no performance difference is good news, and we
+> can get rid of the now-pointless optimization ...
+
+Yeah, fair enough, so pushed.
+
+In principle, this change adds an extra indirection in exec_rt_fetch,
+so I went looking to see if there were any such calls in arguably
+performance-critical paths.  Unsurprisingly, most calls are in executor
+initialization, and they tend to be adjacent to table_open() or other
+expensive operations, so it's pretty hard to claim that there could
+be any measurable hit.  However, I did notice that trigger.c uses
+ExecUpdateLockMode() and GetAllUpdatedColumns() in ExecBRUpdateTriggers
+which executes per-row, and so might be worth trying to optimize.
+exec_rt_fetch itself is not the main cost in either of those, but I wonder
+why we are doing those calculations over again for each row in the first
+place.  I'm not excited enough about the issue to do anything right now,
+but the next time somebody whines about trigger-firing overhead, there
+might be an easy win available there.
+
+			regards, tom lane

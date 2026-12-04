@@ -1,0 +1,3309 @@
+---
+title: 'PostgreSQL GROUP BY Ordering: Selectivity, Indexes, and Planner Trade-offs'
+topic: Database systems
+author: 14 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/7c79e6a5-8597-74e8-0671-1c39d124c9d6@sigaev.ru/
+---
+From: Teodor Sigaev <teodor(at)sigaev(dot)ru>
+Subject: POC: GROUP BY optimization
+Date: 2018-05-29 23:07:50
+Message-ID: <7c79e6a5-8597-74e8-0671-1c39d124c9d6@sigaev.ru>
+
+Hi!
+
+As far as I known, columns in GROUP BY could be reordered without loss of
+correctness. But reorder could give a benefits in performance. Suggested patch
+implements that in several ways:
+
+1) Reorder GROUP BY columns by number of unique values in descent order. Simple
+example shows a performance difference by two times (see
+opt_group_by_demostrator.sql, on my notebook first two queries demonstrate
+that). The idea is: if first column is unique then sort comparator will never
+compute difference of following columns.
+
+2) Reorder GROUP BY columns to match existing pathkeys which are result of index
+scan or ORDER BY clause. It prevents to add sort node - suppose, it's a clear win.
+
+3) Patch makes suggestion to use index by GROUP BY clause, but unlike to ORDER
+BY or merge join case it doesn't pay attention to actual order of columns
+because of 2)
+
+Patch doesn't change any cost estimation computation, although 1) could take an
+advantage of it.
+
+Some issues/problems/notices:
+
+1) I didn't play around GROUPING SETS at all. As I can see, current coding
+prevents any optimization around it and, suppose, it should be addressed  to
+another patch
+
+2) I'm not completely satisfied with counting of number of groups per column, it
+looks ugly without refactoring estimate_num_groups(). At least, now it could be
+called multiple times for each column. May be, this number should be added to
+PathKey structure?
+
+3) EquivalenceClass->ec_sortref. If planner faced with column first time in
+WHERE clause it doesn't fill target reference field because it is unknown yet.
+Patch looks for accordance of PathKey (group_pathkeys) and SortGroupClause
+(groupClause) and fails in this case. So, get_eclass_for_sort_expr() now updates
+ec_sortref field if it's not initialized yet.
+
+4) Algorithms to reorder columns is proportional to N^2 where N is number of
+columns, but I hope it isn't a problem because number of GROUP BY columns isn't
+very big usually.
+
+--
+Teodor Sigaev                                   E-mail: teodor(at)sigaev(dot)ru
+                                                    WWW: http://www.sigaev.ru/
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-03 21:00:22
+Message-ID: <6d1e0cdb-dde3-f62a-43e2-e90bbd9b0f42@2ndquadrant.com>
+
+Hi Teodor,
+
+Thanks for the patch. This (missing) optimization popped-up repeatedly
+recently, and I was planning to look into it for PG12. So now I don't
+have to, because you've done all the hard work ;-)
+
+I've have done only very basic review so far, but ISTM the general
+approach of considering additional indexes in create_index_paths is
+correct. That being said, I do have a couple of comments:
+
+1) add_path() ensures that we only keep the one cheapest path sorted
+path for each pathkeys. This patch somewhat defeats that because it
+considers additional pathkeys (essentially any permutation of group
+keys) as interesting. So we may end up with more paths in the list.
+
+I wonder if we should make the add_path() logic smarter to recognize
+when two paths have different pathkeys but were generated to match the
+same grouping, to reduce the number of paths added by this optimization.
+Currently we do that for each pathkeys list independently, but we're
+considering many more pathkeys orderings ...
+
+That being said, maybe this concern is moot - to generate large number
+of new paths, there would have to be a lot of indexes matching the group
+by clause (as a prefix), and the group by clause would need to be fairly
+large (to have many permutations). That seems like a fairly rare case. I
+do know a couple of people who do create large numbers of indexes on
+tables, but those are usually single-column indexes.
+
+2) sort reordering based on ndistinct estimates
+
+This part of the patch (reordering the columns in an explicit sort node)
+seems to be largely independent of the "consider other indexes" part. So
+I do suggest separating those two, and discussing them independently.
+
+But thinking about this optimization, I'm worried it relies on a couple
+of important assumptions. For now those decisions could have be made by
+the person writing the SQL query, but this optimization makes that
+impossible. So we really need to get this right.
+
+For example, it seems to disregard that different data types have
+different comparison costs. For example comparing bytea will be far more
+expensive compared to int4, so it may be much more efficient to compare
+int4 columns first, even if there are far fewer distinct values in them.
+
+This costing is probably related to abbreviated keys too, which is a
+huge improvement for text and other varlena-based types.
+
+Also, simply sorting the columns by their ndistinct estimate is somewhat
+naive, because it assumes the columns are independent. Imagine for
+example a table with three columns:
+
+    CREATE TABLE t (a INT, b INT, c INT);
+
+    INSERT INTO t SELECT mod(i,100), mod(i,100)/2, 49*random()
+      FROM generate_series(1,1000000) s(i);
+
+Clearly, "a" has the most distinct values (100), while both "b" and "c"
+have 50 distinct values. But "b" does not actually split any of the "a"
+groups, while "c" does:
+
+     select count(*) from (select 1 from t group by a,b) foo;
+      count
+     -------
+        100
+     (1 row)
+
+     select count(*) from (select 1 from t group by a,c) foo;
+      count
+     -------
+       5000
+     (1 row)
+
+So clearly, when evaluating GROUP BY a,b,c it'd be more efficient to use
+"(a,c,b)" than "(a,b,c)" but there is no way to decide this merely using
+per-column ndistinct values. Luckily, we now have ndistinct multi-column
+coefficients which could be used to decide this I believe (but I haven't
+tried).
+
+The real issue however is that this decision can't be made entirely
+locally. Consider for example this:
+
+     explain select a,b,c, count(*) from t group by a,b,c order by c,b,a;
+                                       QUERY PLAN
+
+------------------------------------------------------------------------------
+      Sort  (cost=156010.16..156260.16 rows=100000 width=20)
+        Sort Key: c, b, a
+        ->  GroupAggregate  (cost=132154.34..145654.34 rows=100000 width=20)
+              Group Key: a, c, b
+              ->  Sort  (cost=132154.34..134654.34 rows=1000000 width=12)
+                    Sort Key: a, c, b
+                    ->  Seq Scan on t  (cost=0.00..15406.00 rows=1000000
+width=12)
+     (7 rows)
+
+while without the patch, this would happen:
+
+     explain select a,b,c, count(*) from t group by a,b,c order by c,b,a;
+                                    QUERY PLAN
+
+------------------------------------------------------------------------
+      GroupAggregate  (cost=132154.34..145654.34 rows=100000 width=20)
+        Group Key: c, b, a
+        ->  Sort  (cost=132154.34..134654.34 rows=1000000 width=12)
+              Sort Key: c, b, a
+              ->  Seq Scan on t  (cost=0.00..15406.00 rows=1000000 width=12)
+     (5 rows)
+
+Which is clearly cheaper (at least according to the optimizer) than
+doing two separate sorts. So the optimization actually does the wrong
+thing here, and it needs to somehow consider the other ordering
+requirements (in this case ORDER BY) - either by generating multiple
+paths with different orderings or some heuristics.
+
+I'm also wondering how freely we can change the group by result
+ordering. Assume you disable hash aggregate and parallel query -
+currently we are guaranteed to use group aggregate that produces exactly
+the ordering as specified in GROUP BY, but this patch removes that
+"guarantee" and we can produce arbitrary permutation of the ordering.
+But as I argued in other threads, such implicit guarantees are really
+fragile, can silently break for arbitrary reasons (say, parallel query
+will do just that) and can be easily fixed by adding a proper ORDER BY.
+So I don't think this is an issue.
+
+The other random thought is how will/could this interact with the
+incremental sorts patch. I know Alexander wanted to significantly limit
+where we actually consider the incremental sort, but I'm not sure if
+this was one of those places or not (is sure looks like a place where we
+would greatly benefit from it).
+
+So to summarize this initial review - I do suggest splitting the patch
+into two parts. One that does the index magic, and one for this
+reordering optimization. The first part (additional indexes) seems quite
+fairly safe, likely to get committable soon. The other part (ndistinct
+reordering) IMHO requires more thought regarding costing and interaction
+with other query parts.
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Claudio Freire <klaussfreire(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-06 21:22:27
+Message-ID: <CAGTBQpbW+8jc8VRE39-3=cWSr8aGRRFds=s2BNQoh4ddO2X7UQ@mail.gmail.com>
+
+On Wed, Jun 6, 2018 at 5:43 PM Tomas Vondra
+<tomas(dot)vondra(at)2ndquadrant(dot)com> wrote:
+>
+> >>>> For example, it seems to disregard that different data types have
+> >>>> different comparison costs. For example comparing bytea will be far
+> >>>> more expensive compared to int4, so it may be much more efficient to
+> >>>> compare int4 columns first, even if there are far fewer distinct
+> >>>> values in them.
+> >>> as I can see cost_sort() doesn't pay attention to this details. And
+> >>> it should be a separated patch to improve that.
+> >>>
+> >>
+> >> But sort also does not reorder columns.
+> > Yes. But estimation of cost of comparing function/number of unique
+> > values in column could be not very accurate and so planner could make
+> > a wrong choice.
+
+...
+>
+> >> Imagine you have a custom data type that is expensive for comparisons.
+> >> You know that, so you place it at the end of GROUP BY clauses, to
+> >> reduce the number of comparisons on that field. And then we come along
+> >> and just reorder the columns, placing it first, because it happens to
+> >> have a high ndistinct statistic. And there's no way to get the
+> >> original behavior :-(
+> > Hm. that it could be, but I don't know how to improve here.  Current
+> > cost_sort() will return the same cost for any columns order.
+> >
+> > Okay, here we know an estimation of nrow, we could somehow find a
+> > comparing function oid and find a its procost field. And then? we also
+> > need to know width of tuple here and mostly repeat the cost_sort.
+> >
+> > Another option is an introducing enable_groupby_reorder GUC variable
+> > although personally I don't like an idea to add new GUC variable.
+> >
+>
+> I don't like the idea of yet another GUC either, as it's rather blunt
+> instrument. Which is why I'm suggesting to split the patch into two
+> parts. Then we can apply the index stuff (which seems relatively
+> straightforward) and keep working on this second part.
+>
+> FWIW I think it would be useful to have "development GUC" that would
+> allow us to enable/disable these options during development, because
+> that makes experiments much easier. But then remove them before commit.
+
+Correct me if I'm wrong, but doesn't this patch concern itself with
+precisely sort performance?
+
+As such, estimating sort performance correctly in the various plan
+variants being considered seems to be a very central aspect of it.
+
+This means it's pretty much time to consider the effect of operator
+cost *and* distinct values in the cost computation.
+
+Assuming cost_sort does its thing, it's just a matter of building the
+desired variants and picking the one with the smallest cost_sort. One
+can use heuristics to build a subset of all possible column orderings
+with a guiding principle that tries to maximize the likelihook of
+finding a better order than the one in the query (like sorting by
+ndistinct), but I'd suggest:
+
+- Always considering the sort order verbatim as given in the SQL (ie:
+what the user requests)
+- Relying on cost_sort to distinguish among them, and pick a winner, and
+- When in doubt (if cost_sort doesn't produce a clear winner), use the
+order given by the user
+
+Comparison cost can be approximated probabilistically as:
+
+cost_comp = sum(cost_op_n * (1.0 / ndistinct(col_1_to_n)))
+
+Where cost_op_n is the cost of the comparison function for column N,
+and ndistinct(col_1_to_n) is an estimation of the number of distinct
+values for columns prior to N in the sort order.
+
+You can approximate ndistinct as the product of ndistinct of previous
+columns, or use extended statistics when available.
+
+I think that should give a good enough approximation of
+ndistinct-enriched sort costs that considers operator cost
+appropriately. That operator cost is basically an average and can be
+used as a constant, so it's just a matter of passing the right
+comparison_cost to cost_sort.
+
+Even if ndistinct estimates are off, the fact that operator cost is
+involved should be a good enough tool for the user should the planner
+pick the wrong path - it's only a matter of boosting operator cost to
+let the planner know that sorting that way is expensive.
+
+Priorization of the user-provided order can be as simple as giving
+that comparison_cost a small handicap.
+<!-- horizontal-rule -->
+
+From: Claudio Freire <klaussfreire(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-06 22:18:25
+Message-ID: <CAGTBQpbXALd=xqSpqe6+KTy4iCKUNx+2Jv3FSi427b3yAyztRg@mail.gmail.com>
+
+On Wed, Jun 6, 2018 at 6:57 PM Tomas Vondra
+<tomas(dot)vondra(at)2ndquadrant(dot)com> wrote:
+>
+> On 06/06/2018 11:22 PM, Claudio Freire wrote:
+> > On Wed, Jun 6, 2018 at 5:43 PM Tomas Vondra
+> > As such, estimating sort performance correctly in the various plan
+> > variants being considered seems to be a very central aspect of it.
+> >
+> > This means it's pretty much time to consider the effect of operator
+> > cost *and* distinct values in the cost computation.
+> >
+>
+> Yes, until now that was not really needed because the optimizer does not
+> consider reordering of the pathkeys - it simply grabs either GROUP BY or
+> ORDER BY pathkeys and runs with that.
+>
+> So the costing was fairly trivial, we simply do something like
+>
+>     comparison_cost = 2.0 * cpu_operator_cost;
+>
+>     sort_cost = comparison_cost * tuples * LOG2(tuples);
+>
+> which essentially ignores that there might be multiple columns, or that
+> the columns may have sort operator with different costs.
+>
+> The question is how reliable the heuristics can be. The current patch
+> uses just plain ndistinct, but that seems rather unreliable but I don't
+> have a clear idea how to improve that - we may have MCV for the columns
+> and perhaps some extended statistics, but I'm not sure how far we can
+> run with that.
+>
+> Essentially what we need to estimate the number of comparisons for each
+> column, to compute better comparison_cost.
+
+This could be approached by adjusting statistics by any relevant
+restrictions applicable to the columns being grouped, as is done for
+selectivity estimations.
+
+I'm not sure how far that would get us, though. It would be rather
+easy to lose sight of those restrictions if there are complex
+operations involved.
+
+> > Assuming cost_sort does its thing, it's just a matter of building the
+> > desired variants and picking the one with the smallest cost_sort. One
+> > can use heuristics to build a subset of all possible column orderings
+> > with a guiding principle that tries to maximize the likelihook of
+> > finding a better order than the one in the query (like sorting by
+> > ndistinct), but I'd suggest:
+> >
+> > - Always considering the sort order verbatim as given in the SQL (ie:
+> > what the user requests)
+> > - Relying on cost_sort to distinguish among them, and pick a winner, and
+> > - When in doubt (if cost_sort doesn't produce a clear winner), use the
+> > order given by the user
+> >
+>
+> I don't see why not to generate all possible orderings (keeping only the
+> cheapest path for each pathkey variant) and let the optimizer to sort it
+> out.
+
+I'm assuming costing the full N! possible orderings would be
+prohibitively expensive.
+
+> If the user specified an explicit ORDER BY, we'll slap an extra
+> Sort by at the end, increasing the cost.
+
+I think you misunderstood me. I'm saying the exact opposite.
+
+When I mention handicap, I mean to give the explicitly requested group
+by order a *reduced* cost, to give it an advantage over the
+heuristics.
+
+This is to try to attack the problem you mentioned where users already
+accounting for operator costs in their queries would get overridden by
+the planner, perhaps in detriment of overall execution time.
+
+In essence:
+
+- If the user requested that order, we assume it "somewhat
+subjectively better" (by giving it a slightly reduced cost).
+- If there is an explicit order by clause that differs from a
+considered path, the required sort node will already penalize it
+appropriately, nothing needs to be done in relation to sort costs.
+- All other things being equal, cost_sort will make the decision. If a
+plan beats the user-provided order in spite of the handicap, it will
+be used. So it's still optimizing clear cases.
+
+>
+> > Comparison cost can be approximated probabilistically as:
+> >
+> > cost_comp = sum(cost_op_n * (1.0 / ndistinct(col_1_to_n)))
+> >
+> > Where cost_op_n is the cost of the comparison function for column N,
+> > and ndistinct(col_1_to_n) is an estimation of the number of distinct
+> > values for columns prior to N in the sort order.
+> >
+> > You can approximate ndistinct as the product of ndistinct of previous
+> > columns, or use extended statistics when available.
+> >
+>
+> Sure. The trouble is this also assumes uniform distribution, which is
+> not always the case.
+
+Well, (1.0 / ndistinct) = p(left == right).
+
+If you can compute a better p(left == right) with an MCV, you can get
+a better estimate. If you have an MCV. But that'd be a bit expensive,
+and I'm not sure it's all that relevant.
+
+To what degree does improving this produce better plans? As long as
+average expected cost is relatively well estimated (as in, one sort
+order relative to another sort order), it won't affect the decision.
+
+But if needed, the MCV can be used for this.
+
+So, in essence, you need to account for:
+
+- restrictions on that column that constrain the domain
+- distribution skew (MCV, nulls)
+- ndistinct
+
+To compute p(left == right).
+
+Maybe something as simple as the following?
+
+p_special = sum(mcv_i * mcv_i) + null_frac * null_frac
+p_other = (1 - p_special) * (1 - p_special) / ndistinct(restr)
+
+> > I think that should give a good enough approximation of
+> > ndistinct-enriched sort costs that considers operator cost
+> > appropriately. That operator cost is basically an average and can be
+> > used as a constant, so it's just a matter of passing the right
+> > comparison_cost to cost_sort.
+> >
+> > Even if ndistinct estimates are off, the fact that operator cost is
+> > involved should be a good enough tool for the user should the
+> > planner pick the wrong path - it's only a matter of boosting operator
+> > cost to let the planner know that sorting that way is expensive.
+> >
+>
+> There are far to many "should" in these two paragraphs.
+
+Aren't all planner decisions riddled with "should"s?
+
+Anyway, my point is that, since the user can control operator cost,
+and operator cost is involved in the computation, and the ordering
+given by the user is explicitly tested for and given a slight
+advantage, it should (will?) be easy for the user to overcome any poor
+planner decisions by giving the planner the relevant information.
+
+> > Priorization of the user-provided order can be as simple as giving
+> > that comparison_cost a small handicap.
+>
+> I see no point in doing that, and I don't recall a single place in the
+> planner where we do that. If the user specified ORDER BY, we'll slap an
+> explicit Sort on top when needed (which acts as the handicap, but in a
+> clear way). Otherwise we don't do such things - it'd be just plain
+> confusing (consider "ORDER BY a,b" vs. "ORDER BY b,c" with same data
+> types, ndistinct etc. but unexpectedly different costs). Also, what
+> would be a good value for the handicap?
+
+As I said, I'm not talking about explicit order by, but about the case
+where the user knows which group by order is the most efficient
+somehow.
+
+I'm proposing the planner shouldn't override the user without clear
+evidence that the other plan is actually better, above the noise
+better. That's what I mean by handicap.
+<!-- horizontal-rule -->
+
+From: Claudio Freire <klaussfreire(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-06 22:22:48
+Message-ID: <CAGTBQpZQyZrj7mfcNdcSSJ64pZ8UtfhOn89MswJUM4fcW4bS5Q@mail.gmail.com>
+
+On Wed, Jun 6, 2018 at 7:18 PM Claudio Freire <klaussfreire(at)gmail(dot)com> wrote:
+> > > Comparison cost can be approximated probabilistically as:
+> > >
+> > > cost_comp = sum(cost_op_n * (1.0 / ndistinct(col_1_to_n)))
+> > >
+> > > Where cost_op_n is the cost of the comparison function for column N,
+> > > and ndistinct(col_1_to_n) is an estimation of the number of distinct
+> > > values for columns prior to N in the sort order.
+> > >
+> > > You can approximate ndistinct as the product of ndistinct of previous
+> > > columns, or use extended statistics when available.
+> > >
+> >
+> > Sure. The trouble is this also assumes uniform distribution, which is
+> > not always the case.
+>
+> Well, (1.0 / ndistinct) = p(left == right).
+>
+> If you can compute a better p(left == right) with an MCV, you can get
+> a better estimate. If you have an MCV. But that'd be a bit expensive,
+> and I'm not sure it's all that relevant.
+>
+> To what degree does improving this produce better plans? As long as
+> average expected cost is relatively well estimated (as in, one sort
+> order relative to another sort order), it won't affect the decision.
+>
+> But if needed, the MCV can be used for this.
+>
+> So, in essence, you need to account for:
+>
+> - restrictions on that column that constrain the domain
+> - distribution skew (MCV, nulls)
+> - ndistinct
+>
+> To compute p(left == right).
+>
+> Maybe something as simple as the following?
+>
+> p_special = sum(mcv_i * mcv_i) + null_frac * null_frac
+> p_other = (1 - p_special) * (1 - p_special) / ndistinct(restr)
+
+Well, that came out with a slew of math errors, but the idea is clear:
+compute p(left == right) given the available statistics and
+constrained by any applicable restrictions.
+<!-- horizontal-rule -->
+
+From: Teodor Sigaev <teodor(at)sigaev(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-07 16:22:13
+Message-ID: <a02225c6-96d3-2e85-9907-9459105d1244@sigaev.ru>
+
+>> Yes. But again, this description is a bit short. First it works after
+>> first patch and might get some preordered leading pathkeys. Second, it
+>> tries to match ORDER BY clause order if there is no preordered leading
+>> pathkeys from first patch (it was introduced in v7). And third, if there
+>> is a tail of unmatched pathkeys on previous stages then it will reorder
+>> that tail.
+>>
+>
+> OK, I haven't looked at v7 yet, but if I understand correctly it tries
+> to maintain the ordering as much as possible? Does that actually help? I
+> mean, the incremental sort patch allows the sorting to happen by pieces,
+> but here we still need to sort all the data, right?
+>
+> Can you give an example demonstrating the benefit?
+
+See tst.sql. queries are marked with opt (optimization is on) and noopt.
+
+Query 1: select count(*) from btg group by v, r;
+Query 2: select count(*) from btg group by n, v, r order by n;
+
+For both queries it's possible to reorder v and r column, n column has the
+single distinct value.
+
+On my laptop:
+Query 1opt vs 1noopt: 3177.500 ms vs 6604.493 ms
+       2opt vs 2noopt: 5800.307 ms vs 7486.967 ms
+
+So, what we see:
+1) for query 1 optimization gives 2 times better performance, for query 2 only
+30%. if column 'n' will be unique then time for query 1 and 2 should be the
+same. We could add check for preordered pathkeys in
+get_cheapest_group_keys_order() and if estimate_num_groups(reordered pathkeys)
+is close to 1 then we could do not reordering of tail of pathkeys.
+
+2) Planing cost is the same for all queries. So, cost_sort() doesn't take into
+account even number of columns.
+
+> FWIW I think it would be useful to have "development GUC" that would
+> allow us to enable/disable these options during development, because
+> that makes experiments much easier. But then remove them before commit.
+Added, v9, debug_enable_group_by_match_order_by and
+debug_enable_cheapest_group_by. I also checked compatibility with incremental
+sort patch, and all works except small merge conflict which could be resolved
+right before committing.
+
+Next, I had a look on cost_incremental_sort() provided by incremental sort patch
+and, it's a pity, it doesn't solve our problem with the impact of the cost of
+per-column comparison function and number of its calls.
+
+--
+Teodor Sigaev                                   E-mail: teodor(at)sigaev(dot)ru
+                                                    WWW: http://www.sigaev.ru/
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-09 23:18:17
+Message-ID: <523d1f60-c60c-5c8c-8cc5-c6c078970da6@2ndquadrant.com>
+
+On 06/09/2018 08:09 PM, Tomas Vondra wrote:
+>
+> /snip/
+>
+> 4) when adding Sort for grouping, try producing the right output order
+>    (if the ORDER BY was specified)
+>
+
+BTW I've just realized we already do something similar in master. If you
+run a query like this:
+
+  SELECT a, b, count(*) FROM t GROUP BY b, a ORDER BY a;
+
+we will actually plan it like this:
+
+          QUERY PLAN
+  ---------------------------
+   GroupAggregate
+     Group Key: a, b
+     ->  Sort
+           Sort Key: a, b
+           ->  Seq Scan on t
+  (5 rows)
+
+I.e. we already do reorder the group clauses to match ORDER BY, to only
+require a single sort. This happens in preprocess_groupclause(), which
+also explains the reasoning behind that.
+
+I wonder if some of the new code reordering group pathkeys could/should
+be moved here (not sure, maybe it's too early for those decisions). In
+any case, it might be appropriate to update some of the comments before
+preprocess_groupclause() which claim we don't do certain things added by
+the proposed patches.
+
+This probably also somewhat refutes my claim that the order of grouping
+keys is currently fully determined by users (and so they may pick the
+most efficient order), while the reorder-by-ndistinct patch would make
+that impossible. Apparently when there's ORDER BY, we already mess with
+the order of group clauses - there are ways to get around it (subquery
+with OFFSET 0) but it's much less clear.
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Teodor Sigaev <teodor(at)sigaev(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-13 16:41:20
+Message-ID: <ac5b779b-f4b6-41c7-a822-a534545552d0@sigaev.ru>
+
+> I see v9 is now calling estimate_num_groups(), so it already benefits
+> from extended statistics. Nice! I think the algorithm is more or less
+> the greedy option I proposed in one of the earlier messages - I don't
+> know if it's sufficient or not, but the only other idea I have is
+> essentially an exhaustive search through all possible permutations.
+
+All possible permutation could be slow with extremely large group by clause, so
+we will need some some stop limit - like join_collapse_limit. I don't like this
+idea.
+
+> So that's a nice improvement, although I think we should also consider
+> non-uniform distributions (using the per-column MCV lists).
+Could you clarify how to do that?
+
+>
+>> 2) Planing cost is the same for all queries. So, cost_sort() doesn't
+>> take into account even number of columns.
+>>
+>
+> Yeah. As I wrote before, I think we'll need to come up with a model for
+> comparison_cost depending on the column order, which should make costs
+> for those paths different.
+Yeah. But I still think it should be separated patch which will improve cost
+estimation and plan choosing in other optimizer part too.
+
+> OK. I think we should also have a debug GUC for the first patch (i.e.
+> one that would allow reordering group_pathkeys to match the input path).
+Added to 0002-opt_group_by_index_and_order-v10.patch .
+debug_group_by_reorder_by_pathkeys.
+
+> Regarding the two GUCs introduced in v9, I'm not sure I 100% understand
+> what they are doing. Let me try explaining what I think they do:
+>
+> 1) debug_cheapest_group_by - Reorder GROUP BY clauses to using ndistinct
+> stats for columns, placing columns with more distinct values first (so
+> that we don't need to compare the following columns as often).
+yes
+
+>
+> 2) debug_group_by_match_order_by - Try to reorder the GROUP BY clauses
+> to match the ORDER BY, so that the group aggregate produces results in
+> the desired output (and we don't need an explicit Sort).
+yes
+
+> FWIW I doubt about the debug_group_by_match_order_by optimization. The
+> trouble is that it's only based on comparing the pathkeys lists, and
+> entirely ignores that the two result sets may operate on very different
+> numbers of rows.
+>
+> Consider for example "SELECT * FROM t GROUP BY a,b,c,d ORDER BY c,d"
+> where table "t" has 1B rows, but there are only ~10k rows in the result
+> (which is fairly common in fact tables in star-schema DBs). IIUC the
+> optimization will ensure "c,d" is placed first in the GROUP BY, and then
+> we reorder "a,b" using ndistinct. But this may be much less efficient
+> than simply reordering (a,b,c,d) per ndistinct and then adding explicit
+> Sort on top of that (because on 10k rows that's going to be cheap).
+>
+As you pointed in next email, this optimization is already implemented in
+preprocess_groupclause(). And correct resolving of this issue could be done only
+after implementing of correct cost_sort() - which will pay attention to
+comparison cost, number of distinct value in columns and how often it's needed
+to compare second and next columns.
+
+>
+> The other "issue" I have with get_cheapest_group_keys_order() is how it
+> interacts with group_keys_reorder_by_pathkeys(). I mean, we first call
+>
+>    n_preordered = group_keys_reorder_by_pathkeys(path->pathkeys, ...);
+>
+> so the reordering tries to maintain ordering of the input path. Then if
+> (n_preordered == 0) we do this:
+>
+>    group_keys_reorder_by_pathkeys(root->sort_pathkeys, ...);
+>
+> Doesn't that mean that if we happen to have input path with partially
+> matching ordering (so still requiring explicit Sort before grouping) we
+> may end up ignoring the ORDER BY entirely? Instead of using Sort that
+> would match the ORDER BY? I might have misunderstood this, though.
+Hm. I believe ordering of input of GROUP clause is always more expensive - just
+because output of GROUP BY clause should have less number of rows than  its
+input, what means more cheap ordering. So here it uses ORDER BY only if we don't
+have a group pathkey(s) matched by path pathkeys.
+
+>
+> I'm not sure why the first group_keys_reorder_by_pathkeys() call does
+> not simply return 0 when the input path ordering is not sufficient for
+> the grouping? Is there some reasoning behind that (e.g. that sorting
+> partially sorted is faster)?
+Hm, what do you mean - sufficient? group_keys_reorder_by_pathkeys() always tries
+to order GROUP BY columns by preexisting pathkeys. But of course, incremental
+sort will add more benefits here. I'd like to hope that incremental sort patch
+is close to commit.
+
+>
+> Overall I think this patch introduces four different optimizations that
+> are indeed very interesting:
+>
+> 1) consider additional sorted paths for grouping
+Agree
+>
+> 2) reorder GROUP BY clauses per ndistinct to minimize comparisons
+Agree (with a help of estimate_num_groups() and patch tries to maximize a number
+of groups on each step)
+
+> 3) when adding Sort for grouping, maintain partial input ordering
+Agree - and incremental sort patch will helpful here.
+
+> 4) when adding Sort for grouping, try producing the right output order
+>     (if the ORDER BY was specified)
+Yes.
+
+>
+> But at this point it's kinda mashed together in ad-hoc manner, using
+> very simple heuristics / assumptions. We'll need to figure out how to
+> combine those optimizations.
+The used heuristics here:
+1) if there is a some order  - let's used it
+2) if there is a required order - let's match that order to prevent extra sort node.
+
+Incremental sort patch will improve cases where there is partial match of order.
+
+>
+> BTW I get compiler warnings that n_preordered_groups may be used
+> uninitialized in add_paths_to_grouping_rel, because it's only set in an
+> if/else branch, and then used further down.
+Fixed, but I believe that compiler is not smart enough here.
+
+--
+Teodor Sigaev                                   E-mail: teodor(at)sigaev(dot)ru
+                                                    WWW: http://www.sigaev.ru/
+<!-- horizontal-rule -->
+
+From: Teodor Sigaev <teodor(at)sigaev(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-28 16:52:03
+Message-ID: <c324d0be-16df-5c98-3b54-9c564596ab53@sigaev.ru>
+
+> I'm afraid that's a misunderstanding - my objections did not really go
+> away. I'm just saying my claim that we're not messing with order of
+> grouping keys is not entirely accurate, because we do that in one
+> particular case.
+>
+> I still think we need to be careful when introducing new optimizations
+> in this area - reordering the grouping keys by ndistinct, ORDER BY or
+> whatever. In particular I don't think we should commit these patches
+> that may quite easily cause regressions, and then hope some hypothetical
+> future patch fixes the costing. Those objections still stand.
+
+Pls, have a look at https://commitfest.postgresql.org/18/1706/
+I tried to attack the cost_sort() issues and hope on that basis we can solve
+problems with 0002 patch and improve incremental sort patch.
+
+--
+Teodor Sigaev                                   E-mail: teodor(at)sigaev(dot)ru
+                                                    WWW: http://www.sigaev.ru/
+<!-- horizontal-rule -->
+
+From: Teodor Sigaev <teodor(at)sigaev(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-29 14:51:56
+Message-ID: <3bbdd1ee-544d-a549-b0c2-30485d9f6a16@sigaev.ru>
+
+>> I tried to attack the cost_sort() issues and hope on that basis we can solve
+>> problems with 0002 patch and improve incremental sort patch.
+>>
+>
+> OK, will do. Thanks for working on this!
+
+I hope, now we have a better cost_sort(). The obvious way is a try all
+combination of pathkeys in get_cheapest_group_keys_order() and choose cheapest
+one by cost_sort(). But it requires N! operations and potentially could be very
+expensive in case of large number of pathkeys and doesn't solve the issue with
+user-knows-what-he-does pathkeys. We could suggest an order of pathkeys as patch
+suggests now and if cost_sort() estimates cost is less than 80% (arbitrary
+chosen) cost of user-suggested pathkeys then it use our else user pathkeys.
+
+--
+Teodor Sigaev                                   E-mail: teodor(at)sigaev(dot)ru
+                                                    WWW: http://www.sigaev.ru/
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2018-06-29 15:03:13
+Message-ID: <83b0d707-405d-c2be-0d98-01267e68d671@2ndquadrant.com>
+
+On 06/29/2018 04:51 PM, Teodor Sigaev wrote:
+>
+>>> I tried to attack the cost_sort() issues and hope on that basis we
+>>> can solve problems with 0002 patch and improve incremental sort patch.
+>>>
+>>
+>> OK, will do. Thanks for working on this!
+>
+> I hope, now we have a better cost_sort(). The obvious way is a try all
+> combination of pathkeys in get_cheapest_group_keys_order() and choose
+> cheapest one by cost_sort().
+
+> But it requires N! operations and potentially could be very
+> expensive in case of large number of pathkeys and doesn't solve the
+> issue with user-knows-what-he-does pathkeys.
+
+Not sure. There are N! combinations, but this seems like a good
+candidate for backtracking [1]. You don't have to enumerate and evaluate
+all N! combinations, just construct one and then abandon whole classes
+of combinations as soon as they get more expensive than the currently
+best one. That's thanks to additive nature of the comparison costing,
+because appending a column to the sort key can only make it more
+expensive. My guess is this will make this a non-issue.
+
+[1] https://en.wikipedia.org/wiki/Backtracking
+
+>
+> We could suggest an order of pathkeys as patch suggests now and if
+> cost_sort() estimates cost is less than 80% (arbitrary chosen) cost
+> of user-suggested pathkeys then it use our else user pathkeys.
+>
+
+I really despise such arbitrary thresholds. I'd much rather use a more
+reliable heuristics by default, even if it gets it wrong in some cases
+(which it will, but that's natural).
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2019-05-03 20:28:21
+Message-ID: <CA+q6zcVRrd-z4YZ4M43ccst7aGL9==w5r1fionRWhP9ot6mybQ@mail.gmail.com>
+
+> On Tue, Apr 9, 2019 at 5:21 PM Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com> wrote:
+>
+> So I personally would suggest to treat those patches as independent until
+> the very last moment, develop the costing improvements needed by each
+> of them, and then decide which of them are committable / in what order.
+
+I had the same idea, but judging from the questions, raised in this thread,
+it's quite hard to go with reordering based only on frequency of values. I
+hoped that the cost_sort improvement patch would be simple enough to
+incorporate it here, but of course it wasn't. Having an assumption, that the
+amount of work, required for performing sorting, depends only on the number of
+distinct groups and how costly it is to compare a values of this data type,
+I've ended up extracting get_width_multiplier and get_func_cost parts from
+cost_sort patch and including them into 0003-Reorder-by-values-distribution.
+This allows to take into account situations when we compare e.g. long strings
+or a custom data type with high procost for comparison (but I've used this
+values directly without any adjusting coefficients yet).
+
+> On Wed, Jun 13, 2018 at 6:41 PM Teodor Sigaev <teodor(at)sigaev(dot)ru> wrote:
+>
+> > So that's a nice improvement, although I think we should also consider
+> > non-uniform distributions (using the per-column MCV lists).
+>
+> Could you clarify how to do that?
+
+Since I'm not familiar with this topic, I would like to ask the same question,
+how to do that and what are the advantages?
+
+> On Sat, Jun 16, 2018 at 5:59 PM Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com> wrote:
+>
+> I still think we need to be careful when introducing new optimizations
+> in this area - reordering the grouping keys by ndistinct, ORDER BY or
+> whatever. In particular I don't think we should commit these patches
+> that may quite easily cause regressions, and then hope some hypothetical
+> future patch fixes the costing.
+
+I'm a bit concerned about this part of the discussion. There is an idea through
+the whole thread about avoiding the situation, when a user knows which order is
+better and we generate different one by mistake. From what I see right now even
+if all the objections would be addressed, there is a chance that some
+coefficients will be not good enough (e.g. width multiplier is based on an
+average width, or it can suddenly happen that all the compared string have some
+difference at the very beginning) and the chosen order will be not optimal.
+Does it mean that in any case the implementation of such optimization should
+provide a way to override it?
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2019-05-24 12:10:48
+Message-ID: <CA+q6zcVjCVkAhoLD6rjDoPGdfWDjQLD=N2tvfH1yU+Eq+iby9w@mail.gmail.com>
+
+> On Fri, May 3, 2019 at 11:55 PM Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com> wrote:
+>
+> I don't recall the exact details of the discussion, since most of it
+> happened almost a year ago, but the main concern about the original
+> costing approach is that it very much assumes uniform distribution.
+>
+> For example if you have N tuples with M groups (which are not computed
+> using estimate_num_groups IIRC, and we can hardly do much better), then
+> the patch assumed each groups is ~N/M rows and used that for computing
+> the number of comparisons for a particular sequence of ORDER BY clauses.
+>
+> But that may result in pretty significant errors in causes with a couple
+> of very large groups.
+
+Yes, you're right, the current version of the patch assumes uniform
+distribution of values between these M groups. After some thinking I've got an
+idea that maybe it's better to not try to find out what would be acceptable for
+both uniform and non uniform distributions, but just do not reorder at all if
+there are any significant deviations from what seems to be a "best case",
+namely when values distributed among groups relatively uniformly and there are
+no doubts about how complicated is to compare them.
+
+Saying that, it's possible on top of the current implementation to check:
+
+* dependency coefficient between columns (if I understand correctly, non
+  uniform distributions of values between the groups a.k.a few large groups
+  should be visible from an extended statistics as a significant dependency)
+
+* largest/smallest group in MCV doesn't differ too much from an expected
+  "average" group
+
+* average width and comparison procost are similar
+
+If everything fits (which I hope would be most of the time) - apply reorder,
+otherwise use whatever order was specified (which leaves the room for manual
+reordering for relatively rare situations). Does it makes sense?
+
+> But what I think we could do is using largest possible group instead of
+> the average one. So for example when estimating number of comparisons
+> for columns (c1,..,cN), you could look at MCV lists for these columns
+> and compute
+>
+>     m(i) = Max(largest group in MCV list for i-th column)
+>
+> and then use Min(m(1), ..., m(k)) when estimating the number of
+> comparisons.
+
+I see the idea, but I'm a bit confused about how to get a largest group for a
+MCV list? I mean there is a list of most common values per column with
+frequencies, and similar stuff for multi columns statistics, but how to get a
+size of those groups?
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2020-05-14 23:52:20
+Message-ID: <20200514235220.xewrrwjvatxzn3g6@development>
+
+Hi,
+
+I wonder if anyone has plans to try again with this optimization in v14
+cycle? The patches no longer apply thanks to the incremental sort patch,
+but I suppose fixing that should not be extremely hard.
+
+The 2020-07 CF is still a couple weeks away, but it'd be good to know if
+there are any plans to revive this. I'm willing to spend some time on
+reviewing / testing this, etc.
+
+I've only quickly skimmed the old thread, but IIRC there were two main
+challenges in getting the optimization right:
+
+1) deciding which orderings are interesting / worth additional work
+
+I think we need to consider these orderings, in addition to the one
+specified in GROUP BY:
+
+1) as specified in ORDER BY (if different from 1)
+
+2) one with cheapest sort on unsorted input (depending on number of
+distinct values, cost of comparisons, etc.)
+
+3) one with cheapest sort on partially sorted input (essentially what we
+do with the incremental sort paths, but matching the pathkeys in a more
+elaborate way)
+
+2) costing the alternative orderings
+
+I think we've already discussed various ways to leverage as much
+available info as possible (extended stats, MCVs, ...) but I think the
+patch only does some of it.
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2020-05-16 14:56:09
+Message-ID: <20200516145609.vm7nrqy7frj4ha6r@development>
+
+On Sat, May 16, 2020 at 02:24:31PM +0200, Dmitry Dolgov wrote:
+>> On Fri, May 15, 2020 at 01:52:20AM +0200, Tomas Vondra wrote:
+>>
+>> I wonder if anyone has plans to try again with this optimization in v14
+>> cycle? The patches no longer apply thanks to the incremental sort patch,
+>> but I suppose fixing that should not be extremely hard.
+>>
+>> The 2020-07 CF is still a couple weeks away, but it'd be good to know if
+>> there are any plans to revive this. I'm willing to spend some time on
+>> reviewing / testing this, etc.
+>
+>Yes, if you believe that this patch has potential, I would love to pick
+>it up again.
+>
+
+I think it's worth another try. I've been reminded of this limitation
+when working on the incremental sort, which significantly increases the
+number of orderings that we can sort efficiently. But we can't possibly
+leverage that unless it matches the GROUP BY ordering.
+
+The attached WIP patch somewhat addresses this by trying to reorder the
+group_pathkeys so allow leveraging sort of existing ordering (even just
+partial, with incremental sort).
+
+>> I've only quickly skimmed the old thread, but IIRC there were two main
+>> challenges in getting the optimization right:
+>>
+>>
+>> 1) deciding which orderings are interesting / worth additional work
+>>
+>> I think we need to consider these orderings, in addition to the one
+>> specified in GROUP BY:
+>>
+>> 1) as specified in ORDER BY (if different from 1)
+>
+>What is the idea behind considering this ordering?
+
+I'll try to answer this in general, i.e. what I think this patch needs
+to consider. Hopefully that'll answer why we should look at ORDER BY
+pathkeys too ...
+
+Reordering the pathkeys has both local and global effects, and we need
+to consider all of that to make the optimization reliable, otherwise
+we'll inevitably end up with trivial regressions.
+
+The local effects are trivial - it's for example reordering the pathkeys
+to make the explicit sort as cheap as possible. This thread already
+discussed a number of things to base this on - ndistinct for columns,
+cost of comparison function, ... In any case, this is something we can
+decide locally, when building the grouping paths.
+
+The global effects are much harder to tackle, because the decision can't
+be made locally when building the grouping paths. It requires changes
+both below and above the point where we build grouping paths.
+
+An example of a decision we need to make before we even get to building
+a grouping path is which index paths to build. Currently we only build
+index paths with "useful" pathkeys, and without tweaking that we'll
+never even see the index in add_paths_to_grouping_rel().
+
+But there are also decisions that can be made only after we build the
+grouping paths. For example, we may have both GROUP BY and ORDER BY, and
+there is no "always correct" way to combine those. In some cases it may
+be correct to use the same pathkeys, in other cases it's better to use
+different ones (which will require an extra Sort, with additional cost).
+
+So I don't think there will be a single "interesting" grouping pathkeys
+(i.e. root->group_pathkeys), but a collection of pathkeys. And we'll
+need to build grouping paths for all of those, and leave the planner to
+eventually pick the one giving us the cheapest plan ...
+
+A "brute-force" approach would be to generate all possible orderings of
+group_pathkeys, but that's probably not going to fly - it might easily
+cause an explosion in number of paths we track, etc. So we'll need to
+pick/prioritize orderings that are more likely to give us efficient
+plans, and ORDER BY seems like a good example because it means we won't
+need an explicit sort.
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2020-06-20 18:23:57
+Message-ID: <20200620182357.cspxophvqjgqfvys@development>
+
+On Sat, Jun 20, 2020 at 04:30:10PM +0200, Dmitry Dolgov wrote:
+>> On Sat, May 16, 2020 at 04:56:09PM +0200, Tomas Vondra wrote:
+>>
+>> So I don't think there will be a single "interesting" grouping pathkeys
+>> (i.e. root->group_pathkeys), but a collection of pathkeys. And we'll
+>> need to build grouping paths for all of those, and leave the planner to
+>> eventually pick the one giving us the cheapest plan ...
+>>
+>> A "brute-force" approach would be to generate all possible orderings of
+>> group_pathkeys, but that's probably not going to fly - it might easily
+>> cause an explosion in number of paths we track, etc. So we'll need to
+>> pick/prioritize orderings that are more likely to give us efficient
+>> plans, and ORDER BY seems like a good example because it means we won't
+>> need an explicit sort.
+>
+>Yes, I see. I've already rebased the original version of patch and now
+>working on your suggestions. In the meantime one question:
+>
+>> But there are also decisions that can be made only after we build the
+>> grouping paths. For example, we may have both GROUP BY and ORDER BY, and
+>> there is no "always correct" way to combine those. In some cases it may
+>> be correct to use the same pathkeys, in other cases it's better to use
+>> different ones (which will require an extra Sort, with additional cost).
+>
+>Do I understand correctly, your idea is that in some cases it's cheaper
+>to use different order for GROUP BY than in ORDER BY even with an extra
+>sorting? In the current patch implementation there is an assumption that
+>says it's always better to match the order of pathkeys for both GROUP
+>BY/ORDER BY (which means that the only degree of freedom there is to
+>reorder the tail, which in turn makes both "unsorted input" and
+>"partially sorted input" cases from your original email essentially the
+>same). Can you show such an example when this assumption is invalid?
+>
+
+Yes, that is mostly the point - I don't think we can assume simply using
+the ORDER BY pathkeys (if specified) for grouping is optimal. As a
+trivial counter-example, consider this
+
+CREATE TABLE t (
+   a int,
+   b int,
+   c int);
+
+INSERT INTO t SELECT 1000 * random(), 1000 * random(), i
+   FROM generate_series(1,10000000) s(i);
+
+CREATE INDEX ON t (a, b, c);
+
+VACUUM ANALYZE t;
+
+And now some simple queries (you may need to tweak the planning options
+a bit, to get these plans - disable hashagg etc.).
+
+test=# explain analyze select a, b, count(c) from t group by a, b;
+                                                                    QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------------------------------
+  GroupAggregate  (cost=0.43..389008.55 rows=1000018 width=16) (actual time=0.037..10509.505 rows=1001923 loops=1)
+    Group Key: a, b
+    ->  Index Only Scan using t_a_b_c_idx on t  (cost=0.43..304007.06 rows=10000175 width=12) (actual time=0.024..5189.908 rows=10000000 loops=1)
+          Heap Fetches: 0
+  Planning Time: 0.113 ms
+  Execution Time: 10941.677 ms
+(6 rows)
+
+test=# explain analyze select a,b, count(c) from t group by a, b order by a, b;
+                                                                    QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------------------------------
+  GroupAggregate  (cost=0.43..389008.55 rows=1000018 width=16) (actual time=0.033..10606.925 rows=1001923 loops=1)
+    Group Key: a, b
+    ->  Index Only Scan using t_a_b_c_idx on t  (cost=0.43..304007.06 rows=10000175 width=12) (actual time=0.020..5240.332 rows=10000000 loops=1)
+          Heap Fetches: 0
+  Planning Time: 0.100 ms
+  Execution Time: 11043.358 ms
+(6 rows)
+
+test=# explain analyze select a,b, count(c) from t group by a, b order by b, a;
+                                                           QUERY PLAN
+------------------------------------------------------------------------------------------------------------------------------
+  GroupAggregate  (cost=1658556.19..1768558.12 rows=1000018 width=16) (actual time=14707.676..25533.053 rows=1001923 loops=1)
+    Group Key: b, a
+    ->  Sort  (cost=1658556.19..1683556.63 rows=10000175 width=12) (actual time=14707.659..20011.024 rows=10000000 loops=1)
+          Sort Key: b, a
+          Sort Method: external merge  Disk: 219200kB
+          ->  Seq Scan on t  (cost=0.00..154056.75 rows=10000175 width=12) (actual time=0.028..4751.244 rows=10000000 loops=1)
+  Planning Time: 0.103 ms
+  Execution Time: 25989.412 ms
+(8 rows)
+
+test=# explain analyze select * from (select a,b, count(c) from t group by a, b offset 0) foo order by b,a;
+                                                                       QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+  Sort  (cost=515759.00..518259.04 rows=1000018 width=16) (actual time=11281.094..11783.920 rows=1001923 loops=1)
+    Sort Key: t.b, t.a
+    Sort Method: external merge  Disk: 34880kB
+    ->  GroupAggregate  (cost=0.43..389008.55 rows=1000018 width=16) (actual time=0.064..10507.256 rows=1001923 loops=1)
+          Group Key: t.a, t.b
+          ->  Index Only Scan using t_a_b_c_idx on t  (cost=0.43..304007.06 rows=10000175 width=12) (actual time=0.052..5209.939 rows=10000000 loops=1)
+                Heap Fetches: 0
+  Planning Time: 0.111 ms
+  Execution Time: 12218.370 ms
+(9 rows)
+
+To sum this up:
+
+   grouping (a,b): 10941 ms
+   grouping (a,b) + ordering (a,b): 11043
+   grouping (b,a) + ordering (b,a): 25989
+   grouping (a,b) + ordering (b,a): 12218
+
+So, it's fast as long as we can use the IOS, even if we have to do an
+extra Sort at the end. This obviously relies on the grouping to reduce
+the number of rows (in this case from 10M to 1M), which makes the extra
+cost much cheaper.
+
+I'm pretty sure I could construct similar examples e.g. with incremental
+sort, and so on.
+
+Does this explain why I think we can't make the assumption that it's
+always better to match the pathkeys?
+
+FWIW, I think the change of plan for the third query (where we specify
+"GROUP BY a,b" but the planner decides to just change that) is rather
+annoying, and it clearly makes things worse :-(
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2020-06-22 15:50:49
+Message-ID: <CA+Tgmob=CzWyiPLPtnTJhJynpvN6ocH=PZH8_bBQWEFB2ijvyw@mail.gmail.com>
+
+On Sat, May 16, 2020 at 10:56 AM Tomas Vondra
+<tomas(dot)vondra(at)2ndquadrant(dot)com> wrote:
+> The local effects are trivial - it's for example reordering the pathkeys
+> to make the explicit sort as cheap as possible. This thread already
+> discussed a number of things to base this on - ndistinct for columns,
+> cost of comparison function, ... In any case, this is something we can
+> decide locally, when building the grouping paths.
+>
+> The global effects are much harder to tackle, because the decision can't
+> be made locally when building the grouping paths. It requires changes
+> both below and above the point where we build grouping paths.
+>
+> An example of a decision we need to make before we even get to building
+> a grouping path is which index paths to build. Currently we only build
+> index paths with "useful" pathkeys, and without tweaking that we'll
+> never even see the index in add_paths_to_grouping_rel().
+>
+> But there are also decisions that can be made only after we build the
+> grouping paths. For example, we may have both GROUP BY and ORDER BY, and
+> there is no "always correct" way to combine those. In some cases it may
+> be correct to use the same pathkeys, in other cases it's better to use
+> different ones (which will require an extra Sort, with additional cost).
+>
+> So I don't think there will be a single "interesting" grouping pathkeys
+> (i.e. root->group_pathkeys), but a collection of pathkeys. And we'll
+> need to build grouping paths for all of those, and leave the planner to
+> eventually pick the one giving us the cheapest plan ...
+
+I agree with all of this and I think it's really good analysis. Part
+of the reason why the planner isn't that sophisticated in this area is
+that, for a long time, we didn't use paths at this level, and so it
+was much harder to write any kind of viable patch to consider
+alternatives. With Tom's planner path-ification word there should be a
+lot more potential for optimization here, but, as you say, we need to
+do that by leveraging the existing costing machinery, not just via
+simple heuristics. It also strikes me that one of the problems in this
+area is that the statistics we currently gather don't seem to be
+entirely useful or reliable for aggregate planning. I wonder if there
+are extensions to the extended statistics mechanism, or even just more
+things we should gather during a routine ANALYZE, that would enable us
+to estimate things better here. The most obvious thing is that
+n_distinct is often wildly inaccurate, but it's deeper than that. For
+instance, we need some way to estimate how many groups you're going to
+get when you filter on a and then group by b that doesn't assume
+uniform distribution. And we need also need something that doesn't
+just output a number of groups, but gives you some inkling of the
+sizes of those groups: 1 giant group and a bunch of little ones isn't
+the same as a bunch of equally sized groups. I don't know that these
+are things we really have much chance of figuring out with the
+currently-available information, though.
+
+Sorry if this is hijacking the thread a bit; I don't mean to
+discourage work on this specific patch. I'm just wondering if we need
+to think a little bigger to see our way to a good solution.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)enterprisedb(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2021-03-09 23:05:55
+Message-ID: <22c44f98-bfa8-8630-62b5-5155e11eb284@enterprisedb.com>
+
+Hi,
+
+I take a look at the patch today. Attached is the v12 and a separate
+patch with some comment tweaks and review comments.
+
+1) I see the patch results in some plan changes in postgres_fdw. I
+assume it's somehow related to the sort costing changes, but I find it a
+bit suspicious. Why should the plan change from this:
+
+  Foreign Scan
+    Remote SQL: ... ORDER BY ... OFFSET 100 LIMIT 10;
+
+to
+
+  Limit
+    Foreign Scan
+      Remote SQL: ... ORDER BY ...
+
+But even if this is due to changes to order by costing, postponing the
+limit seems like a net loss - the sort happens before the limit, and by
+postponing the limit after foreign scan we need to transfer 100 more
+rows. So what's causing this?
+
+The difference in plan cost seems fairly substantial (old: 196.52, new:
+241.94). But maybe that's OK and expected.
+
+2) I wonder how much more expensive (in terms of CPU) is the new sort
+costing code. It's iterative, and it's calling functions to calculate
+number of groups etc. I wonder what's the impact simple queries?
+
+3) It's not clear to me why we need "fake var" protection? Why would the
+estimate_num_groups() fail for that?
+
+4) In one of the places a comment says DEFAULT_NUM_DISTINCT is not used
+because we're dealing with multiple columns. That makes sense, but maybe
+we should use DEFAULT_NUM_DISTINCT at least to limit the range. That is,
+with N columns we should restrict the nGroups estimate by:
+
+    min = DEFAULT_NUM_DISTINCT
+    max = Min(pow(DEFAULT_NUM_DISTINCT, ncolumns), tuples)
+
+Also, it's not clear what's the logic behind the formula:
+
+    nGroups = ceil(2.0 + sqrt(tuples) *
+       list_length(pathkeyExprs) / list_length(pathkeys));
+
+A comment explaining that would be helpful.
+
+5) The compute_cpu_sort_cost comment includes two references (in a quite
+mixed-up way), and then there's another reference in the code. I suggest
+we list all of them in the function comment.
+
+6) There's a bunch of magic values (various multipliers etc.). It's not
+clear which values are meant to be equal, etc. Let's introduce nicer
+constants with reasonable names.
+
+7) The comment at get_cheapest_group_keys_order is a bit misleading,
+because it talks about "uniqueness" - but that's not what we're looking
+at here (I mean, is the column unique or not). We're looking at number
+of distinct values in the column, which is a different thing. Also, it'd
+be good to roughly explain what get_cheapest_group_keys_order does - how
+it calculates the order (permutations up to 4 values, etc.).
+
+8) The comment at compute_cpu_sort_cost should also explain basics of
+the algorithm. I tried doing something like that, but I'm not sure I got
+all the details right and it probably needs further improvements.
+
+9) The main concern I have is still about the changes in planner.c, and
+I think I've already shared it before. The code takes the grouping
+pathkeys, and just reshuffles them to what it believes is a better order
+(cheaper, ...). That is, there's on input pathkey list, and it gets
+transformed into another pathkey list. The problem is that even if this
+optimizes the sort, it may work against some optimization in the upper
+part of the plan.
+
+Imagine a query that does something like this:
+
+   SELECT a, b, count(*) FROM (
+      SELECT DISTINCT a, b, c, d FROM x
+   ) GROUP BY a, b;
+
+Now, from the costing perspective, it may be cheaper to do the inner
+grouping by "c, d, a, b" for example. But that works directly against
+the second grouping, which would benefit from having the input sorted by
+"a, b". How exactly would this behaves depends on the number of distinct
+values in the columns, how expensive the comparisons are for each
+column, and so on. But you get the idea.
+
+I admit I haven't managed to construct a reasonably query that'd be
+significantly harmed by this, but I haven't spent a lot of time on it.
+
+I'm pretty sure I used this trick in the past, when doing aggregations
+on large data sets, where it was much better to "pipe" the data through
+multiple GroupAggregate nodes.
+
+For this reason I think the code generating paths should work a bit like
+get_useful_pathkeys_for_relation and generate_useful_gather_paths.
+
+* group_keys_reorder_by_pathkeys should not produce just one list of
+  pathkeys, but multiple interesting options. At the moment it should
+  produce at least the input grouping pathkeys (as specified in the
+  query), and the "optimal" pathkeys (by lowest cost).
+
+* the places calling group_keys_reorder_by_pathkeys should loop on the
+  result, and generate separate path for each option.
+
+I'd guess in the future we'll "peek forward" in the plan and see if
+there are other interesting pathkeys (that's the expectation for
+get_useful_pathkeys_for_relation).
+
+regards
+
+--
+Tomas Vondra
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)enterprisedb(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2021-07-20 13:12:38
+Message-ID: <b1d468ba-2961-044c-deab-817b9a900e9c@enterprisedb.com>
+
+Hi,
+
+here is an updated version of this patch, with some significant changes.
+
+The main change that instead of calling get_cheapest_group_keys_order
+directly, the planner now calls get_useful_group_keys_orderings and gets
+multiple "interesting" pathkey orderings instead of just a single one.
+The callers then loop over these orderings and construct paths for all
+of them. This idea is similar to get_useful_pathkeys_for_relation()
+added by incremental sort.
+
+FWIW this addresses point (9) from my last review - I started with it,
+because it was the main thing affecting the overall architecture. The
+remaining bits are more "local".
+
+I haven't investigated how expensive those changes are (in terms of
+planning overhead), but the number of extra orderings is fairly low, and
+I'd expect most of the paths to be eliminated fairly quickly.
+
+I've also added / improved a number of comments etc. but I'm sure more
+cleanup is needed.
+
+The other comments from the review still apply - I'm particularly
+concerned about the (1) point, i.e. plan changes in postgres_fdw. Those
+seem to be rather strange (LIMIT not being pushed down in queries
+without any grouping). I'd bet this is due to changes in sort costing
+and does not seem very desirable.
+
+regards
+
+[1]
+https://www.postgresql.org/message-id/22c44f98-bfa8-8630-62b5-5155e11eb284%40enterprisedb.com
+
+--
+Tomas Vondra
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)enterprisedb(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2021-07-20 23:08:40
+Message-ID: <ba2eccf2-d623-c12c-f7c2-a58ac4917c83@enterprisedb.com>
+
+On 7/20/21 3:12 PM, Tomas Vondra wrote:
+> ...
+>
+> The other comments from the review still apply - I'm particularly
+> concerned about the (1) point, i.e. plan changes in postgres_fdw. Those
+> seem to be rather strange (LIMIT not being pushed down in queries
+> without any grouping). I'd bet this is due to changes in sort costing
+> and does not seem very desirable.
+>
+
+I did look at this a bit closer, and yes - this very much seems like a
+costing issue in the patch. The first query in postgres_fdw that changes
+switches from a query with LIMIT pushed to remote
+
+                              QUERY PLAN
+------------------------------------------------------------------------
+ Foreign Scan  (cost=196.29..196.52 rows=10 width=14)
+   Output: t1.c1, t2.c1, t1.c3
+   Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+   Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3 FROM ("S 1"."T 1" r1
+               INNER JOIN "S 1"."T 1" r2 ON ... LIMIT ... OFFSET ...
+(4 rows)
+
+to the LIMIT executed locally
+
+                              QUERY PLAN
+-------------------------------------------------------------------------
+ Limit  (cost=241.72..241.94 rows=10 width=14)
+   Output: t1.c1, t2.c1, t1.c3
+   ->  Foreign Scan  (cost=239.47..261.97 rows=1000 width=14)
+         Output: t1.c1, t2.c1, t1.c3
+         Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+         Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3 FROM ("S 1"."T 1"
+         r1 INNER JOIN ...
+(6 rows)
+
+The FDW code runs explain on both queries - with and without LIMIT
+pushed to remote side, to get estimates, and without the patch it gets this:
+
+                                  QUERY PLAN
+------------------------------------------------------------------------------
+ Sort  (cost=106.97..109.47 rows=1000 width=14)
+   Sort Key: r1.c3, r1."C 1"
+   ->  Hash Join  (cost=33.50..57.14 rows=1000 width=14)
+         Hash Cond: (r1."C 1" = r2."C 1")
+         ->  Seq Scan on "T 1" r1  (cost=0.00..21.00 rows=1000 width=10)
+         ->  Hash  (cost=21.00..21.00 rows=1000 width=4)
+               ->  Seq Scan on "T 1" r2  (cost=0.00..21.00 rows=1000
+width=4)
+(7 rows)
+
+                                     QUERY PLAN
+------------------------------------------------------------------------------------
+ Limit  (cost=96.29..96.32 rows=10 width=14)
+   ->  Sort  (cost=96.04..98.54 rows=1000 width=14)
+         Sort Key: r1.c3, r1."C 1"
+         ->  Hash Join  (cost=33.50..57.14 rows=1000 width=14)
+               Hash Cond: (r1."C 1" = r2."C 1")
+               ->  Seq Scan on "T 1" r1  (cost=0.00..21.00 rows=1000
+width=10)
+               ->  Hash  (cost=21.00..21.00 rows=1000 width=4)
+                     ->  Seq Scan on "T 1" r2  (cost=0.00..21.00
+rows=1000 width=4)
+(8 rows)
+
+while with the patch it gets this:
+
+                                  QUERY PLAN
+------------------------------------------------------------------------------
+ Sort  (cost=139.47..141.97 rows=1000 width=14)
+   Sort Key: r1.c3, r1."C 1"
+   ->  Hash Join  (cost=33.50..57.14 rows=1000 width=14)
+         Hash Cond: (r1."C 1" = r2."C 1")
+         ->  Seq Scan on "T 1" r1  (cost=0.00..21.00 rows=1000 width=10)
+         ->  Hash  (cost=21.00..21.00 rows=1000 width=4)
+               ->  Seq Scan on "T 1" r2  (cost=0.00..21.00 rows=1000
+width=4)
+(7 rows)
+
+                                     QUERY PLAN
+------------------------------------------------------------------------------------
+ Limit  (cost=145.75..145.77 rows=10 width=14)
+   ->  Sort  (cost=145.50..148.00 rows=1000 width=14)
+         Sort Key: r1.c3, r1."C 1"
+         ->  Hash Join  (cost=33.50..57.14 rows=1000 width=14)
+               Hash Cond: (r1."C 1" = r2."C 1")
+               ->  Seq Scan on "T 1" r1  (cost=0.00..21.00 rows=1000
+width=10)
+               ->  Hash  (cost=21.00..21.00 rows=1000 width=4)
+                     ->  Seq Scan on "T 1" r2  (cost=0.00..21.00
+rows=1000 width=4)
+(8 rows)
+
+Notice that the costs get "inverted"
+
+                       master            patched
+   ----------------------------------------------
+    no limit   106.97..109.47     139.47..141.97
+    limit       96.29.. 96.32     145.75..145.77
+
+so the limit looks a bit more expensive - just enough so that it seems
+cheaper to transfer more rows and execute the limit locally.
+
+IMO this looks rather suspicious (or wrong), and compute_cpu_sort_cost
+may need some fixes. I wonder why differs from the old code so much ...
+
+regards
+
+--
+Tomas Vondra
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)enterprisedb(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2021-07-21 22:58:44
+Message-ID: <006667af-fc50-0627-4be7-5d9cf665219f@enterprisedb.com>
+
+Hi,
+
+after a bit more time spent on this, I found that the issue is due to
+this chunk of code in
+
+    if (heapSort)
+    {
+        if (tuplesPerPrevGroup < output_tuples)
+            /* comparing only inside output_tuples */
+            correctedNGroups =
+                ceil(2.0 * output_tuples /
+                     (tuplesPerPrevGroup / nGroups));
+        else
+            /* two groups - in output and out */
+            correctedNGroups = 2.0;
+    }
+    else
+        correctedNGroups = nGroups;
+
+    if (correctedNGroups <= 1.0)
+        correctedNGroups = 2.0;
+    else
+        correctedNGroups = ceil(correctedNGroups);
+    per_tuple_cost += totalFuncCost * LOG2(correctedNGroups);
+
+There's a couple issues, mostly due to differences in handling of cases
+with different heapSort flag. A full-sort (no LIMIT clause) we have
+heapSort=false, and hence the execution simply jumps to
+
+    correctedNGroups = nGroups;
+
+while for LIMIT we do heapSort=true, in which case we also start with
+
+    tuplesPerPrevGroup = ntuples;
+
+That is almost certainly greater than output_tuples (=limit+offset), so
+the first if condition in calculating correctedNGroups can't possibly be
+true, and we simply end with
+
+    correctedNGroups = 2.0;
+
+in the first loop. Which seems pretty bogus - why would there be just
+two groups? When processing the first expression, it's as if there was
+one big "prev group" with all the tuples, so why not to just use nGroups
+as it is?
+
+This seems to confuse the costing quite a bit - enough to produce the
+"inversed" costs with/without LIMIT, and picking the other plan.
+
+I've simplified the costing a bit, and the attached version actually
+undoes all the "suspicious" plan changes in postgres_fdw. It changes one
+new plan, but that seems somewhat reasonable, as it pushes sort to the
+remote side.
+
+But after looking at the costing function, I have a bunch of additional
+comments and questions:
+
+1) I looked at the resources mentioned as sources the formulas came
+from, but I've been unable to really match the algorithm to them. The
+quicksort paper is particularly "dense", the notation seems to be very
+different, and none of the theorems seem like an obvious fit. Would be
+good to make the relationship clearer in comments etc.
+
+For the Sedgewick course it's even worse - it's way too extensive to
+just point at it and say "We're using ideas from this!" because no one
+is going to know which chapter/section to look at. We need to be a bit
+more specific about the reference.
+
+2) I'm a bit puzzled by the "heapsort" chunk, actually. How come we need
+it now, when we didn't need that before? In a way, the difference in
+behavior between heasort and non-heapsort is what triggered the plan
+changes ...
+
+FWIW It's quite possible I tweaked the costing incorrectly, but it ends
+up choosing the right plans purely by accident.
+
+3) I'm getting a bit skeptical about the various magic coefficients that
+are meant to model higher costs with non-uniform distribution. But
+consider that we do this, for example:
+
+   tuplesPerPrevGroup = ceil(1.5 * tuplesPerPrevGroup / nGroups);
+
+but then in the next loop we call estimate_num_groups_incremental and
+pass this "tweaked" tuplesPerPrevGroup value to it. I'm pretty sure this
+may have various strange consequences - we'll calculate the nGroups
+based on the inflated value, and we'll calculate tuplesPerPrevGroup from
+that again - that seems susceptible to "amplification".
+
+We inflate tuplesPerPrevGroup by 50%, which means we'll get a higher
+nGroups estimate in the next loop - but not linearly. An then we'll
+calculate the inflated tuplesPerPrevGroup and estimated nGroup ...
+
+That seems pretty dubious, with hard to explain behavior, IMO.
+
+If we want to keep applying these coefficients, we need to do that in a
+way that does not affect the subsequent loop like this - we might tweak
+the per_tuple_cost formula, for example, not tuplesPerPrevGroup.
+
+4) I'm not sure it's actually a good idea to pass tuplesPerPrevGroup to
+estimate_num_groups_incremental. In principle yes, if we use "group
+size" from the previous step, then the returned value is the number of
+new groups after adding the "new" pathkey.
+
+But even if we ignore the issues with amplification mentioned in (3),
+there's an issue with non-linear behavior in estimate_num_groups,
+because at some point it's calculating
+
+    D(N,n,p) = n * (1 - ((N-p)/N)^(N/n))
+
+where N - total rows, p - sample size, n - number of distinct values.
+And if we have (N1,n1) and (N2,n2) then the ratio of calculated
+estimated (which is pretty much what calculating group size does)
+
+    D(N2,n2,p2) / D(N1,n1,p1)
+
+which will differ depending on p1 and p2. And if we're tweaking the
+tuplesPerPrevGroup all the time, that's really annoying, as it may make
+the groups smaller or larger, which is unpredictable and annoying, and I
+wonder if it might go against the idea of penalizing tuplesPerPrevGroup
+to some extent.
+
+We could simply use the input "tuples" value here, and then divide the
+current and previous estimate to calculate the number of new groups.
+
+regards
+
+--
+Tomas Vondra
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Andrey Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2022-01-21 11:09:01
+Message-ID: <4ee5b15c-1ce0-59c7-8d4a-a1fd68ee0d12@postgrespro.ru>
+
+On 7/22/21 3:58 AM, Tomas Vondra wrote:
+> 4) I'm not sure it's actually a good idea to pass tuplesPerPrevGroup to
+> estimate_num_groups_incremental. In principle yes, if we use "group
+> size" from the previous step, then the returned value is the number of
+> new groups after adding the "new" pathkey.
+> But even if we ignore the issues with amplification mentioned in (3),
+> there's an issue with non-linear behavior in estimate_num_groups,
+> because at some point it's calculating
+>
+>     D(N,n,p) = n * (1 - ((N-p)/N)^(N/n))
+>
+> where N - total rows, p - sample size, n - number of distinct values.
+> And if we have (N1,n1) and (N2,n2) then the ratio of calculated
+> estimated (which is pretty much what calculating group size does)
+>
+>     D(N2,n2,p2) / D(N1,n1,p1)
+>
+> which will differ depending on p1 and p2. And if we're tweaking the
+> tuplesPerPrevGroup all the time, that's really annoying, as it may make
+> the groups smaller or larger, which is unpredictable and annoying, and I
+> wonder if it might go against the idea of penalizing tuplesPerPrevGroup
+> to some extent.
+> We could simply use the input "tuples" value here, and then divide the
+> current and previous estimate to calculate the number of new groups.
+tuplesPerPrevGroup is only a top boundary for the estimation. I think,
+we should use result of previous estimation as a limit for the next
+during incremental estimation. Maybe we simply limit the
+tuplesPerPrevGroup value to ensure of monotonic non-growth of this
+value? - see in attachment patch to previous fixes.
+
+--
+regards,
+Andrey Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: "Andrey V(dot) Lepikhov" <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2022-02-01 09:48:11
+Message-ID: <82114b8f-d3a1-ee58-f840-466e695f90c0@postgrespro.ru>
+
+> On 7/22/21 3:58 AM, Tomas Vondra wrote:
+> I've simplified the costing a bit, and the attached version actually
+> undoes all the "suspicious" plan changes in postgres_fdw. It changes one
+> new plan, but that seems somewhat reasonable, as it pushes sort to the
+> remote side.
+
+I tried to justify heap-sort part of the compute_cpu_sort_cost() routine
+and realized, that here we may have a mistake.
+After a week of efforts, I don't found any research papers on dependence
+of bounded heap-sort time compexity on number of duplicates.
+
+So, I suppose self-made formula, based on simple logical constructions:
+
+1. We should base on initial formula: cost ~ N*LOG2(M), where M -
+output_tuples.
+2. Realize, that full representation of this formula is:
+
+cost ~ N*LOG2(min{N,M})
+
+3. In the case of multicolumn, number of comparisons for each next
+column can be estimated by the same formula, but arranged to a number of
+tuples per group:
+
+comparisons ~ input * LOG2(min{input,M})
+
+4. Realize, that for the case, when M > input, we should change this
+formula a bit:
+
+comparisons ~ max{input,M} * LOG2(min{input,M})
+
+Remember, that in our case M << tuples.
+So, general formula for bounded heap sort can be written as:
+
+cost ~ N * sum(max{n_i,M}/N * LOG2(min{n_i,M})), i=1,ncols
+
+where n_1 == N, n_i - number of tuples per group, estimated from
+previous iteration.
+
+In attachment - an implementation of this approach.
+
+--
+regards,
+Andrey Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: "Andrey V(dot) Lepikhov" <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2022-02-10 09:00:37
+Message-ID: <7bea462e-8c3e-0f8c-c7d5-f4daa12f3baf@postgrespro.ru>
+
+On 1/22/22 01:34, Tomas Vondra wrote:
+>
+
+I rebased (with minor fixes) this patch onto current master.
+
+Also, second patch dedicated to a problem of "varno 0" (fake_var).
+I think, this case should make the same estimations as in the case of
+varno != 0, but no any stats found. So I suppose to restrict number of
+groups with min of a number of incoming tuples and DEFAULT_NUM_DISTINCT
+value.
+
+--
+regards,
+Andrey Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2022-07-15 05:18:09
+Message-ID: <CAApHDvpVFgWzXdtUQkjyOPhNrNvumRi_=ftgS79KeAZ92tnHKQ@mail.gmail.com>
+
+On Thu, 31 Mar 2022 at 12:19, Tomas Vondra
+<tomas(dot)vondra(at)enterprisedb(dot)com> wrote:
+> Pushed, after going through the patch once more, running check-world
+> under valgrind, and updating the commit message.
+
+I'm still working in this area and I noticed that db0d67db2 updated
+some regression tests in partition_aggregate.out without any care as
+to what the test was testing.
+
+The comment above the test reads:
+
+-- Without ORDER BY clause, to test Gather at top-most path
+
+and you've changed the expected plan from being a parallel plan with a
+Gather to being a serial plan. So it looks like the test might have
+become useless.
+
+I see that the original plan appears to come back with some
+adjustments to parallel_setup_cost and parallel_tuple_cost. It seems a
+bit strange to me that the changes with this patch would cause a
+change of plan for this. There is only 1 GROUP BY column in the query
+in question. There's no rearrangement to do with a single column GROUP
+BY.
+
+David
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)enterprisedb(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2022-08-17 14:46:16
+Message-ID: <683635b8-381b-5b08-6069-d6a45de19a12@enterprisedb.com>
+
+On 8/2/22 13:14, David Rowley wrote:
+> On Tue, 2 Aug 2022 at 22:21, Michael Paquier <michael(at)paquier(dot)xyz> wrote:
+>>
+>> On Fri, Jul 15, 2022 at 09:46:51PM +0200, Tomas Vondra wrote:
+>>> I agree this is a mistake in db0d67db2 that makes the test useless.
+>>
+>> Tomas, please note that this is an open item assigned to you.  Are you
+>> planning to do something with these regression tests by beta3?
+>
+> There's still something to do there for PG15, but 1349d2790 (just gone
+> in to master) made those two tests run as a parallel query again.
+>
+
+Hi,
+
+I've been looking at this, and as I speculated before it's due to the
+sort costing changing a little bit. On PG14, the costing of the plans
+looks like this:
+
+ Gather  (cost=1869.39..2823.15 rows=8 width=52)
+
+and with disabled parallelism, it's like this:
+
+ Append  (cost=998.04..3000.64 rows=10 width=52)
+
+so there's a (fairly small) diffrence in favor of the parallel plan. But
+on PG15 it's the other way around - the selected non-parallel one is
+costed like this:
+
+ Append  (cost=779.41..2490.61 rows=10 width=52)
+
+and by setting parallel_setup_cost=0 you get this:
+
+ Gather  (cost=700.34..1531.76 rows=8 width=52)
+
+So with the setup cost included it's ~2531, and it loses to the simple
+plan. This happens because the patch changed sort costing - the same
+sort on PG14 and PG15 looks like this:
+
+ PG14: ->  Sort  (cost=998.04..1028.04 rows=12000 width=13)
+
+ PG15: ->  Sort  (cost=779.41..809.41 rows=12000 width=13)
+
+As mentioned, the commit tweaked sort costing - before it was pretty
+much just
+
+  comparison_cost * tuples * LOG2(tuples)
+
+but the patch needs to cost different pathkey orderings, and consider
+that maybe we don't need to compare all the keys (which the original
+costing kind assumes). That's the whole point of this optimization.
+
+The costing (compute_cpu_sort_cost) considers a couple other things,
+like cost of the comparator function for the data type, width of the
+values, groupings determined by preceding keys, and so on.
+
+It might seem strange that a query with a single pathkey changes, but
+that single pathkey is costed the same way, of course. In principle we
+might have a special costing for this case, but I'd bet that would
+result in pretty surprising inconsistencies when adding a sort key
+(going from 1 to 2 keys).
+
+So I don't think the current costing is wrong, but it certainly is more
+complex. But the test does not test what it intended - I have two ideas
+how to make it work:
+
+1) increase the number of rows in the table
+
+2) increase cpu_operator_cost (for that one test?)
+
+3) tweak the costing somehow, to increase the cost a bit
+
+Both (1) and (2) work - I've tried doubling the number of rows or
+setting the operator cost to 0.005, and that does the trick, but maybe a
+smaller change would be enough.
+
+I don't like (3) very much - changing the costing just to get the same
+test behavior as on older release does not seem very principled. Yes,
+maybe it should be tweaked, but not because of a regression test.
+
+regards
+
+--
+Tomas Vondra
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2022-08-18 01:32:14
+Message-ID: <CAApHDvr+95wJcABsqSXWcBa+yyUmJ2bq_mnZs9dUnaOi3XRVMg@mail.gmail.com>
+
+On Thu, 18 Aug 2022 at 02:46, Tomas Vondra
+<tomas(dot)vondra(at)enterprisedb(dot)com> wrote:
+> So I don't think the current costing is wrong, but it certainly is more
+> complex. But the test does not test what it intended - I have two ideas
+> how to make it work:
+>
+> 1) increase the number of rows in the table
+>
+> 2) increase cpu_operator_cost (for that one test?)
+>
+> 3) tweak the costing somehow, to increase the cost a bit
+
+Why not, 4) SET parallel_setup_cost = 0;  there are plenty of other
+places we do just that so we get a parallel plan without having to
+generate enough cost to drown out the parallel worker startup cost.
+
+Here are a couple of patches to demo the idea.
+
+David
+<!-- horizontal-rule -->
+
+From: Andrey Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2023-07-20 06:37:24
+Message-ID: <7256159a-bb83-7ef3-c9c9-b2188a29aaf8@postgrespro.ru>
+
+On 3/10/2022 21:56, Tom Lane wrote:
+ > Revert "Optimize order of GROUP BY keys".
+ >
+ > This reverts commit db0d67db2401eb6238ccc04c6407a4fd4f985832 and
+ > several follow-on fixes.
+ > ...
+ > Since we're hard up against the release deadline for v15, let's
+ > revert these changes for now.  We can always try again later.
+
+It may be time to restart the project. As a first step, I rebased the
+patch on the current master. It wasn't trivial because of some latest
+optimizations (a29eab, 1349d27 and 8d83a5d).
+Now, Let's repeat the review and rewrite the current path according to
+the reasons uttered in the revert commit.
+
+--
+regards,
+Andrey Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)enterprisedb(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2023-07-20 11:46:19
+Message-ID: <60610df1-c32f-ebdf-e58c-7a664431f452@enterprisedb.com>
+
+On 7/20/23 08:37, Andrey Lepikhov wrote:
+> On 3/10/2022 21:56, Tom Lane wrote:
+>> Revert "Optimize order of GROUP BY keys".
+>>
+>> This reverts commit db0d67db2401eb6238ccc04c6407a4fd4f985832 and
+>> several follow-on fixes.
+>> ...
+>> Since we're hard up against the release deadline for v15, let's
+>> revert these changes for now.  We can always try again later.
+>
+> It may be time to restart the project. As a first step, I rebased the
+> patch on the current master. It wasn't trivial because of some latest
+> optimizations (a29eab, 1349d27 and 8d83a5d).
+> Now, Let's repeat the review and rewrite the current path according to
+> the reasons uttered in the revert commit.
+
+I think the fundamental task is to make the costing more reliable, and
+the commit message 443df6e2db points out a couple challenges in this
+area. Not sure how feasible it is to address enough of them ...
+
+1) procost = 1.0 - I guess we could make this more realistic by doing
+some microbenchmarks and tuning the costs for the most expensive cases.
+
+2) estimating quicksort comparisons - This relies on ndistinct
+estimates, and I'm not sure how much more reliable we can make those.
+Probably not much :-( Not sure what to do about this, the only thing I
+can think of is to track "reliability" of the estimates and only do the
+reordering if we have high confidence in the estimates. That means we'll
+miss some optimization opportunities, but it should limit the risk.
+
+regards
+
+--
+Tomas Vondra
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Alexander Korotkov <aekorotkov(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2023-12-21 10:53:27
+Message-ID: <CAPpHfdtzaVa7S4onKy3YvttF2rrH5hQNHx9HtcSTLbpjx+MJ+w@mail.gmail.com>
+
+Hi!
+
+On Sun, Oct 1, 2023 at 11:45 AM Andrei Lepikhov
+<a(dot)lepikhov(at)postgrespro(dot)ru> wrote:
+>
+> New version of the patch. Fixed minor inconsistencies and rebased onto
+> current master.
+
+Thank you (and other authors) for working on this subject.  Indeed to
+GROUP BY clauses are order-agnostic.  Reordering them in the most
+suitable order could give up significant query planning benefits.  I
+went through the thread: I see significant work has been already made
+on this patch, the code is quite polished.
+
+I'd like to make some notes.
+
+1) As already mentioned, there is clearly a repetitive pattern for the
+code following after get_useful_group_keys_orderings() calls.  I think
+it would be good to extract it into a separate function.  Please, do
+this as a separate patch coming before the group-by patch. That would
+simplify the review.
+
+2) I wonder what planning overhead this patch could introduce?  Could
+you try to measure the worst case?  What if we have a table with a lot
+of indexes and a long list of group-by clauses partially patching
+every index.  This should give us an understanding on whether we need
+a separate GUC to control this feature.
+
+3) I see that get_useful_group_keys_orderings() makes 3 calls to
+get_cheapest_group_keys_order() function.  Each time
+get_cheapest_group_keys_order() performs the cost estimate and
+reorders the free keys.  However, cost estimation implies the system
+catalog lookups (that is quite expensive).  I wonder if we could
+change the algorithm.  Could we just sort the group-by keys by cost
+once, save this ordering and then just re-use it.  So, every time we
+need to reorder a group by, we can just pull the required keys to the
+top and use saved ordering for the rest.  I also wonder if we could do
+this once for add_paths_to_grouping_rel() and
+create_partial_grouping_paths() calls.  So, it probably should be
+somewhere in create_ordinary_grouping_paths().
+
+4) I think we can do some optimizations when enable_incremental_sort
+== off.  Then in get_useful_group_keys_orderings() we should only deal
+with input_path fully matching the group-by clause, and try only full
+match of group-by output to the required order.
+
+------
+Regards,
+Alexander Korotkov
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: GROUP BY optimization
+Date: 2023-12-27 03:23:24
+Message-ID: <2414422.1703647404@sss.pgh.pa.us>
+
+Alexander Korotkov <aekorotkov(at)gmail(dot)com> writes:
+> 2) An accurate estimate of the sorting cost is quite a difficult task.
+
+Indeed.
+
+> What if we make a simple rule of thumb that sorting integers and
+> floats is cheaper than sorting numerics and strings with collation C,
+> in turn, that is cheaper than sorting collation-aware strings
+> (probably more groups)?  Within the group, we could keep the original
+> order of items.
+
+I think it's a fool's errand to even try to separate different sort
+column orderings by cost.  We simply do not have sufficiently accurate
+cost information.  The previous patch in this thread got reverted because
+of that (well, also some implementation issues, but mostly that), and
+nothing has happened to make me think that another try will fare any
+better.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: GROUP BY optimization
+Date: 2023-12-27 04:27:39
+Message-ID: <2422164.1703651259@sss.pgh.pa.us>
+
+Alexander Korotkov <aekorotkov(at)gmail(dot)com> writes:
+> On Wed, Dec 27, 2023 at 5:23 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> I think it's a fool's errand to even try to separate different sort
+>> column orderings by cost.
+
+> Besides sorting column orderings by cost, this patch also tries to
+> match GROUP BY pathkeys to input pathkeys and ORDER BY pathkeys.  Do
+> you think there is a chance for the second part if we leave the cost
+> part aside?
+
+I think it's definitely reasonable to try to match up available
+orderings, because that doesn't really require fine distinctions
+of cost: either it matches or it doesn't.  Eliminating a sort step
+entirely is clearly a win.  (Incremental sort complicates this though.
+I doubt our cost model for incremental sorts is any good either, so
+I am not eager to rely on that more heavily.)
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: GROUP BY optimization
+Date: 2023-12-27 05:07:23
+Message-ID: <2426725.1703653643@sss.pgh.pa.us>
+
+Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru> writes:
+> To be clear. In [1], I mentioned we can perform micro-benchmarks and
+> structure costs of operators. At least for fixed-length operators, it is
+> relatively easy.
+
+I repeat what I said: this is a fool's errand.  You will not get
+trustworthy results even for the cases you measured, let alone
+all the rest.  I'd go as far as to say I would not believe your
+microbenchmarks, because they would only apply for one platform,
+compiler, backend build, phase of the moon, etc.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2023-12-28 08:22:47
+Message-ID: <75743fb8-42a1-4017-a108-adea6f027f96@postgrespro.ru>
+
+On 27/12/2023 12:07, Tom Lane wrote:
+> Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru> writes:
+>> To be clear. In [1], I mentioned we can perform micro-benchmarks and
+>> structure costs of operators. At least for fixed-length operators, it is
+>> relatively easy.
+>
+> I repeat what I said: this is a fool's errand.  You will not get
+> trustworthy results even for the cases you measured, let alone
+> all the rest.  I'd go as far as to say I would not believe your
+> microbenchmarks, because they would only apply for one platform,
+> compiler, backend build, phase of the moon, etc.
+
+Thanks for the explanation.
+I removed all cost-related codes. It still needs to be finished; I will
+smooth the code further and rewrite regression tests - many of them
+without cost-dependent reorderings look silly. Also, remember
+Alexander's remarks, which must be implemented, too.
+But already here, it works well. Look:
+
+Preliminaries:
+CREATE TABLE t(x int, y int, z text, w int);
+INSERT INTO t SELECT gs%100,gs%100, 'abc' || gs%10, gs
+   FROM generate_series(1,10000) AS gs;
+CREATE INDEX abc ON t(x,y);
+ANALYZE t;
+SET enable_hashagg = 'off';
+
+This patch eliminates unneeded Sort operation:
+explain SELECT x,y FROM t GROUP BY (x,y);
+explain SELECT x,y FROM t GROUP BY (y,x);
+
+Engages incremental sort:
+explain SELECT x,y FROM t GROUP BY (x,y,z,w);
+explain SELECT x,y FROM t GROUP BY (z,y,w,x);
+explain SELECT x,y FROM t GROUP BY (w,z,x,y);
+explain SELECT x,y FROM t GROUP BY (w,x,z,y);
+
+Works with subqueries:
+explain SELECT x,y
+FROM (SELECT * FROM t ORDER BY x,y,w,z) AS q1
+GROUP BY (w,x,z,y);
+explain SELECT x,y
+FROM (SELECT * FROM t ORDER BY x,y,w,z LIMIT 100) AS q1
+GROUP BY (w,x,z,y);
+
+But arrangement with an ORDER BY clause doesn't work:
+
+DROP INDEX abc;
+explain SELECT x,w,z FROM t GROUP BY (w,x,z) ORDER BY (x,z,w);
+
+I think the reason is that the sort_pathkeys and group_pathkeys are
+physically different structures, and we can't just compare pointers here.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-01-09 09:01:43
+Message-ID: <add93f4d-07d8-4b95-b9be-0d84652a5943@postgrespro.ru>
+
+Here is a new version of GROUP-BY optimization without sort model.
+
+On 21/12/2023 17:53, Alexander Korotkov wrote:
+> I'd like to make some notes.
+>
+> 1) As already mentioned, there is clearly a repetitive pattern for the
+> code following after get_useful_group_keys_orderings() calls.  I think
+> it would be good to extract it into a separate function.  Please, do
+> this as a separate patch coming before the group-by patch. That would
+> simplify the review.
+Done. See patch 0001-*. Unfortunately, extraction of whole cycle isn't
+practical, because it blows out the interface of the routine.
+
+> 2) I wonder what planning overhead this patch could introduce?  Could
+> you try to measure the worst case?  What if we have a table with a lot
+> of indexes and a long list of group-by clauses partially patching
+> every index.  This should give us an understanding on whether we need
+> a separate GUC to control this feature.
+In current implementation I don't anticipate any significant overhead.
+GUC is needed here to allow users adhere their own ordering and to
+disable feature in the case of problems.
+
+> 4) I think we can do some optimizations when enable_incremental_sort
+> == off.  Then in get_useful_group_keys_orderings() we should only deal
+> with input_path fully matching the group-by clause, and try only full
+> match of group-by output to the required order.
+Hm, is it really make sense in current implementation?
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Richard Guo <guofenglinux(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-01-16 02:48:15
+Message-ID: <CAMbWs4-7oUGax4qWUwdiuyPKYKDO-DtKrcPedmjbPZyC-uYYrg@mail.gmail.com>
+
+On Mon, Jan 15, 2024 at 3:56 PM Alexander Korotkov <aekorotkov(at)gmail(dot)com>
+wrote:
+
+> On Mon, Jan 15, 2024 at 8:42 AM Richard Guo <guofenglinux(at)gmail(dot)com>
+> wrote:
+> > On Mon, Jan 15, 2024 at 8:20 AM Alexander Korotkov <aekorotkov(at)gmail(dot)com>
+> wrote:
+> >>
+> >> Thank you for providing the test case relevant for this code change.
+> >> The revised patch incorporating this change is attached.  Now the
+> >> patchset looks good to me.  I'm going to push it if there are no
+> >> objections.
+> >
+> > Seems I'm late for the party.  Can we hold for several more days?  I'd
+> > like to have a review on this patch.
+>
+> Sure, NP.  I'll hold it till your review.
+
+Thanks.  Appreciate that.
+
+I have briefly reviewed this patch and here are some comments.
+
+* When trying to match the ordering of GROUP BY to that of ORDER BY in
+get_useful_group_keys_orderings, this patch checks against the length of
+path->pathkeys.  This does not make sense.  I guess this is a typo and
+the real intention is to check against root->sort_pathkeys.
+
+[... 3 diff lines omitted ...]
+*path)
+                                           root->num_groupby_pathkeys);
+
+        if (n > 0 &&
+-           (enable_incremental_sort || n == list_length(path->pathkeys)))
++           (enable_incremental_sort || n ==
+list_length(root->sort_pathkeys)))
+
+However, I think this is also incorrect.  When incremental sort is
+disabled, it is reasonable to consider reordering the GROUP BY keys only
+if the number of matching pathkeys is equal to the length of
+root->group_pathkeys i.e. if 'n == list_length(root->group_pathkeys)'.
+
+* When the original ordering of GROUP BY keys matches the path's
+pathkeys or ORDER BY keys, get_useful_group_keys_orderings would
+generate duplicate PathKeyInfos.  Consequently, this duplication would
+lead to the creation and addition of identical paths multiple times.
+This is not great.  Consider the query below:
+
+create table t (a int, b int);
+create index on t (a, b);
+set enable_hashagg to off;
+
+explain select count(*) from t group by a, b;
+                                    QUERY PLAN
+----------------------------------------------------------------------------------
+ GroupAggregate  (cost=0.15..97.27 rows=226 width=16)
+   Group Key: a, b
+   ->  Index Only Scan using t_a_b_idx on t  (cost=0.15..78.06 rows=2260
+width=8)
+(3 rows)
+
+The same path with group keys {a, b} is created and added twice.
+
+* Part of the work performed in this patch overlaps with that of
+preprocess_groupclause.  They are both trying to adjust the ordering of
+the GROUP BY keys to match ORDER BY.  I wonder if it would be better to
+perform this work only once.
+
+* When reordering the GROUP BY keys, I think the following checks need
+some improvements.
+
++       /*
++        * Since 1349d27 pathkey coming from underlying node can be in the
++        * root->group_pathkeys but not in the processed_groupClause. So, we
++        * should be careful here.
++        */
++       sgc = get_sortgroupref_clause_noerr(pathkey->pk_eclass->ec_sortref,
++                                           *group_clauses);
++       if (!sgc)
++           /* The grouping clause does not cover this pathkey */
++           break;
+
+I think we need to check or assert 'pathkey->pk_eclass->ec_sortref' is
+valid before calling get_sortgroupref_clause_noerr with it.  Also, how
+can we guarantee that the returned GROUP BY item is sortable?  Should we
+check that with OidIsValid(sgc->sortop)?
+
+Thanks
+Richard
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-01-18 09:48:54
+Message-ID: <f7a8729d-86d4-43ad-8b68-a7a3ace9d0fc@postgrespro.ru>
+
+On 16/1/2024 22:05, Alexander Korotkov wrote:
+> On Tue, Jan 16, 2024 at 4:48 AM Richard Guo <guofenglinux(at)gmail(dot)com> wrote:
+>> * When trying to match the ordering of GROUP BY to that of ORDER BY in
+>> get_useful_group_keys_orderings, this patch checks against the length of
+>> path->pathkeys.  This does not make sense.  I guess this is a typo and
+>> the real intention is to check against root->sort_pathkeys.
+Thanks! It is really my blunder - fresh look works.
+>>
+>> --- a/src/backend/optimizer/path/pathkeys.c
+>> +++ b/src/backend/optimizer/path/pathkeys.c
+>> @@ -504,7 +504,7 @@ get_useful_group_keys_orderings(PlannerInfo *root, Path *path)
+>>                                             root->num_groupby_pathkeys);
+>>
+>>          if (n > 0 &&
+>> -           (enable_incremental_sort || n == list_length(path->pathkeys)))
+>> +           (enable_incremental_sort || n == list_length(root->sort_pathkeys)))
+>>
+>> However, I think this is also incorrect.  When incremental sort is
+>> disabled, it is reasonable to consider reordering the GROUP BY keys only
+>> if the number of matching pathkeys is equal to the length of
+>> root->group_pathkeys i.e. if 'n == list_length(root->group_pathkeys)'.
+>
+> Hmm... Why should this be list_length(root->group_pathkeys) while
+> we're targeting root->sort_pathkeys.  I yet changed that to
+> list_length(root->sort_pathkeys).
+I think, in the first case, when we are trying to arrange group-by keys
+according to underlying pathkeys with incremental sort = off, it makes
+sense to do if we fetch all group-by keys regardless of a more or equal
+number of path keys the incoming path contains. The code and test case
+are in step1.txt.
+>
+>> * When the original ordering of GROUP BY keys matches the path's
+>> pathkeys or ORDER BY keys, get_useful_group_keys_orderings would
+>> generate duplicate PathKeyInfos.  Consequently, this duplication would
+>> lead to the creation and addition of identical paths multiple times.
+>> This is not great.  Consider the query below:
+>>
+>> create table t (a int, b int);
+>> create index on t (a, b);
+>> set enable_hashagg to off;
+>>
+>> explain select count(*) from t group by a, b;
+>>                                      QUERY PLAN
+>> ----------------------------------------------------------------------------------
+>>   GroupAggregate  (cost=0.15..97.27 rows=226 width=16)
+>>     Group Key: a, b
+>>     ->  Index Only Scan using t_a_b_idx on t  (cost=0.15..78.06 rows=2260 width=8)
+>> (3 rows)
+>>
+>> The same path with group keys {a, b} is created and added twice.
+>
+> I tried to address that.
+>
+>> * Part of the work performed in this patch overlaps with that of
+>> preprocess_groupclause.  They are both trying to adjust the ordering of
+>> the GROUP BY keys to match ORDER BY.  I wonder if it would be better to
+>> perform this work only once.
+>
+> Andrei, could you take a look.
+As I see, the PathKeyInfo list often contains duplicated pathkeys,
+coming from either sort_pathkeys or path->pathkeys orderings. So, I can
+propose to check duplicates each time (see step2.txt in attachment).
+>
+>> * When reordering the GROUP BY keys, I think the following checks need
+>> some improvements.
+>>
+>> +       /*
+>> +        * Since 1349d27 pathkey coming from underlying node can be in the
+>> +        * root->group_pathkeys but not in the processed_groupClause. So, we
+>> +        * should be careful here.
+>> +        */
+>> +       sgc = get_sortgroupref_clause_noerr(pathkey->pk_eclass->ec_sortref,
+>> +                                           *group_clauses);
+>> +       if (!sgc)
+>> +           /* The grouping clause does not cover this pathkey */
+>> +           break;
+>>
+>> I think we need to check or assert 'pathkey->pk_eclass->ec_sortref' is
+>> valid before calling get_sortgroupref_clause_noerr with it.  Also, how
+>> can we guarantee that the returned GROUP BY item is sortable?  Should we
+>> check that with OidIsValid(sgc->sortop)?
+>
+> Added.
+Reviewed it, looks good.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-01-26 15:09:04
+Message-ID: <CA+TgmoaAGPSzcetRQyBywVk=qSJjBpta5=Qz-1j2XJ5BkgkAVA@mail.gmail.com>
+
+On Tue, Dec 26, 2023 at 10:23 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> I think it's a fool's errand to even try to separate different sort
+> column orderings by cost.  We simply do not have sufficiently accurate
+> cost information.  The previous patch in this thread got reverted because
+> of that (well, also some implementation issues, but mostly that), and
+> nothing has happened to make me think that another try will fare any
+> better.
+
+I'm late to the party, but I'd like to better understand what's being
+argued here. If you're saying that, for some particular planner
+problem, we should prefer a solution that doesn't need to know about
+the relative cost of various sorts over one that does, I agree, for
+exactly the reason that you state: our knowledge of sort costs won't
+be reliable, and we will make mistakes. That's true in lots of
+situations, not just related to sorts,
+because estimation is a hard problem. Heuristics not based on cost are
+going to be, in many cases, more accurate than heuristics based on
+cost. They're also often cheaper, since they often let us reject
+possible approaches very early, without all the bother of a cost
+comparison.
+
+But if you're saying that it's utterly impossible to know whether
+sorting text will be cheaper or more expensive than sorting 4-byte
+integers, and that if a particular problem can be solved only by
+knowing which one is cheaper we should just give up, then I disagree.
+In the absence of any other information, it must be right, at the very
+least, to bank on varlena data types being more expensive to sort than
+fixed-length data types. How much more expensive is hard to know,
+because toasted blobs are going to be more expensive to sort than
+short varlenas. But even before you reach the comparison function, a
+pass-by-value datum has a significantly lower access cost than a
+pass-by-reference datum. The fact that the pass-by-reference value
+might be huge only compounds the problem.
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-01-26 15:38:23
+Message-ID: <783171.1706283503@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> On Tue, Dec 26, 2023 at 10:23 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> I think it's a fool's errand to even try to separate different sort
+>> column orderings by cost.  We simply do not have sufficiently accurate
+>> cost information.  The previous patch in this thread got reverted because
+>> of that (well, also some implementation issues, but mostly that), and
+>> nothing has happened to make me think that another try will fare any
+>> better.
+
+> I'm late to the party, but I'd like to better understand what's being
+> argued here.
+
+What I am saying is that we don't have sufficiently accurate cost
+information to support the sort of logic that got committed and
+reverted before.  I did not mean to imply that it's not possible
+to have such info, only that it is not present today.  IOW, what
+I'm saying is that if you want to write code that tries to make
+a cost-based preference of one sorting over another, you *first*
+need to put in a bunch of legwork to create more accurate cost
+numbers.  Trying to make such logic depend on the numbers we have
+today is just going to result in garbage in, garbage out.
+
+Sadly, that's not a small task:
+
+* We'd need to put effort into assigning more realistic procost
+values --- preferably across the board, not just comparison functions.
+As long as all the comparison functions have procost 1.0, you're
+just flying blind.
+
+* As you mentioned, there'd need to be some accounting for the
+likely size of varlena inputs, and especially whether they might
+be toasted.
+
+* cost_sort knows nothing of the low-level sort algorithm improvements
+we've made in recent years, such as abbreviated keys.
+
+That's a lot of work, and I think it has to be done before we try
+to build infrastructure on top, not afterwards.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-02-02 02:02:35
+Message-ID: <3046975.1706839355@sss.pgh.pa.us>
+
+Alexander Korotkov <aekorotkov(at)gmail(dot)com> writes:
+> I'm going to push this if there are no objections.
+
+One of the test cases added by this commit has not been very
+stable in the buildfarm.  Latest example is here:
+
+https://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=prion&dt=2024-02-01%2021%3A28%3A04
+
+and I've seen similar failures intermittently on other machines.
+
+I'd suggest building this test atop a table that is more stable
+than pg_class.  You're just waving a red flag in front of a bull
+if you expect stable statistics from that during a regression run.
+Nor do I see any particular reason for pg_class to be especially
+suited to the test.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Richard Guo <guofenglinux(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-02-02 03:32:17
+Message-ID: <CAMbWs4_NF0stupM8guasC_yCJxdTvRqm3a+JLarjvAxcH314TQ@mail.gmail.com>
+
+On Fri, Feb 2, 2024 at 10:02 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+
+> Alexander Korotkov <aekorotkov(at)gmail(dot)com> writes:
+> > I'm going to push this if there are no objections.
+>
+> One of the test cases added by this commit has not been very
+> stable in the buildfarm.  Latest example is here:
+>
+>
+> https://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=prion&dt=2024-02-01%2021%3A28%3A04
+>
+> and I've seen similar failures intermittently on other machines.
+>
+> I'd suggest building this test atop a table that is more stable
+> than pg_class.  You're just waving a red flag in front of a bull
+> if you expect stable statistics from that during a regression run.
+> Nor do I see any particular reason for pg_class to be especially
+> suited to the test.
+
+Yeah, it's not a good practice to use pg_class in this place.  While
+looking through the test cases added by this commit, I noticed some
+other minor issues that are not great.  Such as
+
+* The table 'btg' is inserted with 10000 tuples, which seems a bit
+expensive for a test.  I don't think we need such a big table to test
+what we want.
+
+* I don't see why we need to manipulate GUC max_parallel_workers and
+max_parallel_workers_per_gather.
+
+* I think we'd better write the tests with the keywords being all upper
+or all lower.  A mixed use of upper and lower is not great. Such as in
+
+    explain (COSTS OFF) SELECT x,y FROM btg GROUP BY x,y,z,w;
+
+* Some comments for the test queries are not easy to read.
+
+* For this statement
+
+    CREATE INDEX idx_y_x_z ON btg(y,x,w);
+
+I think the index name would cause confusion.  It creates an index on
+columns y, x and w, but the name indicates an index on y, x and z.
+
+I'd like to write a draft patch for the fixes.
+
+Thanks
+Richard
+<!-- horizontal-rule -->
+
+From: Maxim Orlov <orlovmg(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-02-21 15:08:54
+Message-ID: <CACG=ezaYM1tr6Lmp8PRH1aeZq=rBKXEoTwgzMcLaD5MPhfW0Lg@mail.gmail.com>
+
+Hi!
+
+Another issue on test introduced in 0452b461bc405. I think it may be
+unstable in some circumstances.
+For example, if we'll try to use different BLCKSZ. See, I've made a little
+change in the number of tuples to be inserted:
+
+$ git diff
+[... 1 diff lines omitted ...]
+b/src/test/regress/sql/aggregates.sql
+index d6ed5d0eff..414078d4ec 100644
+[... 3 diff lines omitted ...]
+   i % 100 AS y,
+   'abc' || i % 10 AS z,
+   i AS w
+-FROM generate_series(1,10000) AS i;
++FROM generate_series(1,11900) AS i;
+ CREATE INDEX btg_x_y_idx ON btg(x,y);
+ ANALYZE btg;
+
+And the bulk extension is kicked, so we got zeroed pages in the relation.
+The plane is also changed,
+switched to seq scan from index scan:
+[... 1 diff lines omitted ...]
+   i % 100 AS y,
+   'abc' || i % 10 AS z,
+   i AS w
+-FROM generate_series(1,10000) AS i;
++FROM generate_series(1,11900) AS i;
+ CREATE INDEX btg_x_y_idx ON btg(x,y);
+ ANALYZE btg;
+ -- GROUP BY optimization by reorder columns by frequency
+[... 3 diff lines omitted ...]
+ explain (COSTS OFF) SELECT x,y FROM btg GROUP BY x,y,z,w;
+-                   QUERY PLAN
+--------------------------------------------------
++          QUERY PLAN
++------------------------------
+  Group
+    Group Key: x, y, z, w
+-   ->  Incremental Sort
++   ->  Sort
+          Sort Key: x, y, z, w
+-         Presorted Key: x, y
+-         ->  Index Scan using btg_x_y_idx on btg
+-(6 rows)
++         ->  Seq Scan on btg
++(5 rows)
+... and so on.
+
+So, my proposal is simple. I think we need not just "ANALYZE btg", but
+"VACUUM ANALYZE btg", to get rid of zeroed pages in this particular
+case. PFA corresponding patch.
+
+--
+Best regards,
+Maxim Orlov.
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-11 23:44:42
+Message-ID: <266850.1712879082@sss.pgh.pa.us>
+
+I'm late to the party, and I apologize for not having paid attention
+to this thread for months ... but I am wondering why 0452b461b got
+committed.  It seems to add a substantial amount of complexity and
+planner cycles in return for not much.  The reason why I'm dubious
+about it can be found in this comment that the patch deleted:
+
+- * In principle it might be interesting to consider other orderings of the
+- * GROUP BY elements, which could match the sort ordering of other
+- * possible plans (eg an indexscan) and thereby reduce cost.  We don't
+- * bother with that, though.  Hashed grouping will frequently win anyway.
+
+Indeed, if you remove the
+
+SET enable_hashagg = off;
+SET enable_seqscan = off;
+
+lines added to aggregates.sql, you find that every single one of the
+test cases added there changes plan, except for the one case that is
+there to prove that the planner *doesn't* pick this type of plan.
+That shows that the planner doesn't believe any of the plans developed
+here are cheaper than other alternatives it would normally consider
+(usually HashAgg).  So it sure seems like we're spending a lot of
+effort on uninteresting plans.  Maybe this is an artifact of testing
+against toy tables and a useful win could be shown on bigger tables,
+but I don't see any indication in the thread that anyone actually
+demonstrated that.
+
+I might hold still for this patch anyway if the patch were simpler
+and more obviously correct, but there are scary bits in it:
+
+* The very first hunk causes get_eclass_for_sort_expr to have
+side-effects on existing EquivalenceClass data structures.
+What is the argument that that's not going to cause problems?
+At the very least it introduces asymmetry, in that the first
+caller wins the chance to change the EC's ec_sortref and later
+callers won't be able to.
+
+* I'm pretty unconvinced by group_keys_reorder_by_pathkeys (which
+I notice has already had one band-aid added to it since commit).
+In particular, it seems to believe that the pathkeys and clauses
+lists match one-for-one, but I seriously doubt that that invariant
+remains guaranteed after the cleanup steps
+
+    /* append the remaining group pathkeys (will be treated as not sorted) */
+    *group_pathkeys = list_concat_unique_ptr(new_group_pathkeys,
+                                             *group_pathkeys);
+    *group_clauses = list_concat_unique_ptr(new_group_clauses,
+                                            *group_clauses);
+
+For that to be reliable, the SortGroupClauses added to
+new_group_clauses in the main loop have to be exactly those
+that are associated with the same pathkeys in the old lists.
+I doubt that that's necessarily true in the presence of redundant
+grouping clauses.  (Maybe we can't get here with any redundant
+grouping clauses, but still, we don't really guarantee uniqueness of
+SortGroupClauses, much less that they are never copied which is what
+you need if you want to believe that pointer equality is sufficient
+for de-duping here.  PathKeys are explicitly made to be safe to compare
+pointer-wise, but I know of no such guarantee for SortGroupClauses.)
+
+* It seems like root->processed_groupClause no longer has much to do
+with the grouping behavior, which is scary given how much code still
+believes that it does.  I suspect there are bugs lurking there, and
+am not comforted by the fact that the patch changed exactly nothing
+in the pathnodes.h documentation of that field.  This comment looks
+pretty silly now too:
+
+            /* Preprocess regular GROUP BY clause, if any */
+            root->processed_groupClause = list_copy(parse->groupClause);
+
+What "preprocessing" is going on there?  This comment was adequate
+before, when the code line invoked preprocess_groupclause which had
+a bunch of commentary; but now it has to stand on its own and it's
+not doing a great job of that.
+
+* Speaking of pathnodes.h, PathKeyInfo is a pretty uninformative node
+type name, and the comments provided for it are not going to educate
+anybody.  What is the "association" between the pathkeys and clauses?
+I guess the clauses are supposed to be SortGroupClauses, but not all
+pathkeys match up to SortGroupClauses, so what then?  This is very
+underspecified, and fuzzy thinking about data structures tends to lead
+to bugs.
+
+So I'm quite afraid that there are still bugs lurking here.
+What's more, given that the plans this patch makes apparently
+seldom win when you don't put a thumb on the scales, it might
+take a very long time to isolate those bugs.  If the patch
+produces a faulty plan (e.g. not sorted properly) we'd never
+notice if that plan isn't chosen, and even if it is chosen
+it probably wouldn't produce anything as obviously wrong as
+a crash.
+
+If this patch were producing better results I'd be more excited
+about putting more work into it.  But on the basis of what I'm
+seeing right now, I think maybe we ought to give up on it.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-12 05:05:14
+Message-ID: <8f06a452-55f7-4b72-bb9f-c1f3df44b94b@postgrespro.ru>
+
+On 4/12/24 06:44, Tom Lane wrote:
+> If this patch were producing better results I'd be more excited
+> about putting more work into it.  But on the basis of what I'm
+> seeing right now, I think maybe we ought to give up on it.
+First, thanks for the deep review - sometimes, only a commit gives us a
+chance to get such observation :))).
+On a broader note, introducing automatic group-by-order choosing is a
+step towards training the optimiser to handle poorly tuned incoming
+queries. While it's true that this may initially impact performance,
+it's crucial to weigh the potential benefits. So, beforehand, we should
+agree: Is it worth it?
+If yes, I would say I see how often hashing doesn't work in grouping.
+Sometimes because of estimation errors, sometimes because grouping
+already has sorted input, sometimes in analytical queries when planner
+doesn't have enough memory for hashing. In analytical cases, the only
+way to speed up queries sometimes is to be smart with features like
+IncrementalSort and this one.
+About low efficiency. Remember the previous version of the GROUP-BY
+optimisation - we disagreed on operator costs and the cost model in
+general. In the current version, we went the opposite - adding small
+features step-by-step. The current commit contains an integral part of
+the feature and is designed for safely testing the approach and adding
+more profitable parts like choosing group-by-order according to distinct
+values or unique indexes on grouping columns.
+I have passed through the code being steered by the issues explained in
+detail. I see seven issues. Two of them definitely should be scrutinised
+right now, and I'm ready to do that.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-16 05:59:35
+Message-ID: <17037754-f187-4138-8285-0e2bfebd0dea@postgrespro.ru>
+
+On 4/12/24 06:44, Tom Lane wrote:
+> * The very first hunk causes get_eclass_for_sort_expr to have
+> side-effects on existing EquivalenceClass data structures.
+> What is the argument that that's not going to cause problems?
+> At the very least it introduces asymmetry, in that the first
+> caller wins the chance to change the EC's ec_sortref and later
+> callers won't be able to.
+Let me resolve issues bit by bit.
+Addressing your first note, 'asymmetry,' I discovered this part of the
+code. Before the 8d83a5d, it could cause some artefacts, but since then,
+a kind of asymmetry has been introduced into the GROUP-BY clause list.
+As you can see in the attached patch, GROUP-BY reordering works even
+when the asymmetry of the 8d83a5d chooses different keys.
+
+At the same time, I agree that implicitly setting anything in an
+exporting function, which should just look up for EC, is a questionable
+coding style. To avoid possible usage issues (in extensions, for
+example), I propose setting it up afterwards, explicitly forcing this
+action by input parameter - see my attempt in the attachment.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-17 03:11:59
+Message-ID: <a663f0f6-cbf6-49aa-af2e-234dc6768a07@postgrespro.ru>
+
+On 4/12/24 06:44, Tom Lane wrote:
+> * I'm pretty unconvinced by group_keys_reorder_by_pathkeys (which
+> I notice has already had one band-aid added to it since commit).
+> In particular, it seems to believe that the pathkeys and clauses
+> lists match one-for-one, but I seriously doubt that that invariant
+> remains guaranteed after the cleanup steps
+>
+>      /* append the remaining group pathkeys (will be treated as not sorted) */
+>      *group_pathkeys = list_concat_unique_ptr(new_group_pathkeys,
+>                                               *group_pathkeys);
+>      *group_clauses = list_concat_unique_ptr(new_group_clauses,
+>                                              *group_clauses);
+>
+> For that to be reliable, the SortGroupClauses added to
+> new_group_clauses in the main loop have to be exactly those
+> that are associated with the same pathkeys in the old lists.
+> I doubt that that's necessarily true in the presence of redundant
+> grouping clauses.  (Maybe we can't get here with any redundant
+> grouping clauses, but still, we don't really guarantee uniqueness of
+> SortGroupClauses, much less that they are never copied which is what
+> you need if you want to believe that pointer equality is sufficient
+> for de-duping here.  PathKeys are explicitly made to be safe to compare
+> pointer-wise, but I know of no such guarantee for SortGroupClauses.)
+I spent a lot of time inventing situations with SortGroupClause
+duplicates. Unfortunately, it looks impossible so far. But because we
+really don't guarantee uniqueness, I changed the code to survive in this
+case. Also, I added assertion checking to be sure we don't have logical
+mistakes here - see attachment.
+About the band-aid mentioned above - as I see, 4169850 introduces the
+same trick in planner.c. So, it looks like result of design of the
+current code.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-18 05:01:13
+Message-ID: <50c1c1dc-057c-421b-a1f4-62622c7afe61@postgrespro.ru>
+
+On 4/12/24 06:44, Tom Lane wrote:
+> * It seems like root->processed_groupClause no longer has much to do
+> with the grouping behavior, which is scary given how much code still
+> believes that it does.  I suspect there are bugs lurking there, and
+1. Analysing the code, processed_groupClause is used in:
+- adjust_foreign_grouping_path_cost - to decide, do we need to add cost
+of sort to the foreign grouping.
+- just for replacing relids during SJE process.
+- create_groupingsets_plan(), preprocess_grouping_sets,
+remove_useless_groupby_columns - we don't apply this feature in the case
+of grouping sets.
+- get_number_of_groups - estimation shouldn't depend on the order of
+clauses.
+- create_grouping_paths - to analyse hashability of grouping clause
+- make_group_input_target, make_partial_grouping_target - doesn't depend
+on the order of clauses
+planner.c: add_paths_to_grouping_rel, create_partial_grouping_paths - in
+the case of hash grouping.
+
+So, the only case we can impact current behavior lies in the
+postgres_fdw. But here we don't really know which plan will be chosen
+during planning on foreign node and stay the same behavior is legal for me.
+> am not comforted by the fact that the patch changed exactly nothing
+> in the pathnodes.h documentation of that field.  This comment looks
+> pretty silly now too:
+>
+>              /* Preprocess regular GROUP BY clause, if any */
+>              root->processed_groupClause = list_copy(parse->groupClause);
+>
+> What "preprocessing" is going on there?  This comment was adequate
+> before, when the code line invoked preprocess_groupclause which had
+> a bunch of commentary; but now it has to stand on its own and it's
+> not doing a great job of that.
+Thanks for picking this place. I fixed it.
+More interesting here is that we move decisions on the order of group-by
+clauses to the stage, where we already have underlying subtree and
+incoming path keys. In principle, we could return the preprocessing
+routine and arrange GROUP-BY with the ORDER-BY clause as it was before.
+But looking into the code, I found only one reason to do this:
+adjust_group_pathkeys_for_groupagg. Curious about how much profit we get
+here, I think we can discover it later with no hurry. A good outcome
+here will be a test case that can show the importance of arranging
+GROUP-BY and ORDER-BY at an early stage.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: jian he <jian(dot)universality(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-19 10:44:44
+Message-ID: <CACJufxFPKxYtH4J-Pi-63yz0=sHTaB8pzj8covUSxr=uW9qYmQ@mail.gmail.com>
+
+On Thu, Apr 18, 2024 at 6:58 PM Alexander Korotkov <aekorotkov(at)gmail(dot)com> wrote:
+>
+> Thank you for the fixes you've proposed.  I didn't look much into
+> details yet, but I think the main concern Tom expressed in [1] is
+> whether the feature is reasonable at all.  I think at this stage the
+> most important thing is to come up with convincing examples showing
+> how huge performance benefits it could cause.  I will return to this
+> later today and will try to provide some convincing examples.
+>
+
+hi.
+I found a case where it improved performance.
+
++-- GROUP BY optimization by reorder columns
++CREATE TABLE btg AS SELECT
++ i % 100 AS x,
++ i % 100 AS y,
++ 'abc' || i % 10 AS z,
++ i AS w
++FROM generate_series(1,10000) AS i;
++CREATE INDEX abc ON btg(x,y);
++ANALYZE btg;
++
+I change
++FROM generate_series(1,10000) AS i;
+to
++ FROM generate_series(1, 1e6) AS i;
+
+Then I found out about these 2 queries performance improved a lot.
+A: explain(analyze) SELECT count(*) FROM btg GROUP BY w, x, y, z ORDER
+BY y, x \watch i=0.1 c=10
+B: explain(analyze) SELECT count(*) FROM btg GROUP BY w, x, z, y ORDER
+BY y, x, z, w \watch i=0.1 c=10
+
+set (enable_seqscan,enable_hashagg) from on to off:
+queryA execution time from 1533.013 ms to 533.430 ms
+queryB execution time from 1996.817 ms to 497.020 ms
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-22 03:51:02
+Message-ID: <7a338db0-df0d-4e2e-ba29-abf4893f41e8@postgrespro.ru>
+
+On 4/12/24 06:44, Tom Lane wrote:
+> If this patch were producing better results I'd be more excited
+> about putting more work into it.  But on the basis of what I'm
+> seeing right now, I think maybe we ought to give up on it.
+Let me show current cases where users have a profit with this tiny
+improvement (see queries and execution results in query.sql):
+1. 'Not optimised query text' — when we didn't consider group-by
+ordering during database development.
+2. 'Accidental pathkeys' - we didn't see any explicit orderings, but
+accidentally, the planner used merge join that caused some orderings and
+we can utilise it.
+3. 'Uncertain scan path' — We have options regarding which index to use,
+and because of that, we can't predict the optimal group-by ordering
+before the start of query planning.
+4. 'HashAgg V/S GroupAgg' — sometimes, the GroupAgg strategy outperforms
+HashAgg just because we don't need any ordering procedure at all.
+
+And the last thing here — this code introduces the basics needed to add
+more sophisticated strategies, like ordering according to uniqueness or
+preferring to set constant-width columns first in grouping.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Alexander Korotkov <aekorotkov(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-22 22:19:59
+Message-ID: <CAPpHfdvyWLMGwvxaf=7KAp-z-4mxbSH8ti2f6mNOQv5metZFzg@mail.gmail.com>
+
+Hi!
+
+On Thu, Apr 18, 2024 at 1:57 PM Alexander Korotkov <aekorotkov(at)gmail(dot)com> wrote:
+> Thank you for the fixes you've proposed.  I didn't look much into
+> details yet, but I think the main concern Tom expressed in [1] is
+> whether the feature is reasonable at all.  I think at this stage the
+> most important thing is to come up with convincing examples showing
+> how huge performance benefits it could cause.  I will return to this
+> later today and will try to provide some convincing examples.
+
+I took a fresh look at 0452b461b, and have the following thoughts:
+1) Previously, preprocess_groupclause() tries to reorder GROUP BY
+clauses to match the required ORDER BY order.  It only reorders if
+GROUP BY pathkeys are the prefix of ORDER BY pathkeys or vice versa.
+So, both of them need to be satisfied by one ordering.  0452b461b also
+tries to match GROUP BY clauses to ORDER BY clauses, but takes into
+account an incremental sort.  Actually, instead of removing
+preprocess_groupclause(), we could just teach it to take incremental
+sort into account.
+2) The get_useful_group_keys_orderings() function takes into account 3
+orderings of pathkeys and clauses: original order as written in GROUP
+BY, matching ORDER BY clauses as much as possible, and matching the
+input path as much as possible.  Given that even before 0452b461b,
+preprocess_groupclause() could change the original order of GROUP BY
+clauses, so we don't need to distinguish the first two.  We could just
+consider output of new preprocess_groupclause() taking into account an
+incremental sort and the ordering matching the input path as much as
+possible.  This seems like significant simplification.
+
+Let me also describe my thoughts about the justification of the
+feature itself.  As Tom pointed upthread, Sort + Grouping is generally
+unlikely faster than Hash Aggregate.  The main point of this feature
+is being able to match the order of GROUP BY clauses to the order of
+the input path.  That input path could be Index Scan or Subquery.
+Let's concentrate on Index Scan.  Index Scan can give us the required
+order, so we can do grouping without Sort or with significantly
+cheaper Incremental Sort.  That could be much faster than Hash
+Aggregate.  But if we scan the full table (or its significant
+fraction), Index Scan is typically much more expensive than Sequential
+Scan because of random page access.  However, there are cases when
+Index Scan could be cheaper.
+1) If the heap row is wide and the index contains all the required
+columns, Index Only Scan can be cheaper than Sequential Scan because
+of lesser volume.
+2) If the query predicate is selective enough and matches the index,
+Index Scan might be significantly cheaper.  One may say that if the
+query predicate is selective enough then there are not that many
+matching rows, so aggregating them either way isn't a big deal anyway.
+However, given that data volumes are growing tremendously, it's not
+hard to imagine that the index selected a small fraction of table
+rows, but they are still enough to be costly for aggregating.
+Therefore, I think there are significant cases where matching GROUP BY
+clauses to the order of the input path could give a substantial
+improvement over Hash Aggregate.
+
+While there are some particular use-cases by Jian He, I hope that
+above could give some rationale.
+
+------
+Regards,
+Alexander Korotkov
+<!-- horizontal-rule -->
+
+From: jian he <jian(dot)universality(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-04-24 06:25:22
+Message-ID: <CACJufxGt99nZ+nir+aB6pFQ=K8oNiHAQ3OELqSbGMqNxok8nxA@mail.gmail.com>
+
+hi.
+I found an interesting case.
+
+CREATE TABLE t1 AS
+  SELECT (i % 10)::numeric AS x,(i % 10)::int8 AS y,'abc' || i % 10 AS
+z, i::int4 AS w
+  FROM generate_series(1, 100) AS i;
+CREATE INDEX t1_x_y_idx ON t1 (x, y);
+ANALYZE t1;
+SET enable_hashagg = off;
+SET enable_seqscan = off;
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY x,z,y,w;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY x,w,y,z;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY x,z,w,y;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY x,w,z,y;
+the above part will use:
+  ->  Incremental Sort
+         Sort Key: x, $, $, $
+         Presorted Key: x
+         ->  Index Scan using t1_x_y_idx on t1
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY z,y,w,x;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY w,y,z,x;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY y,z,x,w;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY y,w,x,z;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY y,x,z,w;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 GROUP BY y,x,w,z;
+
+these will use:
+  ->  Incremental Sort
+         Sort Key: x, y, $, $
+         Presorted Key: x, y
+         ->  Index Scan using t1_x_y_idx on t1
+
+I guess this is fine, but not optimal?
+<!-- horizontal-rule -->
+
+From: Andrei Lepikhov <a(dot)lepikhov(at)postgrespro(dot)ru>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-05-21 09:01:19
+Message-ID: <282f19f0-cbae-4233-9344-07307c044696@postgrespro.ru>
+
+On 20/5/2024 15:54, jian he wrote:
+> As mentioned previously,
+> both A and B can use Incremental Sort, set_cheapest will choose the A
+> instead of B,
+> because A step generated path **first** satisfies increment sort.
+Yeah, I agree with your analysis.
+Looking into the cost_incremental_sort, I see that we have ten
+group_tuples. This value doesn't depend on how many presorted keys (1 or
+2) we use. This is caused by default estimation.
+Given the current circumstances, it seems unlikely that we can make any
+significant changes without introducing a new sort cost model that
+accounts for the number of sorted columns.
+
+--
+regards,
+Andrei Lepikhov
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Alexander Korotkov <aekorotkov(at)gmail(dot)com>
+Subject: Re: POC: GROUP BY optimization
+Date: 2024-05-27 12:41:25
+Message-ID: <CAPpHfdvbxK3nszdk6YXWpV7p+P+pGOQhpKTxJ3xME3uD+qZmXg@mail.gmail.com>
+
+Hi!
+
+On Tue, Apr 23, 2024 at 1:19 AM Alexander Korotkov <aekorotkov(at)gmail(dot)com> wrote:
+> On Thu, Apr 18, 2024 at 1:57 PM Alexander Korotkov <aekorotkov(at)gmail(dot)com> wrote:
+> > Thank you for the fixes you've proposed.  I didn't look much into
+> > details yet, but I think the main concern Tom expressed in [1] is
+> > whether the feature is reasonable at all.  I think at this stage the
+> > most important thing is to come up with convincing examples showing
+> > how huge performance benefits it could cause.  I will return to this
+> > later today and will try to provide some convincing examples.
+>
+> I took a fresh look at 0452b461b, and have the following thoughts:
+> 1) Previously, preprocess_groupclause() tries to reorder GROUP BY
+> clauses to match the required ORDER BY order.  It only reorders if
+> GROUP BY pathkeys are the prefix of ORDER BY pathkeys or vice versa.
+> So, both of them need to be satisfied by one ordering.  0452b461b also
+> tries to match GROUP BY clauses to ORDER BY clauses, but takes into
+> account an incremental sort.  Actually, instead of removing
+> preprocess_groupclause(), we could just teach it to take incremental
+> sort into account.
+> 2) The get_useful_group_keys_orderings() function takes into account 3
+> orderings of pathkeys and clauses: original order as written in GROUP
+> BY, matching ORDER BY clauses as much as possible, and matching the
+> input path as much as possible.  Given that even before 0452b461b,
+> preprocess_groupclause() could change the original order of GROUP BY
+> clauses, so we don't need to distinguish the first two.  We could just
+> consider output of new preprocess_groupclause() taking into account an
+> incremental sort and the ordering matching the input path as much as
+> possible.  This seems like significant simplification.
+>
+> Let me also describe my thoughts about the justification of the
+> feature itself.  As Tom pointed upthread, Sort + Grouping is generally
+> unlikely faster than Hash Aggregate.  The main point of this feature
+> is being able to match the order of GROUP BY clauses to the order of
+> the input path.  That input path could be Index Scan or Subquery.
+> Let's concentrate on Index Scan.  Index Scan can give us the required
+> order, so we can do grouping without Sort or with significantly
+> cheaper Incremental Sort.  That could be much faster than Hash
+> Aggregate.  But if we scan the full table (or its significant
+> fraction), Index Scan is typically much more expensive than Sequential
+> Scan because of random page access.  However, there are cases when
+> Index Scan could be cheaper.
+> 1) If the heap row is wide and the index contains all the required
+> columns, Index Only Scan can be cheaper than Sequential Scan because
+> of lesser volume.
+> 2) If the query predicate is selective enough and matches the index,
+> Index Scan might be significantly cheaper.  One may say that if the
+> query predicate is selective enough then there are not that many
+> matching rows, so aggregating them either way isn't a big deal anyway.
+> However, given that data volumes are growing tremendously, it's not
+> hard to imagine that the index selected a small fraction of table
+> rows, but they are still enough to be costly for aggregating.
+> Therefore, I think there are significant cases where matching GROUP BY
+> clauses to the order of the input path could give a substantial
+> improvement over Hash Aggregate.
+>
+> While there are some particular use-cases by Jian He, I hope that
+> above could give some rationale.
+
+I've assembled patches in this thread into one patchset.
+0001 The patch fixing asymmetry in setting EquivalenceClass.ec_sortref
+by Andrei [1].  I've revised comments and wrote the commit message.
+0002 The patch for handling duplicates of SortGroupClause.  I didn't
+get the sense of Andrei implementation.  It seems to care about
+duplicate pointers in group clauses list.  But the question is the
+equal SortGroupClause's comprising different pointers.  I think we
+should group duplicate SortGroupClause's together as
+preprocess_groupclause() used to do.  Reimplemented patch to do so.
+0003 Rename PathKeyInfo to GroupByOrdering by Andres [3].  I only
+revised comments and wrote the commit message.
+0004 Turn back preprocess_groupclause() for the reason I described upthread [4].
+
+Any thoughts?
+
+Links.
+1. https://www.postgresql.org/message-id/17037754-f187-4138-8285-0e2bfebd0dea%40postgrespro.ru
+2. https://www.postgresql.org/message-id/a663f0f6-cbf6-49aa-af2e-234dc6768a07%40postgrespro.ru
+3. https://www.postgresql.org/message-id/db0fc3a4-966c-4cec-a136-94024d39212d%40postgrespro.ru
+4. https://www.postgresql.org/message-id/CAPpHfdvyWLMGwvxaf%3D7KAp-z-4mxbSH8ti2f6mNOQv5metZFzg%40mail.gmail.com
+
+------
+Regards,
+Alexander Korotkov
+Supabase

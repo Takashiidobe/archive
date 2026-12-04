@@ -1,0 +1,905 @@
+---
+title: PostgreSQL AIO, Hint Bits, and Stable Page Checksums
+topic: Database systems
+author: 9 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/stj36ea6yyhoxtqkhpieia2z4krnam7qyetc57rfezgk4zgapf@gcnactj4z56m/
+---
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: AIO writes vs hint bits vs checksums
+Date: 2024-09-24 15:55:08
+Message-ID: <stj36ea6yyhoxtqkhpieia2z4krnam7qyetc57rfezgk4zgapf@gcnactj4z56m>
+
+Hi,
+
+Currently we modify pages while just holding a share lock, for hint bit
+writes. Writing a buffer out only requires a share lock. Because of that we
+can't compute checksums and write out pages in-place, as a concurent hint bit
+write can easily corrupt the checksum.
+
+That's not great, but not awful for our current synchronous buffered IO, as
+we only ever have a single page being written out at a time.
+
+However, it becomes a problem even if we just want to write out in chunks
+larger than a single page - we'd need to reserve not just one BLCKSZ sized
+buffer for this, but make it PG_IOV_MAX * BLCKSZ sized. Perhaps still
+tolerable.
+
+With AIO this becomes a considerably bigger issue:
+a) We can't just have one write in progress at a time, but many
+b) To be able to implement AIO using workers the "source" or "target" memory
+   of the IO needs to be in shared memory
+
+Besides that, the need to copy the buffers makes checkpoints with AIO
+noticeably slower when checksums are enabled - it's not the checksum but the
+copy that's the biggest source of the slowdown.
+
+So far the AIO patchset has solved this by introducing a set of "bounce
+buffers", which can be acquired and used as the source/target of IO when doing
+it in-place into shared buffers isn't viable.
+
+I am worried about that solution however, as either acquisition of bounce
+buffers becomes a performance issue (that's how I did it at first, it was hard
+to avoid regressions) or we reserve bounce buffers for each backend, in which
+case the memory overhead for instances with relatively small amount of
+shared_buffers and/or many connections can be significant.
+
+Which lead me down the path of trying to avoid the need for the copy in the
+first place:  What if we don't modify pages while it's undergoing IO?
+
+The naive approach would be to not set hint bits with just a shared lock - but
+that doesn't seem viable at all. For performance we rely on hint bits being
+set and in many cases we'll only encounter the page in shared mode. We could
+implement a conditional lock upgrade to an exclusive lock and do so while
+setting hint bits, but that'd obviously be concerning from a concurrency point
+of view.
+
+What I suspect we might want instead is something inbetween a share and an
+exclusive lock, which is taken while setting a hint bit and which conflicts
+with having an IO in progress.
+
+On first blush it might sound attractive to introduce this on the level of
+lwlocks. However, I doubt that is a good idea - it'd make lwlock.c more
+complicated which would imply overhead for other users, while the precise
+semantics would be fairly specific to buffer locking.  A variant of this would
+be to generalize lwlock.c to allow implementing different kinds of locks more
+easily. But that's a significant project on its own and doesn't really seem
+necessary for this specific project.
+
+What I'd instead like to propose is to implement the right to set hint bits as
+a bit in each buffer's state, similar to BM_IO_IN_PROGRESS. Tentatively I
+named this BM_SETTING_HINTS. It's only allowed to set BM_SETTING_HINTS when
+BM_IO_IN_PROGRESS isn't already set and StartBufferIO has to wait for
+BM_SETTING_HINTS to be unset to start IO.
+
+Naively implementing this, by acquiring and releasing the permission to set
+hint bits in SetHintBits() unfortunately leads to a significant performance
+regression. While the performance is unaffected for OLTPish workloads like
+pgbench (both read and write), sequential scans of unhinted tables regress
+significantly, due to the per-tuple lock acquisition this would imply.
+
+But: We can address this and improve performance over the status quo! Today we
+determine tuple visiblity determination one-by-one, even when checking the
+visibility of an entire page worth of tuples. That's not exactly free. I've
+prototyped checking visibility of an entire page of tuples at once and it
+indeed speeds up visibility checks substantially (in some cases seqscans are
+over 20% faster!).
+
+Once we have page-level visibility checks we can get the right to set hint
+bits once for an entire page instead of doing it for every tuple - with that
+in place the "new approach" of setting hint bits only with BM_SETTING_HINTS
+wins.
+
+Having a page level approach to setting hint bits has other advantages:
+
+E.g. today, with wal_log_hints, we'll log hint bits on the first hint bit set
+on the page and we don't mark a page dirty on hot standby. Which often will
+result in hint bits notpersistently set on replicas until the page is frozen.
+
+Another issue is that we'll often WAL log hint bits for a page (due to hint
+bits being set), just to then immediately log another WAL record for the same
+page (e.g. for pruning), which is obviously wasteful. With a different
+interface we could combine the WAL records for both.
+
+I've not prototyped either, but I'm fairly confident they'd be helpful.
+
+Does this sound like a reasonable idea?  Counterpoints?  If it does sound
+reasonable, I'll clean up my pile of hacks into something
+semi-understandable...
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Noah Misch <noah(at)leadboat(dot)com>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-09-24 19:43:40
+Message-ID: <20240924194340.92.nmisch@google.com>
+
+On Tue, Sep 24, 2024 at 11:55:08AM -0400, Andres Freund wrote:
+> So far the AIO patchset has solved this by introducing a set of "bounce
+> buffers", which can be acquired and used as the source/target of IO when doing
+> it in-place into shared buffers isn't viable.
+>
+> I am worried about that solution however, as either acquisition of bounce
+> buffers becomes a performance issue (that's how I did it at first, it was hard
+> to avoid regressions) or we reserve bounce buffers for each backend, in which
+> case the memory overhead for instances with relatively small amount of
+> shared_buffers and/or many connections can be significant.
+
+> But: We can address this and improve performance over the status quo! Today we
+> determine tuple visiblity determination one-by-one, even when checking the
+> visibility of an entire page worth of tuples. That's not exactly free. I've
+> prototyped checking visibility of an entire page of tuples at once and it
+> indeed speeds up visibility checks substantially (in some cases seqscans are
+> over 20% faster!).
+
+Nice!  It sounds like you refactored the relationship between
+heap_prepare_pagescan() and HeapTupleSatisfiesVisibility() to move the hint
+bit setting upward or the iterate-over-tuples downward.  Is that about right?
+
+> Once we have page-level visibility checks we can get the right to set hint
+> bits once for an entire page instead of doing it for every tuple - with that
+> in place the "new approach" of setting hint bits only with BM_SETTING_HINTS
+> wins.
+
+How did page-level+BM_SETTING_HINTS performance compare to performance of the
+page-level change w/o the BM_SETTING_HINTS change?
+
+> Having a page level approach to setting hint bits has other advantages:
+>
+> E.g. today, with wal_log_hints, we'll log hint bits on the first hint bit set
+> on the page and we don't mark a page dirty on hot standby. Which often will
+> result in hint bits notpersistently set on replicas until the page is frozen.
+
+Nice way to improve that.
+
+> Does this sound like a reasonable idea?  Counterpoints?
+
+I guess the main part left to discuss is index scans or other scan types where
+we'd either not do page-level visibility or we'd do page-level visibility
+including tuples we wouldn't otherwise use.  BM_SETTING_HINTS likely won't
+show up so readily in index scan profiles, but the cost is still there.  How
+should we think about comparing the distributed cost of the buffer header
+manipulations during index scans vs. the costs of bounce buffers?
+
+Thanks,
+nm
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-09-24 20:30:25
+Message-ID: <jo5p5nthb3hxwfj7qifiu2rxk5y3hexbwxs5d6x2jotsvj3bq5@jhtrriubncjb>
+
+Hi,
+
+On 2024-09-24 12:43:40 -0700, Noah Misch wrote:
+> On Tue, Sep 24, 2024 at 11:55:08AM -0400, Andres Freund wrote:
+> > So far the AIO patchset has solved this by introducing a set of "bounce
+> > buffers", which can be acquired and used as the source/target of IO when doing
+> > it in-place into shared buffers isn't viable.
+> >
+> > I am worried about that solution however, as either acquisition of bounce
+> > buffers becomes a performance issue (that's how I did it at first, it was hard
+> > to avoid regressions) or we reserve bounce buffers for each backend, in which
+> > case the memory overhead for instances with relatively small amount of
+> > shared_buffers and/or many connections can be significant.
+>
+> > But: We can address this and improve performance over the status quo! Today we
+> > determine tuple visiblity determination one-by-one, even when checking the
+> > visibility of an entire page worth of tuples. That's not exactly free. I've
+> > prototyped checking visibility of an entire page of tuples at once and it
+> > indeed speeds up visibility checks substantially (in some cases seqscans are
+> > over 20% faster!).
+>
+> Nice!  It sounds like you refactored the relationship between
+> heap_prepare_pagescan() and HeapTupleSatisfiesVisibility() to move the hint
+> bit setting upward or the iterate-over-tuples downward.  Is that about right?
+
+I've tried about five variations, so I don't have one answer to this yet :).
+
+One problem is that having repeated loops doing PageGetItemId(),
+PageGetItem(), ItemIdGetLength() isn't exactly free. To some degree it can be
+hidden by allowing for better superscalar execution, but not entirely.
+
+I've been somewhat confused by the compiler generated code around ItemId
+handling for a while, it looks way more expensive than it should - it
+regularly is a bottleneck due to the sheer number of instructions being
+executed leading to being frontend bound. But never quite looked into it
+deeply enough to figure out what's causing it / how to fix it.
+
+> > Once we have page-level visibility checks we can get the right to set hint
+> > bits once for an entire page instead of doing it for every tuple - with that
+> > in place the "new approach" of setting hint bits only with BM_SETTING_HINTS
+> > wins.
+>
+> How did page-level+BM_SETTING_HINTS performance compare to performance of the
+> page-level change w/o the BM_SETTING_HINTS change?
+
+Just ran that. There probably is a performance difference, but it's small
+(<0.5%) making it somewhat hard to be certain. It looks like the main reason
+for that is ConditionVariableBroadcast() on the iocv shows up even though
+nobody is waiting.
+
+I've been fighting that with AIO as well, so maybe it's time to figure out the
+memory ordering rules that'd allow to check that without a full spinlock
+acquisition.
+
+If we figure it out, we perhaps should use the chance to get rid of
+BM_PIN_COUNT_WAITER...
+
+> > Does this sound like a reasonable idea?  Counterpoints?
+>
+> I guess the main part left to discuss is index scans or other scan types where
+> we'd either not do page-level visibility or we'd do page-level visibility
+> including tuples we wouldn't otherwise use.  BM_SETTING_HINTS likely won't
+> show up so readily in index scan profiles, but the cost is still there.
+
+I could indeed not make it show up in some simple index lookup heavy
+workloads.  I need to try some more extreme cases though (e.g. fetching all
+tuples in a table via an index or having very long HOT chains).
+
+If it's not visible cost-wise compared to all the other costs of index scans -
+does it matter?  If it's not visible it's either because it proportionally is
+very small or because it's completely hidden by superscalar execution.
+
+Another thing I forgot to mention that probably fits into the "tradeoffs"
+bucket: Because BM_SETTING_HINTS would be just a single bit, one backend
+setting hint bits would block out another backend setting hint bits. In most
+situations that'll be fine, or even faster than not doing so due to reducing
+cache line ping-pong, but in cases of multiple backends doing index lookups to
+different unhinted tuples on the same page it could be a bit worse.
+
+But I suspect that's fine because it's hard to believe that you could have
+enough index lookups to unhinted tuples for that to be a bottleneck -
+something has to produce all those unhinted tuples after all, and that's
+rather more expensive. And for single-tuple visibility checks the window in
+which hint bits are set is very small.
+
+> How should we think about comparing the distributed cost of the buffer
+> header manipulations during index scans vs. the costs of bounce buffers?
+
+Well, the cost of bounce buffers would be born as long as postgres is up,
+whereas a not-measurable (if it indeed isn't) cost during index scans wouldn't
+really show up. If there are cases where the cost of the more expensive hint
+bit logic does show up, it'll get a lot harder to weigh.
+
+So far my prototype uses the path that avoids hint bits being set while IO is
+going on all the time, not just when checksums are enabled. We could change
+that, I guess. However, our habit of modifying buffers while IO is going on is
+causing issues with filesystem level checksums as well, as evidenced by the
+fact that debug_io_direct = data on btrfs causes filesystem corruption. So I
+tend to think it'd be better to just stop doing that alltogether (we also do
+that for WAL, when writing out a partial page, but a potential fix there would
+be different, I think).
+
+A thing I forgot to mention: Bounce buffers are kind of an architectural dead
+end, in that we wouln't need them in that form if we get to a threaded
+postgres.
+
+Zooming out (a lot) more: I like the idea of having a way to get the
+permission to perform some kinds of modifications on a page without an
+exlusive lock. While obviously a lot more work, I do think there's some
+potential to have some fast-paths that perform work on a page level without
+blocking out readers. E.g. some simple cases of insert could correctly be done
+without blocking out readers (by ordering the update of the max page offset
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Thomas Munro <thomas(dot)munro(at)gmail(dot)com>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-09-25 00:45:10
+Message-ID: <CA+hUKGL-sZrfwcdme8jERPbn+sGbY13sRCvq8b9Hp=haWpC6fw@mail.gmail.com>
+
+On Wed, Sep 25, 2024 at 8:30 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> Just ran that. There probably is a performance difference, but it's small
+> (<0.5%) making it somewhat hard to be certain. It looks like the main reason
+> for that is ConditionVariableBroadcast() on the iocv shows up even though
+> nobody is waiting.
+
+. o O { Gotta fix that.  Memory barriers might be enough to check for
+empty wait list?, and even in the slow path, atomic wait lists or
+something better than spinlocks... }
+
+> However, our habit of modifying buffers while IO is going on is
+> causing issues with filesystem level checksums as well, as evidenced by the
+> fact that debug_io_direct = data on btrfs causes filesystem corruption. So I
+> tend to think it'd be better to just stop doing that alltogether (we also do
+> that for WAL, when writing out a partial page, but a potential fix there would
+> be different, I think).
+
++many.  Interesting point re the WAL variant.  For the record, here's
+some discussion and a repro for that problem, which Andrew currently
+works around in a build farm animal with mount options:
+
+https://www.postgresql.org/message-id/CA%2BhUKGKSBaz78Fw3WTF3Q8ArqKCz1GgsTfRFiDPbu-j9OFz-jw%40mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Antonin Houska <ah(at)cybertec(dot)at>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-09-25 07:06:15
+Message-ID: <2305.1727247975@antos>
+
+Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+> What I'd instead like to propose is to implement the right to set hint bits as
+> a bit in each buffer's state, similar to BM_IO_IN_PROGRESS. Tentatively I
+> named this BM_SETTING_HINTS. It's only allowed to set BM_SETTING_HINTS when
+> BM_IO_IN_PROGRESS isn't already set and StartBufferIO has to wait for
+> BM_SETTING_HINTS to be unset to start IO.
+>
+> Naively implementing this, by acquiring and releasing the permission to set
+> hint bits in SetHintBits() unfortunately leads to a significant performance
+> regression. While the performance is unaffected for OLTPish workloads like
+> pgbench (both read and write), sequential scans of unhinted tables regress
+> significantly, due to the per-tuple lock acquisition this would imply.
+
+An alternative approach: introduce a flag that tells that the checksum is
+being computed, and disallow setting hint bits when that flag is set. As long
+as the checksum computation takes take much less time than the IO, fewer hint
+bit updates should be rejected.
+
+Of course, SetHintBits() would have to update the checksum too. But if it
+could determine where the hint bit is located in the buffer and if "some
+intermediate state" of the computation was maintained for each page in shared
+buffers, then the checksum update might be cheaper than the initial
+computation. But I'm not sure I understand the algorithm enough.
+
+--
+Antonin Houska
+Web: https://www.cybertec-postgresql.com
+<!-- horizontal-rule -->
+
+From: Heikki Linnakangas <hlinnaka(at)iki(dot)fi>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-10-30 12:16:51
+Message-ID: <bc2183ec-3728-4584-8999-888081760138@iki.fi>
+
+On 24/09/2024 18:55, Andres Freund wrote:
+> What I'd instead like to propose is to implement the right to set hint bits as
+> a bit in each buffer's state, similar to BM_IO_IN_PROGRESS. Tentatively I
+> named this BM_SETTING_HINTS. It's only allowed to set BM_SETTING_HINTS when
+> BM_IO_IN_PROGRESS isn't already set and StartBufferIO has to wait for
+> BM_SETTING_HINTS to be unset to start IO.
+>
+> Naively implementing this, by acquiring and releasing the permission to set
+> hint bits in SetHintBits() unfortunately leads to a significant performance
+> regression. While the performance is unaffected for OLTPish workloads like
+> pgbench (both read and write), sequential scans of unhinted tables regress
+> significantly, due to the per-tuple lock acquisition this would imply.
+
+It'd be nice to implement this without having to set and clear
+BM_SETTING_HINTS every time. Could we put the overhead on the
+FlushBuffer() instead?
+
+How about something like this:
+
+To set hint bits:
+
+1. Lock page in SHARED mode.
+2. Read BM_IO_IN_PROGRESS
+3. If !BM_IO_IN_PROGRESS, set hint bits, otherwise don't
+4. Unlock page
+
+To flush a buffer:
+
+1. Lock page in SHARED mode
+2. Set BM_IO_IN_PROGRESS
+3. Read the lock count on the buffer lock, to see if we're the only locker.
+4. If anyone else is holding the lock, upgrade it to exclusive mode, and
+immediately downgrade back to share mode.
+5. calculate CRC, flush the buffer
+6. Clear BM_IO_IN_PROGRESS and unlock page.
+
+This goes back to the idea of adding LWLock support for this, but the
+amount of changes could be pretty small. The missing operation we don't
+have today is reading the share-lock count on the lock in step 3. That
+seems simple to add.
+
+Acquiring the exclusive lock in step 4 is just a way to wait for all the
+existing share-lockers to release the lock. You wouldn't need to block
+new share-lockers. We have LW_WAIT_UNTIL_FREE, which is almost what we
+need, but it currently ignores share-lockers. So doing this "properly"
+would require more changes to LWLocks. Briefly acquiring an exclusive
+lock seems acceptable though.
+
+> But: We can address this and improve performance over the status quo! Today we
+> determine tuple visiblity determination one-by-one, even when checking the
+> visibility of an entire page worth of tuples.
+
+Yes, batching the visibility checks makes sense in any case.
+
+--
+Heikki Linnakangas
+Neon (https://neon.tech)
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-10-30 13:58:30
+Message-ID: <j526lwnbudqijis6e4qtiwsmr3ldy4c6jghti3cqkeo34xrh63@hmidtdwn6vxp>
+
+Hi,
+
+Thanks for the quick review!
+
+On 2024-10-30 14:16:51 +0200, Heikki Linnakangas wrote:
+> On 24/09/2024 18:55, Andres Freund wrote:
+> > What I'd instead like to propose is to implement the right to set hint bits as
+> > a bit in each buffer's state, similar to BM_IO_IN_PROGRESS. Tentatively I
+> > named this BM_SETTING_HINTS. It's only allowed to set BM_SETTING_HINTS when
+> > BM_IO_IN_PROGRESS isn't already set and StartBufferIO has to wait for
+> > BM_SETTING_HINTS to be unset to start IO.
+> >
+> > Naively implementing this, by acquiring and releasing the permission to set
+> > hint bits in SetHintBits() unfortunately leads to a significant performance
+> > regression. While the performance is unaffected for OLTPish workloads like
+> > pgbench (both read and write), sequential scans of unhinted tables regress
+> > significantly, due to the per-tuple lock acquisition this would imply.
+>
+> It'd be nice to implement this without having to set and clear
+> BM_SETTING_HINTS every time.
+
+True - but it's worth noting that we only need to set BM_SETTING_HINTS if
+there are any hint bits that need to be set. So in the most common paths we
+won't need to deal with it at all.
+
+> Could we put the overhead on the FlushBuffer()
+> instead?
+>
+> How about something like this:
+>
+> To set hint bits:
+>
+> 1. Lock page in SHARED mode.
+> 2. Read BM_IO_IN_PROGRESS
+> 3. If !BM_IO_IN_PROGRESS, set hint bits, otherwise don't
+> 4. Unlock page
+>
+> To flush a buffer:
+>
+> 1. Lock page in SHARED mode
+> 2. Set BM_IO_IN_PROGRESS
+> 3. Read the lock count on the buffer lock, to see if we're the only locker.
+> 4. If anyone else is holding the lock, upgrade it to exclusive mode, and
+> immediately downgrade back to share mode.
+> 5. calculate CRC, flush the buffer
+> 6. Clear BM_IO_IN_PROGRESS and unlock page.
+>
+> This goes back to the idea of adding LWLock support for this, but the amount
+> of changes could be pretty small. The missing operation we don't have today
+> is reading the share-lock count on the lock in step 3. That seems simple to
+> add.
+
+I've played around with a bunch of ideas like this. There are two main
+reasons I didn't like them that much in the end:
+
+1) The worst case latency impacts seemed to make them not that
+   interesting. A buffer that is heavily contended with share locks might not
+   get down to zero share lockers for quite a while. That's not a problem for
+   individual FlushBuffer() calls, but it could very well add up to a decent
+   sized delay for something like a checkpoint that has to flush a lot of
+   buffers.
+
+   Waiting for all pre-existing share lockers is easier said than done. We
+   don't record the acquisition order anywhere and a share-lock release won't
+   wake anybody if the lockcount doesn't reach zero. Changing that wouldn't
+   exactly be free and the cost would be born by all lwlock users.
+
+2) They are based on holding an lwlock. But it's actually quite conceivable
+   that we'd want to set something hint-bit-like without any lock, as we
+   e.g. currently do for freespace/. That would work with something like the
+   approach I chose here, but not if we rely on lwlocks.
+
+   E.g. with a bit of work we could actually do sequential scans without
+   blocking concurrent buffer modifications by carefully ordering when
+   pd_lower is modified and making sure that tuple header fields are written
+   in a sensible order.
+
+> Acquiring the exclusive lock in step 4 is just a way to wait for all the
+> existing share-lockers to release the lock. You wouldn't need to block new
+> share-lockers. We have LW_WAIT_UNTIL_FREE, which is almost what we need, but
+> it currently ignores share-lockers. So doing this "properly" would require
+> more changes to LWLocks. Briefly acquiring an exclusive lock seems
+> acceptable though.
+
+I don't think LW_WAIT_UNTIL_FREE is that easily extended to cover something
+like this, because share lockers can acquire/release the lock without waking
+anybody. And changing that would be rather expensive for everyone...
+
+> > But: We can address this and improve performance over the status quo! Today we
+> > determine tuple visiblity determination one-by-one, even when checking the
+> > visibility of an entire page worth of tuples.
+>
+> Yes, batching the visibility checks makes sense in any case.
+
+Cool. The wins by doing that are noticeable...
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Jeff Davis <pgsql(at)j-davis(dot)com>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-10-30 17:47:35
+Message-ID: <6886ce07fed3da018b043dab6bab025db40e9e12.camel@j-davis.com>
+
+On Tue, 2024-09-24 at 11:55 -0400, Andres Freund wrote:
+> What I suspect we might want instead is something inbetween a share
+> and an
+> exclusive lock, which is taken while setting a hint bit and which
+> conflicts
+> with having an IO in progress.
+
+I am starting to wonder if a shared content locks are really the right
+concept at all. It makes sense for simple mutexes, but we are already
+more complex than that, and you are suggesting adding on to that
+complexity. Which I agree is a good idea, I'm just wondering if we
+could go even further.
+
+The README states that a shared lock is necessary for visibility
+checking, but can we just be more careful with the ordering and
+atomicity of visibility changes in the page?
+
+ * carefully order reads and writes of xmin/xmax/hints (would
+   that create too many read barriers in the tqual.c code?)
+ * write line pointer after tuple is written
+
+We would still have pins and cleanup locks to prevent data removal.
+We'd have the logic you suggest that would prevent modification during
+IO. And there would still need to be an exclusive content locks so that
+two inserts don't try to allocate the same line pointer, or lock the
+same tuple.
+
+If PD_ALL_VISIBLE is set it's even simpler.
+
+Am I missing some major hazards?
+
+Regards,
+	Jeff Davis
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-10-30 18:11:52
+Message-ID: <yvcwpovzlfmmrnwlnlwb3g26fcogluolgjrqarotwxxxi4z2o4@5vx7p3lczkpf>
+
+Hi,
+
+On 2024-10-30 10:47:35 -0700, Jeff Davis wrote:
+> On Tue, 2024-09-24 at 11:55 -0400, Andres Freund wrote:
+> > What I suspect we might want instead is something inbetween a share
+> > and an
+> > exclusive lock, which is taken while setting a hint bit and which
+> > conflicts
+> > with having an IO in progress.
+>
+> I am starting to wonder if a shared content locks are really the right
+> concept at all. It makes sense for simple mutexes, but we are already
+> more complex than that, and you are suggesting adding on to that
+> complexity.
+
+What I am proposing isn't making the content lock more complicated, it's
+orthogonal to the content lock.
+
+> Which I agree is a good idea, I'm just wondering if we could go even
+> further.
+>
+> The README states that a shared lock is necessary for visibility
+> checking, but can we just be more careful with the ordering and
+> atomicity of visibility changes in the page?
+>
+>  * carefully order reads and writes of xmin/xmax/hints (would
+>    that create too many read barriers in the tqual.c code?)
+>  * write line pointer after tuple is written
+
+It's possible, but it'd be a lot of work.  And you wouldn't need to just do
+this for heap, but all the indexes too, to make progress on the
+don't-set-hint-bits-during-io front.  So I don't think it makes sense to tie
+these things together.
+
+I do think that it's an argument for not importing all the complexity into
+lwlock.c though.
+
+> We would still have pins and cleanup locks to prevent data removal.
+
+As-is cleanup locks only work in coordination with content locks. While
+cleanup is ongoing we need to prevent anybody from starting to look at the
+page - without acquiring something like a shared lock that's not easy.
+
+> We'd have the logic you suggest that would prevent modification during
+> IO. And there would still need to be an exclusive content locks so that
+> two inserts don't try to allocate the same line pointer, or lock the
+> same tuple.
+>
+> If PD_ALL_VISIBLE is set it's even simpler.
+>
+> Am I missing some major hazards?
+
+I don't think anything fundamental, but it's a decidedly nontrivial amount of
+work.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-11-01 18:10:54
+Message-ID: <xbxhku5bpfyzq4b3kng32dtwhjtq6e4cmfjxxiabo434p6wadi@to4dfk4i4mok>
+
+Hi,
+
+On 2024-10-30 09:58:30 -0400, Andres Freund wrote:
+> On 2024-10-30 14:16:51 +0200, Heikki Linnakangas wrote:
+> > Could we put the overhead on the FlushBuffer()
+> > instead?
+> >
+> > How about something like this:
+> >
+> > To set hint bits:
+> >
+> > 1. Lock page in SHARED mode.
+> > 2. Read BM_IO_IN_PROGRESS
+> > 3. If !BM_IO_IN_PROGRESS, set hint bits, otherwise don't
+> > 4. Unlock page
+> >
+> > To flush a buffer:
+> >
+> > 1. Lock page in SHARED mode
+> > 2. Set BM_IO_IN_PROGRESS
+> > 3. Read the lock count on the buffer lock, to see if we're the only locker.
+> > 4. If anyone else is holding the lock, upgrade it to exclusive mode, and
+> > immediately downgrade back to share mode.
+> > 5. calculate CRC, flush the buffer
+> > 6. Clear BM_IO_IN_PROGRESS and unlock page.
+> >
+> > This goes back to the idea of adding LWLock support for this, but the amount
+> > of changes could be pretty small. The missing operation we don't have today
+> > is reading the share-lock count on the lock in step 3. That seems simple to
+> > add.
+>
+> I've played around with a bunch of ideas like this. There are two main
+> reasons I didn't like them that much in the end:
+>
+> 1) The worst case latency impacts seemed to make them not that
+>    interesting. A buffer that is heavily contended with share locks might not
+>    get down to zero share lockers for quite a while. That's not a problem for
+>    individual FlushBuffer() calls, but it could very well add up to a decent
+>    sized delay for something like a checkpoint that has to flush a lot of
+>    buffers.
+>
+>    Waiting for all pre-existing share lockers is easier said than done. We
+>    don't record the acquisition order anywhere and a share-lock release won't
+>    wake anybody if the lockcount doesn't reach zero. Changing that wouldn't
+>    exactly be free and the cost would be born by all lwlock users.
+>
+> 2) They are based on holding an lwlock. But it's actually quite conceivable
+>    that we'd want to set something hint-bit-like without any lock, as we
+>    e.g. currently do for freespace/. That would work with something like the
+>    approach I chose here, but not if we rely on lwlocks.
+>
+>    E.g. with a bit of work we could actually do sequential scans without
+>    blocking concurrent buffer modifications by carefully ordering when
+>    pd_lower is modified and making sure that tuple header fields are written
+>    in a sensible order.
+
+I still don't like this idea a whole lot - but perhaps we could get reduce the
+overhead of my proposal some, to get closer to yours. When setting hint bits
+for many tuples on a page the overhead of my approach is neglegible, but when doing it
+for individual tuples it's a bit less neglegible.
+
+We can reduce the efficiency difference substantially by adding a bufmgr.c API
+that set hints on a page. That function can set the hint bit while holding the
+buffer header lock, and therefore doesn't need to set BM_SETTING_HINTS and
+thus also doesn't need to do resowner.c accounting.
+
+To see the worst case overhead, I
+a) disabling the "batch" optimization
+b) disabled checksums, as that otherwise would hide small efficiency
+   differences
+c) used an unlogged table
+
+and measured the performance difference for a previously-unhinted sequential
+scan of a narrow table that immediately discards all tuples due to OFFSET -
+afaict the worst case for the proposed new behaviour.
+
+Previously this was 30.8% slower than master. Now it's only 1.9% slower.
+
+With the batch optimization enabled, the patchset is 7.5% faster.
+
+I also looked at the performance impact on scans that cannot use the batched
+approach. The worst case I could think of was a large ordered indexscan of a
+previously unhinted table.
+
+For an IOS, the performance difference is a slowdown of 0.65%.
+
+But the difference being so small is partially just due to IOS being
+considerably slower than a plain index scan when all tuples need to be fetched
+from the table (we need to address that...). Forcing a non-IOS IOS scan using
+enable_indexonlyscan, I get a slowdown of 5.0%.
+
+Given that this is an intentionally pathological workload - there's no IO /
+the workload is CPU bound, yet the data is only ever accessed once, with a
+query that doesn't ever actually look at the data - I'm quite happy with that.
+
+As soon as I make it a query that actually uses the data, the difference
+vanishes in the noise.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2024-11-19 17:15:58
+Message-ID: <76cimgfclkp3obxi5kdfw2dzgdmhkngvkozc3bidhn2s3posyh@4vus26rw65ja>
+
+Hi,
+
+On 2024-11-01 14:10:54 -0400, Andres Freund wrote:
+> I still don't like this idea a whole lot - but perhaps we could get reduce the
+> overhead of my proposal some, to get closer to yours. When setting hint bits
+> for many tuples on a page the overhead of my approach is neglegible, but when doing it
+> for individual tuples it's a bit less neglegible.
+>
+> We can reduce the efficiency difference substantially by adding a bufmgr.c API
+> that set hints on a page. That function can set the hint bit while holding the
+> buffer header lock, and therefore doesn't need to set BM_SETTING_HINTS and
+> thus also doesn't need to do resowner.c accounting.
+>
+> To see the worst case overhead, I
+> a) disabling the "batch" optimization
+> b) disabled checksums, as that otherwise would hide small efficiency
+>    differences
+> c) used an unlogged table
+>
+> and measured the performance difference for a previously-unhinted sequential
+> scan of a narrow table that immediately discards all tuples due to OFFSET -
+> afaict the worst case for the proposed new behaviour.
+>
+> Previously this was 30.8% slower than master. Now it's only 1.9% slower.
+>
+> With the batch optimization enabled, the patchset is 7.5% faster.
+>
+>
+> I also looked at the performance impact on scans that cannot use the batched
+> approach. The worst case I could think of was a large ordered indexscan of a
+> previously unhinted table.
+>
+> For an IOS, the performance difference is a slowdown of 0.65%.
+>
+> But the difference being so small is partially just due to IOS being
+> considerably slower than a plain index scan when all tuples need to be fetched
+> from the table (we need to address that...). Forcing a non-IOS IOS scan using
+> enable_indexonlyscan, I get a slowdown of 5.0%.
+
+The attached patchset implements this approach and a few additional
+optimizations:
+
+- The hint bit functions now take care of marking the buffer dirty, this saves
+  one trip through bufmgr.c and eventually could be used to remove one atomic
+  operation. It also looks cleaner imo.
+
+- I had not removed the page copying from XLogSaveBufferForHint(), changing
+  that does make the patchset faster even in the index-scan scan, if a hint
+  bit log needs to be emitted.
+
+  XLogSaveBufferForHint() should probably use XLogRegisterBuffer() instead of
+  XLogRegisterBlock(), but we'd need to adjust assertions...
+
+- I added a patch to optimize LockBufHdr() by avoiding init_local_spin_delay()
+  in the common path. With this applied on *both sides*, the regression
+  vanishes (but see more below).
+
+I've not fully polished the later patches, I would like to get some agreement
+on the approach before doing that.
+
+I spent an unhealthily large amouunt of time trying to benchmark this. Largely
+because there's some very odd bimodal performance distribution that I can't
+figure out. I benchmarked a whole-table indexscan on an unhinted relation. IFF
+testing a WAL logged relation, there are two different "centers" on a graph of
+latencies of individual benchmark times.
+
+This happens even on master, on a quiesced system, with the database on tmpfs,
+turbo mode disabled etc. On two different systems. Unfortunately there are
+fairly long stretches of time where I see one duration, which makes it hard to
+just tackle this by running the benchmark for long.
+
+I settled for just comparing both the slow and the fast times separately.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Nico Williams <nico(at)cryptonector(dot)com>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2025-04-01 15:29:31
+Message-ID: <Z+wGW60YBQE3n+rJ@ubby>
+
+On Wed, Oct 30, 2024 at 02:16:51PM +0200, Heikki Linnakangas wrote:
+> Acquiring the exclusive lock in step 4 is just a way to wait for all the
+> existing share-lockers to release the lock. You wouldn't need to block new
+> share-lockers. We have LW_WAIT_UNTIL_FREE, which is almost what we need, but
+> it currently ignores share-lockers. So doing this "properly" would require
+> more changes to LWLocks. Briefly acquiring an exclusive lock seems
+> acceptable though.
+
+The problem is starvation.  For this you really want something more like
+rwlocks that do not have the writer starvation problem.  But rwlocks
+have other problems too, like in this case forcing readers to wait.
+
+What you want here is something more like a barrier where readers that
+did not see that the page has BM_IO_IN_PROGRESS set get to act as though
+it's not set while readers that did see that the page has
+BM_IO_IN_PROGRESS set don't, and the process that did set that bit gets
+to wait for the first set of readers all without blocking the second set
+of readers.  That's something akin to an rwlock, but better -- in fact,
+it resembles RCU.
+
+Nico
+--
+<!-- horizontal-rule -->
+
+From: Maxim Orlov <orlovmg(at)gmail(dot)com>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2025-10-27 11:48:43
+Message-ID: <CACG=ezYQf0Np-DN0DYehYoisVRiRK1RnmZFkr-0d8RoD1NUBXQ@mail.gmail.com>
+
+On Wed, 13 Aug 2025 at 22:38, Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+>
+> Pushed the test with these changes.
+
+I think there is one thing that could be improved here. The isolation
+test index-killtuples (377b7ab1452) adds a new dependency:
+contrib/btree_gin. contrib/btree_gist. This must be taken into
+account in the makefile.
+
+Prior to this patch, isolation tests could be carried out independently
+using "make check -C src/test/isolation", but they now require make
+check-world to execute successfully, otherwise this test fails with:
+====
+ step create_ext_btree_gist: CREATE EXTENSION btree_gist;
++ERROR:  extension "btree_gist" is not available
+ step create_gist: CREATE INDEX kill_prior_tuple_gist ON kill_prior_tuple
+USING gist (key);
++ERROR:  data type integer has no default operator class for access method
+"gist"
+ step flush: SELECT FROM pg_stat_force_next_flush();
+====
+
+--
+Best regards,
+Maxim Orlov.
+<!-- horizontal-rule -->
+
+From: Michael Paquier <michael(at)paquier(dot)xyz>
+Subject: Re: AIO writes vs hint bits vs checksums
+Date: 2025-10-28 04:06:53
+Message-ID: <aQBBXR6O6JNGuZeK@paquier.xyz>
+
+On Mon, Oct 27, 2025 at 02:48:43PM +0300, Maxim Orlov wrote:
+> I think there is one thing that could be improved here. The isolation
+> test index-killtuples (377b7ab1452) adds a new dependency:
+> contrib/btree_gin. contrib/btree_gist. This must be taken into
+> account in the makefile.
+
+Also mentioned here:
+https://postgr.es/m/aKJsWedftW7UX1WM@paquier.xyz
+
+It looks that the conclusion would be to move this test into its own
+test module to avoid the external contrib/ dependency in
+src/test/isolation/, as duplicated Makefile rules in
+src/test/isolation/Makefile are unpleasant.
+--
+Michael

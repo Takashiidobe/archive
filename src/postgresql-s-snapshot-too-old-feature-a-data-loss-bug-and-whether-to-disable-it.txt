@@ -1,0 +1,2835 @@
+---
+title: 'PostgreSQL’s “Snapshot Too Old” Feature: A Data-Loss Bug and Whether to Disable
+  It'
+topic: Database systems
+author: 9 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/20200401064008.qob7bfnnbu4w5cw4@alap3.anarazel.de/
+---
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 06:40:08
+Message-ID: <20200401064008.qob7bfnnbu4w5cw4@alap3.anarazel.de>
+
+Hi,
+
+Sorry, this mail is somewhat long. But I think it's important that at
+least a few committers read it, since I think we're going to have to
+make some sort of call about what to do.
+
+I am trying to change the snapshot too old infrastructure so it
+cooperates with my snapshot scalability patch. While trying to
+understand the code sufficiently, I think I found a fairly serious
+issue:
+
+To map the time-based old_snapshot_threshold to an xid that can be used
+as a cutoff for heap_page_prune(), we maintain a ringbuffer of
+old_snapshot_threshold + 10 entries in
+oldSnapshotControlData->xid_by_minute[]. TransactionIdLimitedForOldSnapshots()
+uses that to (at least that's the goal) increase the horizon used for
+pruning.
+
+The problem is that there's no protection again the xids in the
+ringbuffer getting old enough to wrap around. Given that practical uses
+of old_snapshot_threshold are likely to be several hours to several
+days, that's not particularly hard to hit.
+
+That then has the consequence that we can use an xid that's either from
+"from the future" (if bigger than the current xid), or more recent than
+appropriate (if it wrapped far enough to be below nextxid, but not yet
+older than OldestXmin) as the OldestXmin argument to heap_page_prune().
+
+Which in turn means that we can end up pruning much more recently
+removed rows than intended.
+
+While that'd be bad on its own, the big problem is that we won't detect
+that case on access, in contrast to the way old_snapshot_threshold is
+intended to work. The reason for that is detecting these errors happens
+on the basis of timestamps - which obviously do not wrap around.
+
+This made me want to try to reproduce the problem to at least some
+degree. But I hit another wall: I can't make head or tails out of the
+values in the xid_by_minute[] mapping.
+
+I added some debug output to print the mapping before/after changes by
+MaintainOldSnapshotTimeMapping() (note that I used timestamps relative
+to the server start in minutes/seconds to make it easier to interpret).
+
+And the output turns out to be something like:
+
+WARNING:  old snapshot mapping at "before update" with head ts: 7, current entries: 8 max entries: 15, offset: 0
+  entry 0 (ring 0): min 7: xid 582921233
+  entry 1 (ring 1): min 8: xid 654154155
+  entry 2 (ring 2): min 9: xid 661972949
+  entry 3 (ring 3): min 10: xid 666899382
+  entry 4 (ring 4): min 11: xid 644169619
+  entry 5 (ring 5): min 12: xid 644169619
+  entry 6 (ring 6): min 13: xid 644169619
+  entry 7 (ring 7): min 14: xid 644169619
+
+WARNING:  head 420 s: updating existing bucket 4 for sec 660 with xmin 666899382
+
+WARNING:  old snapshot mapping at "after update" with head ts: 7, current entries: 8 max entries: 15, offset: 0
+  entry 0 (ring 0): min 7: xid 582921233
+  entry 1 (ring 1): min 8: xid 654154155
+  entry 2 (ring 2): min 9: xid 661972949
+  entry 3 (ring 3): min 10: xid 666899382
+  entry 4 (ring 4): min 11: xid 666899382
+  entry 5 (ring 5): min 12: xid 644169619
+  entry 6 (ring 6): min 13: xid 644169619
+  entry 7 (ring 7): min 14: xid 644169619
+
+It's pretty obvious that the xids don't make a ton of sense, I think:
+They're not monotonically ordered. The same values exist multiple times,
+despite xids being constantly used. Also, despite the ringbuffer
+supposedly having 15 entries (that's snapshot_too_old = 5min + the 10 we
+always add), and the workload having run for 14min, we only have 8
+entries.
+
+Then a bit later we get:
+
+WARNING:  old snapshot mapping at "before update" with head ts: 7, current entries: 8 max entries: 15, offset: 0
+  entry 0 (ring 0): min 7: xid 582921233
+  entry 1 (ring 1): min 8: xid 654154155
+  entry 2 (ring 2): min 9: xid 661972949
+  entry 3 (ring 3): min 10: xid 666899382
+  entry 4 (ring 4): min 11: xid 666899382
+  entry 5 (ring 5): min 12: xid 666899382
+  entry 6 (ring 6): min 13: xid 666899382
+  entry 7 (ring 7): min 14: xid 666899382
+
+WARNING:  head 420 s: filling 8 buckets starting at 0 for sec 900 with xmin 666899382
+WARNING:  old snapshot mapping at "after update" with head ts: 15, current entries: 15 max entries: 15, offset: 1
+  entry 0 (ring 1): min 15: xid 654154155
+  entry 1 (ring 2): min 16: xid 661972949
+  entry 2 (ring 3): min 17: xid 666899382
+  entry 3 (ring 4): min 18: xid 666899382
+  entry 4 (ring 5): min 19: xid 666899382
+  entry 5 (ring 6): min 20: xid 666899382
+  entry 6 (ring 7): min 21: xid 666899382
+  entry 7 (ring 8): min 22: xid 666899382
+  entry 8 (ring 9): min 23: xid 666899382
+  entry 9 (ring 10): min 24: xid 666899382
+  entry 10 (ring 11): min 25: xid 666899382
+  entry 11 (ring 12): min 26: xid 666899382
+  entry 12 (ring 13): min 27: xid 666899382
+  entry 13 (ring 14): min 28: xid 666899382
+  entry 14 (ring 0): min 29: xid 666899382
+
+At a later point we then enter the "Advance is so far that all old data
+is junk; start over." branch, and just reset the whole mapping:
+  entry 0 (ring 0): min 30: xid 866711525
+
+The problem, as far as I can tell, is that
+oldSnapshotControl->head_timestamp appears to be intended to be the
+oldest value in the ring. But we update it unconditionally in the "need
+a new bucket, but it might not be the very next one" branch of
+MaintainOldSnapshotTimeMapping().
+
+While there's not really a clear-cut comment explaining whether
+head_timestamp() is intended to be the oldest or the newest timestamp,
+it seems to me that the rest of the code treats it as the "oldest"
+timestamp.
+
+TransactionId
+TransactionIdLimitedForOldSnapshots(TransactionId recentXmin,
+                                    Relation relation)
+...
+        ts = AlignTimestampToMinuteBoundary(ts)
+            - (old_snapshot_threshold * USECS_PER_MINUTE);
+...
+                LWLockAcquire(OldSnapshotTimeMapLock, LW_SHARED);
+
+                if (oldSnapshotControl->count_used > 0
+                    && ts >= oldSnapshotControl->head_timestamp)
+                {
+                    int         offset;
+
+                    offset = ((ts - oldSnapshotControl->head_timestamp)
+                              / USECS_PER_MINUTE);
+                    if (offset > oldSnapshotControl->count_used - 1)
+                        offset = oldSnapshotControl->count_used - 1;
+                    offset = (oldSnapshotControl->head_offset + offset)
+                        % OLD_SNAPSHOT_TIME_MAP_ENTRIES;
+                    xlimit = oldSnapshotControl->xid_by_minute[offset];
+
+                    if (NormalTransactionIdFollows(xlimit, recentXmin))
+                        SetOldSnapshotThresholdTimestamp(ts, xlimit);
+                }
+
+                LWLockRelease(OldSnapshotTimeMapLock);
+
+So we wind ts back by old_snapshot_threshold minutes. Then check that
+that's still newer than oldSnapshotControl->head_timestamp - which
+clearly can't be the case if it were the newest ts. And as far as I can
+tell the indexing code also only makes sense if head_timestamp is the
+oldest timestamp.
+
+This would mean that most cases the old_snapshot_threshold feature is
+active it would cause corruption: We'd not trigger errors on access,
+because the timestamp set with SetOldSnapshotThresholdTimestamp() would
+not actually match the xids used to limit.  But:
+
+It turns out to be somewhat hard to get
+TransactionIdLimitedForOldSnapshots() to actually do something. Because
+oldSnapshotControl->head_timestamp is updated much more often than it
+should, the ts >= oldSnapshotControl->head_timestamp condition will
+often prevent the limiting code from being hit.
+
+But it's not very unlikely either. Due to the update of head_timestamp
+to the current timestamp, we'll enter the "existing mapping; advance xid
+if possible" branch for up to OLD_SNAPSHOT_TIME_MAP_ENTRIES times. Which
+means we can hit it for
+/*
+ * The structure used to map times to TransactionId values for the "snapshot
+ * too old" feature must have a few entries at the tail to hold old values;
+ * otherwise the lookup will often fail and the expected early pruning or
+ * vacuum will not usually occur.  It is best if this padding is for a number
+ * of minutes greater than a thread would normally be stalled, but it's OK if
+ * early vacuum opportunities are occasionally missed, so there's no need to
+ * use an extreme value or get too fancy.  10 minutes seems plenty.
+ */
+#define OLD_SNAPSHOT_PADDING_ENTRIES 10
+#define OLD_SNAPSHOT_TIME_MAP_ENTRIES (old_snapshot_threshold + OLD_SNAPSHOT_PADDING_ENTRIES)
+
+10 minutes, I think. There's some other ways too, but they're much less
+likely.
+
+Note that once the issue has been hit once, future
+SetOldSnapshotThresholdTimestamp() calls that don't hit those 10 minutes
+will also return a corrupted horizon, because
+oldSnapshotControl->threshold_xid will have the wrong value, which then
+will be used:
+		/*
+		 * Failsafe protection against vacuuming work of active transaction.
+		 *
+		 * This is not an assertion because we avoid the spinlock for
+		 * performance, leaving open the possibility that xlimit could advance
+		 * and be more current; but it seems prudent to apply this limit.  It
+		 * might make pruning a tiny bit less aggressive than it could be, but
+		 * protects against data loss bugs.
+		 */
+		if (TransactionIdIsNormal(latest_xmin)
+			&& TransactionIdPrecedes(latest_xmin, xlimit))
+			xlimit = latest_xmin;
+
+		if (NormalTransactionIdFollows(xlimit, recentXmin))
+			return xlimit;
+
+As far as I can tell, this code has been wrong since the feature has
+been committed.  The tests don't show a problem, because none of this
+code is reached when old_snapshot_threshold = 0 (which has no real world
+use, it's purely for testing).
+
+I really don't know what to do here. The feature never worked and will
+silently cause wrong query results. Fixing it seems like a pretty large
+task - there's a lot more bugs. But ripping out a feature in stable
+branches is pretty bad too.
+
+Before figuring out the above, I spent the last several days trying to
+make this feature work with my snapshot scalability patch. Trying to
+avoid regressing old_snapshot_threshold behaviour / performance. But not
+it seems to me that there's no actual working feature that can be
+preserved.
+
+I am really tired.
+
+Andres.
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 14:01:07
+Message-ID: <CA+TgmoYXpzx0JeunZcGiyStEq9NtHjzwOgrf=gfR4fReAa70UQ@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 2:40 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> The problem is that there's no protection again the xids in the
+> ringbuffer getting old enough to wrap around. Given that practical uses
+> of old_snapshot_threshold are likely to be several hours to several
+> days, that's not particularly hard to hit.
+
+Presumably this could be fixed by changing it to use FullTransactionId.
+
+> The problem, as far as I can tell, is that
+> oldSnapshotControl->head_timestamp appears to be intended to be the
+> oldest value in the ring. But we update it unconditionally in the "need
+> a new bucket, but it might not be the very next one" branch of
+> MaintainOldSnapshotTimeMapping().
+
+I agree, that doesn't look right. It's correct, I think, for the "if
+(advance >= OLD_SNAPSHOT_TIME_MAP_ENTRIES)" case, but not in the
+"else" case. In the "else" case, it should advance by 1 (wrapping if
+needed) each time we take the "if (oldSnapshotControl->count_used ==
+OLD_SNAPSHOT_TIME_MAP_ENTRIES)" branch, and should remain unchanged in
+the "else" branch for that if statement.
+
+> As far as I can tell, this code has been wrong since the feature has
+> been committed.  The tests don't show a problem, because none of this
+> code is reached when old_snapshot_threshold = 0 (which has no real world
+> use, it's purely for testing).
+
+I'm pretty sure I complained about the fact that only the
+old_snapshot_threshold = 0 case was tested at the time this went in,
+but I don't think Kevin was too convinced that we needed to do
+anything else, and realistically, if he'd tried for a regression test
+that ran for 15 minutes, Tom would've gone ballistic.
+
+> I really don't know what to do here. The feature never worked and will
+> silently cause wrong query results. Fixing it seems like a pretty large
+> task - there's a lot more bugs. But ripping out a feature in stable
+> branches is pretty bad too.
+
+I don't know what other bugs there are, but the two you mention above
+look fixable. Even if we decide that the feature can't be salvaged, I
+would vote against ripping it out in back branches. I would instead
+argue for telling people not to use it and ripping it out in master.
+However, much as I'm not in love with all of the complexity this
+feature adds, I don't see the problems you've reported here as serious
+enough to justify ripping it out.
+
+What exactly is the interaction of this patch with your snapshot
+scalability work?
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 15:09:14
+Message-ID: <20200401150914.p5amnha5qfbthdrz@alap3.anarazel.de>
+
+Hi,
+
+On 2020-04-01 10:01:07 -0400, Robert Haas wrote:
+> On Wed, Apr 1, 2020 at 2:40 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> > The problem is that there's no protection again the xids in the
+> > ringbuffer getting old enough to wrap around. Given that practical uses
+> > of old_snapshot_threshold are likely to be several hours to several
+> > days, that's not particularly hard to hit.
+>
+> Presumably this could be fixed by changing it to use FullTransactionId.
+
+That doesn't exist in all the back branches. Think it'd be easier to add
+code to explicitly prune it during MaintainOldSnapshotTimeMapping().
+
+> > The problem, as far as I can tell, is that
+> > oldSnapshotControl->head_timestamp appears to be intended to be the
+> > oldest value in the ring. But we update it unconditionally in the "need
+> > a new bucket, but it might not be the very next one" branch of
+> > MaintainOldSnapshotTimeMapping().
+>
+> I agree, that doesn't look right. It's correct, I think, for the "if
+> (advance >= OLD_SNAPSHOT_TIME_MAP_ENTRIES)" case, but not in the
+> "else" case. In the "else" case, it should advance by 1 (wrapping if
+> needed) each time we take the "if (oldSnapshotControl->count_used ==
+> OLD_SNAPSHOT_TIME_MAP_ENTRIES)" branch, and should remain unchanged in
+> the "else" branch for that if statement.
+
+Yea.
+
+> > As far as I can tell, this code has been wrong since the feature has
+> > been committed.  The tests don't show a problem, because none of this
+> > code is reached when old_snapshot_threshold = 0 (which has no real world
+> > use, it's purely for testing).
+>
+> I'm pretty sure I complained about the fact that only the
+> old_snapshot_threshold = 0 case was tested at the time this went in,
+> but I don't think Kevin was too convinced that we needed to do
+> anything else, and realistically, if he'd tried for a regression test
+> that ran for 15 minutes, Tom would've gone ballistic.
+
+I think it's not just Tom that'd have gone ballistic. I think it's the
+reason why, as I think is pretty clear, the feature was *never* actually
+tested. The results of whats being removed are not quite random, but
+it's not far from it. And there's long stretches of time where it never
+removes things.
+
+It's also a completely self-made problem.
+
+There's really no reason at all to have bins of one minute. As it's a
+PGC_POSTMASTER GUC, it should just have didided time into bins of
+(old_snapshot_threshold * USEC_PER_SEC) / 100 or such. For a threshold
+of a week there's no need to keep 10k bins, and the minimum threshold of
+1 minute obviously is problematic.
+
+> > I really don't know what to do here. The feature never worked and will
+> > silently cause wrong query results. Fixing it seems like a pretty large
+> > task - there's a lot more bugs. But ripping out a feature in stable
+> > branches is pretty bad too.
+>
+> I don't know what other bugs there are, but the two you mention above
+> look fixable.
+
+They probably are fixable. But there's a lot more, I think:
+
+Looking at TransactionIdLimitedForOldSnapshots() I think the ts ==
+update_ts threshold actually needs to be ts >= update_ts, right now we
+don't handle being newer than the newest bin correctly afaict (mitigated
+by autovacuum=on with naptime=1s doing a snapshot more often). It's hard
+to say, because there's no comments.
+
+The whole lock nesting is very hazardous. Most (all?)
+TestForOldSnapshot() calls happen with locks on on buffers held, and can
+acquire lwlocks itself. In some older branches we do entire *catalog
+searches* with the buffer lwlock held (for RelationHasUnloggedIndex()).
+
+GetSnapshotData() using snapshot->lsn = GetXLogInsertRecPtr(); as the
+basis to detect conflicts seems dangerous to me. Isn't that ignoring
+inserts that are already in progress?
+
+> Even if we decide that the feature can't be salvaged, I would vote
+> against ripping it out in back branches. I would instead argue for
+> telling people not to use it and ripping it out in master.
+
+It currently silently causes wrong query results. There's no
+infrastructure to detect / protect against that (*).
+
+I'm sure we can fix individual instances of problems. But I don't know
+how one is supposed to verify that the fixes actually work. There's
+currently no tests for the actual feature. And manual tests are painful
+due to the multi-minute thresholds needed, and it's really hard to
+manually verify that only the right rows are removed due to the feature,
+and that all necessary errors are thrown. Given e.g. the bugs in my
+email upthread, there's periods of several minutes where we'd not see
+any row removed and then periods where the wrong ones would be removed,
+so the manual tests would have to be repeated numerous times to actually
+ensure anything.
+
+If somebody wants to step up to the plate and fix these, it'd perhaps be
+more realistic to say that we'll keep the feature. But even if somebody
+does, I think it'd require a lot of development in the back branches. On
+a feature whose purpose is to eat data that is still required.
+
+I think even if we decide that we do not want to rip the feature out, we
+should seriously consider hard disabling it in the backbranches. At
+least I don't see how the fixed code is tested enough to be entrusted
+with users data.
+
+Do we actually have any evidence of this feature ever beeing used? I
+didn't find much evidence for that in the archives (except Thomas
+finding a problem). Given that it currently will switch between not
+preventing bloat and causing wrong query results, without that being
+noticed...
+
+(*) perhaps I just am not understanding the protection however. To me
+it's not at all clear what:
+
+		/*
+		 * Failsafe protection against vacuuming work of active transaction.
+		 *
+		 * This is not an assertion because we avoid the spinlock for
+		 * performance, leaving open the possibility that xlimit could advance
+		 * and be more current; but it seems prudent to apply this limit.  It
+		 * might make pruning a tiny bit less aggressive than it could be, but
+		 * protects against data loss bugs.
+		 */
+		if (TransactionIdIsNormal(latest_xmin)
+			&& TransactionIdPrecedes(latest_xmin, xlimit))
+			xlimit = latest_xmin;
+
+		if (NormalTransactionIdFollows(xlimit, recentXmin))
+			return xlimit;
+
+actually provides in the way of a protection.
+
+> However,
+> much as I'm not in love with all of the complexity this feature adds,
+> I don't see the problems you've reported here as serious enough to
+> justify ripping it out.
+>
+> What exactly is the interaction of this patch with your snapshot
+> scalability work?
+
+Post my work there's no precise RecentOldestXmin anymore (since
+accessing the frequently changing xmin of other backends is what causes
+a good chunk of the scalability issues). But heap_page_prune_opt() has
+to determine what to use as the threshold for being able to prune dead
+rows. Without snapshot_too_old we can initially rely on the known
+boundaries to determine whether we can prune, and only determine an
+"accurate" boundary when encountering a prune xid (or a tuple, but
+that's an optimization) that falls in the range where we don't know for
+certain we can prune.  But that's not easy to do with the way the
+old_snapshot_threshold stuff currently works.
+
+It's not too hard to implement a crude version that just determines an
+accurate xmin horizon whenever pruning with old_snapshot_threshold
+set. But that seems like gimping performance for old_snapshot_threshold,
+which didn't seem nice.
+
+Additionally, the current implementation of snapshot_too_old is pretty
+terrible about causing unnecessary conflicts when hot pruning. Even if
+there was no need at all for the horizon to be limited to be able to
+prune the page, or if there was nothing to prune on the page (note that
+the limiting happens before checking if the space on the page even makes
+pruning useful), we still cause a conflict for future accesses, because
+TransactionIdLimitedForOldSnapshots() will
+SetOldSnapshotThresholdTimestamp() to a recent timestamp.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 15:15:14
+Message-ID: <CA+TgmoYTt1AYEhN3=esoQzXMW38L1rVLzZxpgFw_hXqTZNv7nQ@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 2:40 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> I added some debug output to print the mapping before/after changes by
+> MaintainOldSnapshotTimeMapping() (note that I used timestamps relative
+> to the server start in minutes/seconds to make it easier to interpret).
+>
+> And the output turns out to be something like:
+>
+> WARNING:  old snapshot mapping at "before update" with head ts: 7, current entries: 8 max entries: 15, offset: 0
+>   entry 0 (ring 0): min 7: xid 582921233
+>   entry 1 (ring 1): min 8: xid 654154155
+>   entry 2 (ring 2): min 9: xid 661972949
+>   entry 3 (ring 3): min 10: xid 666899382
+>   entry 4 (ring 4): min 11: xid 644169619
+>   entry 5 (ring 5): min 12: xid 644169619
+>   entry 6 (ring 6): min 13: xid 644169619
+>   entry 7 (ring 7): min 14: xid 644169619
+>
+> WARNING:  head 420 s: updating existing bucket 4 for sec 660 with xmin 666899382
+>
+> WARNING:  old snapshot mapping at "after update" with head ts: 7, current entries: 8 max entries: 15, offset: 0
+>   entry 0 (ring 0): min 7: xid 582921233
+>   entry 1 (ring 1): min 8: xid 654154155
+>   entry 2 (ring 2): min 9: xid 661972949
+>   entry 3 (ring 3): min 10: xid 666899382
+>   entry 4 (ring 4): min 11: xid 666899382
+>   entry 5 (ring 5): min 12: xid 644169619
+>   entry 6 (ring 6): min 13: xid 644169619
+>   entry 7 (ring 7): min 14: xid 644169619
+>
+> It's pretty obvious that the xids don't make a ton of sense, I think:
+> They're not monotonically ordered. The same values exist multiple times,
+> despite xids being constantly used. Also, despite the ringbuffer
+> supposedly having 15 entries (that's snapshot_too_old = 5min + the 10 we
+> always add), and the workload having run for 14min, we only have 8
+> entries.
+
+The function header comment for MaintainOldSnapshotTimeMapping could
+hardly be more vague, as it's little more than a restatement of the
+function name. However, it looks to me like the idea is that this
+function might get called multiple times for the same or similar
+values of whenTaken. I suppose that's the point of this code:
+
+    else if (ts <= (oldSnapshotControl->head_timestamp +
+                    ((oldSnapshotControl->count_used - 1)
+                     * USECS_PER_MINUTE)))
+    {
+        /* existing mapping; advance xid if possible */
+        int         bucket = (oldSnapshotControl->head_offset
+                              + ((ts - oldSnapshotControl->head_timestamp)
+                                 / USECS_PER_MINUTE))
+        % OLD_SNAPSHOT_TIME_MAP_ENTRIES;
+
+        if (TransactionIdPrecedes(oldSnapshotControl->xid_by_minute[bucket],
+xmin))
+            oldSnapshotControl->xid_by_minute[bucket] = xmin;
+    }
+
+What I interpret this to be doing is saying - if we got a new call to
+this function with a rounded-to-the-minute timestamp that we've seen
+previously and for which we still have an entry, and if the XID passed
+to this function is newer than the one passed by the previous call,
+then advance the xid_by_minute[] bucket to the newer value. Now that
+begs the question - what does this XID actually represent? The
+comments don't seem to answer that question, not even the comments for
+OldSnapshotControlData, which say that we should "Keep one xid per
+minute for old snapshot error handling." but don't say which XIDs we
+should keep or how they'll be used. However, the only call to
+MaintainOldSnapshotTimeMapping() is in GetSnapshotData(). It appears
+that we call this function each time a new snapshot is taken and pass
+the current time (modulo some fiddling) and snapshot xmin. Given that,
+one would expect that any updates to the map would be tight races,
+i.e. a bunch of processes that all took their snapshots right around
+the same time would all update the same map entry in quick succession,
+with the newest value winning.
+
+And that make the debugging output which I quoted from your message
+above really confusing. At this point, the "head timestamp" is 7
+minutes after this facility started up. The first we entry we have is
+for minute 7, and the last is for minute 14. But the one we're
+updating is for minute 11. How the heck can that happen? I might
+suspect that you'd stopped a process inside GetSnapshotData() with a
+debugger, but that can't explain it either, because GetSnapshotData()
+gets the xmin first and only afterwards gets the timestamp - so if
+you'd stopped for ~3 minutes it just before the call to
+MaintainOldSnapshotTimeMapping(), it would've been updating the map
+with an *old* XID. In reality, though, it changed the XID from
+644169619 to 666899382, advancing over 22 million XIDs. I don't
+understand what's going on there. How is this function getting called
+with a 4-minute old value of whenTaken?
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 16:02:18
+Message-ID: <CA+TgmoYvVR=N2Q9VrcNwnKTvjcLir6Hz7BX-xW19r2y-R6Rj-Q@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 11:09 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> That doesn't exist in all the back branches. Think it'd be easier to add
+> code to explicitly prune it during MaintainOldSnapshotTimeMapping().
+
+That's reasonable.
+
+> There's really no reason at all to have bins of one minute. As it's a
+> PGC_POSTMASTER GUC, it should just have didided time into bins of
+> (old_snapshot_threshold * USEC_PER_SEC) / 100 or such. For a threshold
+> of a week there's no need to keep 10k bins, and the minimum threshold of
+> 1 minute obviously is problematic.
+
+I am very doubtful that this approach would have been adequate. It
+would mean that, with old_snapshot_threshold set to a week, the
+threshold for declaring a snapshot "old" would jump forward 16.8 hours
+at a time. It's hard for me to make a coherent argument right now as
+to exactly what problems that would create, but it's not very
+granular, and a lot of bloat-related things really benefit from more
+granularity. I also don't really see what the problem with keeping a
+bucket per minute in memory is, even for a week. It's only 60 * 24 * 7
+= ~10k buckets, isn't it? That's not really insane for an in-memory
+data structure. I agree that the code that does that maintenance being
+buggy is a problem to whatever extent that is the case, but writing
+the code to have fewer buckets wouldn't necessarily have made it any
+less buggy.
+
+> They probably are fixable. But there's a lot more, I think:
+>
+> Looking at TransactionIdLimitedForOldSnapshots() I think the ts ==
+> update_ts threshold actually needs to be ts >= update_ts, right now we
+> don't handle being newer than the newest bin correctly afaict (mitigated
+> by autovacuum=on with naptime=1s doing a snapshot more often). It's hard
+> to say, because there's no comments.
+
+That test and the following one for "if (ts == update_ts)" both make
+me nervous too.  If only two of <, >, and = are expected, there should
+be an Assert() to that effect, at least. If all three values are
+expected then we need an explanation of why we're only checking for
+equality.
+
+> The whole lock nesting is very hazardous. Most (all?)
+> TestForOldSnapshot() calls happen with locks on on buffers held, and can
+> acquire lwlocks itself. In some older branches we do entire *catalog
+> searches* with the buffer lwlock held (for RelationHasUnloggedIndex()).
+
+The catalog searches are clearly super-bad, but I'm not sure that the
+other ones have a deadlock risk or anything. They might, but I think
+we'd need some evidence of that.
+
+> GetSnapshotData() using snapshot->lsn = GetXLogInsertRecPtr(); as the
+> basis to detect conflicts seems dangerous to me. Isn't that ignoring
+> inserts that are already in progress?
+
+How so?
+
+> It currently silently causes wrong query results. There's no
+> infrastructure to detect / protect against that (*).
+
+Sure, and what if you break more stuff ripping it out? Ripping this
+volume of code out in a supposedly-stable branch is totally insane
+almost no matter how broken the feature is. I also think, and we've
+had this disagreement before, that you're far too willing to say
+"well, that's wrong so we need to hit it with a nuke." I complained
+when you added those error checks to vacuum in back-branches, and
+since that release went out people are regularly tripping those checks
+and taking prolonged outages for a problem that wasn't making them
+unhappy before. I know that in theory those people are better off
+because their database was always corrupted and now they know. But for
+some of them, those prolonged outages are worse than the problem they
+had before. I believe it was irresponsible to decide on behalf of our
+entire user base that they were better off with such a behavior change
+in a supposedly-stable branch, and I believe the same thing here.
+
+I have no objection to the idea that *if* the feature is hopelessly
+broken, it should be removed. But I don't have confidence at this
+point that you've established that, and I think ripping out thousands
+of lines of codes in the back-branches is terrible. Even
+hard-disabling the feature in the back-branches without actually
+removing the code is an awfully strong reaction, but it could be
+justified if we find out that things are actually super-bad and not
+really fixable. Actually removing the code is unnecessary, protects
+nobody, and has risk.
+
+> Do we actually have any evidence of this feature ever beeing used? I
+> didn't find much evidence for that in the archives (except Thomas
+> finding a problem). Given that it currently will switch between not
+> preventing bloat and causing wrong query results, without that being
+> noticed...
+
+I believe that at least one EnterpriseDB customer used it, and
+possibly more than one. I am not sure how extensively, though.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 18:01:07
+Message-ID: <20200401180107.ystycyhqz4rmfcgm@alap3.anarazel.de>
+
+Hi,
+
+On 2020-04-01 12:02:18 -0400, Robert Haas wrote:
+> On Wed, Apr 1, 2020 at 11:09 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> > There's really no reason at all to have bins of one minute. As it's a
+> > PGC_POSTMASTER GUC, it should just have didided time into bins of
+> > (old_snapshot_threshold * USEC_PER_SEC) / 100 or such. For a threshold
+> > of a week there's no need to keep 10k bins, and the minimum threshold of
+> > 1 minute obviously is problematic.
+>
+> I am very doubtful that this approach would have been adequate. It
+> would mean that, with old_snapshot_threshold set to a week, the
+> threshold for declaring a snapshot "old" would jump forward 16.8 hours
+> at a time. It's hard for me to make a coherent argument right now as
+> to exactly what problems that would create, but it's not very
+> granular, and a lot of bloat-related things really benefit from more
+> granularity. I also don't really see what the problem with keeping a
+> bucket per minute in memory is, even for a week. It's only 60 * 24 * 7
+> = ~10k buckets, isn't it? That's not really insane for an in-memory
+> data structure. I agree that the code that does that maintenance being
+> buggy is a problem to whatever extent that is the case, but writing
+> the code to have fewer buckets wouldn't necessarily have made it any
+> less buggy.
+
+My issue isn't really that it's too many buckets right now, but that it
+doesn't scale down to smaller thresholds. I think to be able to develop
+this reasonably, it'd need to be able to support thresholds in the
+sub-second range. And I don't see how you can have the same binning for
+such small thresholds, and for multi-day thresholds - we'd quickly go to
+millions of buckets for longer thresholds.
+
+I really think we'd need to support millisecond resolution to make this
+properly testable.
+
+> > GetSnapshotData() using snapshot->lsn = GetXLogInsertRecPtr(); as the
+> > basis to detect conflicts seems dangerous to me. Isn't that ignoring
+> > inserts that are already in progress?
+
+> How so?
+
+Because it returns the end of the reserved WAL, not how far we've
+actually inserted. I.e. there can be in-progress, but not finished,
+modifications that will have an LSN < GetXLogInsertRecPtr(). But the
+whenTaken timestamp could reflect one that should throw an error for
+these in-progress modifications (since the transaction limiting happens
+before the WAL logging).
+
+I am not 100%, but I suspect that that could lead to errors not being
+thrown that should, because TestForOldSnapshot() will not see these
+in-progress modifications as conflicting.
+
+Hm, also, shouldn't
+		&& PageGetLSN(page) > (snapshot)->lsn)
+in TestForOldSnapshot() be an >=?
+
+> > It currently silently causes wrong query results. There's no
+> > infrastructure to detect / protect against that (*).
+>
+> Sure, and what if you break more stuff ripping it out? Ripping this
+> volume of code out in a supposedly-stable branch is totally insane
+> almost no matter how broken the feature is.
+
+For the backbranches I was just thinking of forcing the GUC to be off
+(either by disallowing it to be set to on, or just warning when its set
+to true, but not propagating the value).
+
+> I have no objection to the idea that *if* the feature is hopelessly
+> broken, it should be removed.
+
+I would be a lot less inclined to go that way if old_snapshot_threshold
+
+a) weren't explicitly about removing still-needed data - in contrast to
+  a lot of other features, where the effects of bugs is temporary, here
+  it can be much larger.
+b) were a previously working feature, but as far as I can tell, it never really did
+c) had tests that verify that my fixes actually do the right thing. As
+  it stands, I'd not just have to fix the bugs, I'd also have to develop
+  a test framework that can test this
+
+While I wish I had been more forceful, and reviewed more of the code to
+point out more of the quality issues, I did argue hard against the
+feature going in. On account of it being architecturally bad and
+impactful. Which I think it has proven to be several times over by
+now. And now I'm kind of on the hook to fix it, it seems?
+
+> I also think, and we've had this disagreement before, that you're far
+> too willing to say "well, that's wrong so we need to hit it with a
+> nuke." I complained when you added those error checks to vacuum in
+> back-branches, and since that release went out people are regularly
+> tripping those checks and taking prolonged outages for a problem that
+> wasn't making them unhappy before. I know that in theory those people
+> are better off because their database was always corrupted and now
+> they know. But for some of them, those prolonged outages are worse
+> than the problem they had before.
+
+I think this is a somewhat revisionist. Sure, the errors were added
+after like the 10th data corruption bug around freezing that we didn't
+find for a long time, because of the lack of errors being thrown. But
+the error checks weren't primarily added to find further bugs, but to
+prevent data loss due to the fixed bug. Of which we had field reports.
+
+I'd asked over *weeks* for reviews of the bug fixes. Not a single person
+expressed concerns about throwing new errors at that time. First version
+of the patches with the errors:
+https://postgr.es/m/20171114030341.movhteyakqeqx5pm%40alap3.anarazel.de
+I pushed them over a month later
+https://postgr.es/m/20171215023059.oeyindn57oeis5um%40alap3.anarazel.de
+
+There also wasn't (and isn't) a way to just report back that we can't
+currently freeze the individual page, without doing major surgery. And
+even if there were, what are supposed to do other than throw an error?
+We need to remove tuples below relfrozenxid, or we corrupt the table.
+
+As I've first asked before when you complained about those errors: What
+was the alternative? Just have invisible tuples reappear? Delete them? I
+don't think you've ever answered that.
+
+You brought this up as an example for me being over-eager with errors
+checks before. But I don't see how that meshes with the history visible
+in the thread referenced above.
+
+The more general issue, about throwing errors, is not just about the
+people that don't give a hoot about whether their data evolves on its
+own (perhaps a good tradeoff for them). Not throwing errors affects
+*everyone*. Some people do care about their data. Without errors we
+never figure out that we screwed up.  And long-term, even the people
+that care much more about availability than data loss, benefit from the
+whole system getting more robust.
+
+We've since found numerous further data corrupting bugs because of the
+relfrozenxid checks. Some of very long standing vintage. Some in newly
+added code.
+
+Yes, hypothetically, I'd argue for introducing the checks solely for the
+sake of finding bugs. Even if I were prescient to forsee the number of
+issues caused (although I'd add block numbers to the error message from
+the get go, knowing that). But I'd definitely not do so in the back
+branches.
+
+> I believe it was irresponsible to decide on behalf of our entire user
+> base that they were better off with such a behavior change in a
+> supposedly-stable branch, and I believe the same thing here.
+
+As I explained above, I don't think that's fair with regard to the
+relfrozenxid errors. Setting that aside:
+
+In these discussions you always seem to only argue for the people that
+don't care about their data. But, uh, a lot of people do - should we
+just silently eat their data? And the long-term quality of the project
+gets a lot better by throwing errors, because it actually allows us to
+fix them.
+
+As far as I can tell we couldn't even have added the checks to master,
+back then, if we follow your logic: A lot of the reports about hitting
+the errors were with 11+ (partially due to pg_upgrade, partially because
+they detected other bugs).
+
+The likelihood of hurting people by adding checks at a later point would
+be a lot lower, if we stopped adding code that ignores errors silently
+and hoping for the best. But we keep adding such "lenient" code.
+
+We just found another long-standing cause of data corrupting, that
+should have been found earlier if we had errors, or at least warnings,
+btw. The locking around vac_udpate_datfrozenxid() has been broken for a
+long long time, but the silent 'if (bogus) return' made it very hard to
+find.
+https://www.postgresql.org/message-id/20200323235036.6pje6usrjjx22zv3%40alap3.anarazel.de
+
+Also, I've recently seen a number of databases beeing eaten because we
+just ignore our own WAL logging rules to avoid throwing hard enough
+errors (RelationTruncate() WAL logging the truncation outside of a
+critical section - oops if you hit it, your primary and replicas/backups
+diverge, among many other bad consequences).
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Kevin Grittner <kgrittn(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 19:10:09
+Message-ID: <CACjxUsMe9kXpNN7UEzSHPRN0xAKXxfaLLihuVDqQXwOmDqOvdA@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 10:09 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+First off, many thanks to Andres for investigating this, and apologies for
+the bugs.  Also thanks to Michael for making sure I saw the thread.  I must
+also apologize that for not being able to track the community lists
+consistently due to health issues that are exacerbated by stress, and the
+fact that these lists often push past my current limits.  I'll try to help
+in this as best I can.
+
+Do we actually have any evidence of this feature ever beeing used? I
+> didn't find much evidence for that in the archives (except Thomas
+> finding a problem).
+
+This was added because a very large company trying to convert from Oracle
+had a test that started to show some slowdown on PostgreSQL after 8 hours,
+serious slowdown by 24 hours, and crashed hard before it could get to 48
+hours -- due to lingering WITH HOLD cursors left by ODBC code.  They had
+millions of lines of code that would need to be rewritten without this
+feature.  With this feature (set to 20 minutes, if I recall correctly),
+their unmodified code ran successfully for at least three months solid
+without failure or corruption.  Last I heard, they were converting a large
+number of instances from Oracle to PostgreSQL, and those would all fail
+hard within days of running with this feature removed or disabled.
+
+Also, VMware is using PostgreSQL as an embedded part of many products, and
+this feature was enabled to deal with similar failures due to ODBC cursors;
+so the number of instances running 24/7 under high load which have shown a
+clear benefit from enabling this feature has a lot of zeros.
+
+Perhaps the lack of evidence for usage in the archives indicates a low
+frequency of real-world failures due to the feature, rather than lack of
+use?  I'm not doubting that Andres found real issues that should be fixed,
+but perhaps not very many people who are using the feature have more than
+two billion transactions within the time threshold, and perhaps the other
+problems are not as big as the problems solved by use of the feature -- at
+least in some cases.
+
+To save readers who have not yet done the math some effort, at the 20
+minute threshold used by the initial user, they would need to have a
+sustained rate of consumption of transaction IDs of over 66 million per
+second to experience wraparound problems, and at the longest threshold I
+have seen it would need to exceed an average of 461,893 TPS for three days
+solid to hit wraparound.  Those aren't impossible rates to hit, but in
+practice it might not be a frequent occurrence yet on modern hardware with
+some real-world applications.  Hopefully we can find a way to fix this
+before those rates become common.
+
+I am reviewing the issue and patches now, and hope I can make some useful
+contribution to the discussion.
+
+--
+Kevin Grittner
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 19:42:59
+Message-ID: <20200401194259.muanfu4m2macoi2u@alap3.anarazel.de>
+
+Hi,
+
+Nice to have you back for a bit! Even if the circumstances aren't
+great...
+
+It's very understandable that the lists are past your limits, I barely
+keep up these days. Without any health issues.
+
+On 2020-04-01 14:10:09 -0500, Kevin Grittner wrote:
+> Perhaps the lack of evidence for usage in the archives indicates a low
+> frequency of real-world failures due to the feature, rather than lack of
+> use?  I'm not doubting that Andres found real issues that should be fixed,
+> but perhaps not very many people who are using the feature have more than
+> two billion transactions within the time threshold, and perhaps the other
+> problems are not as big as the problems solved by use of the feature -- at
+> least in some cases.
+
+> To save readers who have not yet done the math some effort, at the 20
+> minute threshold used by the initial user, they would need to have a
+> sustained rate of consumption of transaction IDs of over 66 million per
+> second to experience wraparound problems, and at the longest threshold I
+> have seen it would need to exceed an average of 461,893 TPS for three days
+> solid to hit wraparound.  Those aren't impossible rates to hit, but in
+> practice it might not be a frequent occurrence yet on modern hardware with
+> some real-world applications.  Hopefully we can find a way to fix this
+> before those rates become common.
+
+The wraparound issue on their own wouldn't be that bad - when I found it
+I did play around with a few ideas for how to fix it. The most practical
+would probably be to have MaintainOldSnapshotTimeMapping() scan all
+buckets when a new oldSnapshotControl->oldest_xid is older than
+RecentGlobalXmin. There's no benefit in the contents of those buckets
+anyway, since we know that we can freeze those independent of
+old_snapshot_threshold.
+
+The thing that makes me really worried is that the contents of the time
+mapping seem very wrong. I've reproduced query results in a REPEATABLE
+READ transaction changing (pruned without triggering an error). And I've
+reproduced rows not getting removed for much longer than than they
+should, according to old_snapshot_threshold.
+
+I suspect one reason for users not noticing either is that
+
+a) it's plausible that users of the feature would mostly have
+  long-running queries/transactions querying immutable or insert only
+  data. Those would not notice that, on other tables, rows are getting
+  removed, where access would not trigger the required error.
+
+b) I observe long-ish phases were no cleanup is happening (due to
+  oldSnapshotControl->head_timestamp getting updated more often than
+  correct). But if old_snapshot_threshold is small enough in relation to
+  the time the generated bloat becomes problematic, there will still be
+  occasions to actually perform cleanup.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Kevin Grittner <kgrittn(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 20:11:52
+Message-ID: <CACjxUsM70rSgeTMpqkiGQVq6wUU3onJ7L+jSG+kpfRtuD9Z4Cw@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 2:43 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+> The thing that makes me really worried is that the contents of the time
+> mapping seem very wrong. I've reproduced query results in a REPEATABLE
+> READ transaction changing (pruned without triggering an error).
+
+That is a very big problem.  On the sort-of bright side (ironic in light of
+the fact that I'm a big proponent of using serializable transactions), none
+of the uses that I have personally seen of this feature use anything other
+than the default READ COMMITTED isolation level.  That might help explain
+the lack of complaints for those using the feature.  But yeah, I REALLY
+want to see a solid fix for that!
+
+> And I've
+> reproduced rows not getting removed for much longer than than they
+> should, according to old_snapshot_threshold.
+>
+> I suspect one reason for users not noticing either is that
+>
+> a) it's plausible that users of the feature would mostly have
+>   long-running queries/transactions querying immutable or insert only
+>   data. Those would not notice that, on other tables, rows are getting
+>   removed, where access would not trigger the required error.
+>
+> b) I observe long-ish phases were no cleanup is happening (due to
+>   oldSnapshotControl->head_timestamp getting updated more often than
+>   correct). But if old_snapshot_threshold is small enough in relation to
+>   the time the generated bloat becomes problematic, there will still be
+>   occasions to actually perform cleanup.
+>
+
+Keep in mind that the real goal of this feature is not to eagerly _see_
+"snapshot too old" errors, but to prevent accidental debilitating bloat due
+to one misbehaving user connection.  This is particularly easy to see (and
+therefore unnervingly common) for those using ODBC, which in my experience
+tends to correspond to the largest companies which are using PostgreSQL.
+In some cases, the snapshot which is preventing removal of the rows will
+never be used again; removal of the rows will not actually affect the
+result of any query, but only the size and performance of the database.
+This is a "soft limit" -- kinda like max_wal_size.  Where there was a
+trade-off between accuracy of the limit and performance, the less accurate
+way was intentionally chosen.  I apologize for not making that more clear
+in comments.
+
+While occasional "snapshot too old" errors are an inconvenient side effect
+of achieving the primary goal, it might be of interest to know that the
+initial (very large corporate) user of this feature had, under Oracle,
+intentionally used a cursor that would be held open as long as a user chose
+to leave a list open for scrolling around.  They used cursor features for
+as long as the cursor allowed.  This could be left open for days or weeks
+(or longer?).  Their query ordered by a unique index, and tracked the ends
+of the currently displayed portion of the list so that if they happened to
+hit the "snapshot too old" error they could deallocate and restart the
+cursor and reposition before moving forward or back to the newly requested
+rows.  They were not willing to convert to PostgreSQL unless this approach
+continued to work.
+
+In Summary:
+(1) It's not urgent that rows always be removed as soon as possible after
+the threshold is crossed as long as they don't often linger too awfully far
+past that limit and allow debilitating bloat.
+(2) It _is_ a problem if results inconsistent with the snapshot are
+returned -- a "snapshot too old" error is necessary.
+(3) Obviously, wraparound problems need to be solved.
+
+I hope this is helpful.
+
+--
+Kevin Grittner
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 20:24:54
+Message-ID: <CA+Tgmoas8HPSr7=EwTntGeU7jEGLYCokKBWtnBRpjxzZOd_T4A@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 3:43 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> The thing that makes me really worried is that the contents of the time
+> mapping seem very wrong. I've reproduced query results in a REPEATABLE
+> READ transaction changing (pruned without triggering an error). And I've
+> reproduced rows not getting removed for much longer than than they
+> should, according to old_snapshot_threshold.
+
+I think it would be a good idea to add a system view that shows the
+contents of the mapping. We could make it a contrib module, if you
+like, so that it can even be installed on back branches. We'd need to
+move the structure definition from snapmgr.c to a header file, but
+that doesn't seem like such a big deal.
+
+Maybe that contrib module could even have some functions to simulate
+aging without the passage of any real time. Like, say you have a
+function or procedure old_snapshot_pretend_time_has_passed(integer),
+and it moves oldSnapshotControl->head_timestamp backwards by that
+amount. Maybe that would require updating some other fields in
+oldSnapshotControl too but it doesn't seem like we'd need to do a
+whole lot.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 22:30:39
+Message-ID: <CAH2-Wz=FQ9rbBKkt1nXvz27kmd4A8i1+7dcLTNqpCYibxX83VQ@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 3:00 PM Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> I like that idea. I think that I've spotted what may be an independent
+> bug, but I have to wait around for a minute or two to reproduce it
+> each time. Makes it hard to get to a minimal test case.
+
+I now have simple steps to reproduce a bug when I start Postgres
+master with "--old_snapshot_threshold=1"  (1 minute).
+
+This example shows wrong answers to queries in session 2:
+
+Session 1:
+
+pg(at)regression:5432 [1444078]=# create table snapshot_bug (col int4);
+CREATE TABLE
+pg(at)regression:5432 [1444078]=# create index on snapshot_bug (col );
+CREATE INDEX
+pg(at)regression:5432 [1444078]=# insert into snapshot_bug select i from
+generate_series(1, 500) i;
+INSERT 0 500
+
+Session 2 starts, and views the data in a serializable transaction:
+
+pg(at)regression:5432 [1444124]=# begin isolation level serializable ;
+BEGIN
+pg(at)regression:5432 [1444124]=*# select col from snapshot_bug where col
+>= 0 order by col limit 14;
+┌─────┐
+│ col │
+├─────┤
+│   1 │
+│   2 │
+│   3 │
+│   4 │
+│   5 │
+│   6 │
+│   7 │
+│   8 │
+│   9 │
+│  10 │
+│  11 │
+│  12 │
+│  13 │
+│  14 │
+└─────┘
+(14 rows)
+
+So far so good. Now session 2 continues:
+
+pg(at)regression:5432 [1444078]=# delete from snapshot_bug where col < 15;
+DELETE 14
+
+Session 1:
+
+(repeats the same "select col from snapshot_bug where col >= 0 order
+by col limit 14" query every 100 ms using psql's \watch 0.1)
+
+Session 2:
+
+pg(at)regression:5432 [1444078]=# vacuum snapshot_bug ;
+VACUUM
+
+Before too long, we see the following over in session 2 -- the answer
+the query gives changes, even though this is a serializable
+transaction:
+
+Wed 01 Apr 2020 03:12:59 PM PDT (every 0.1s)
+
+┌─────┐
+│ col │
+├─────┤
+│   1 │
+│   2 │
+│   3 │
+│   4 │
+│   5 │
+│   6 │
+│   7 │
+│   8 │
+│   9 │
+│  10 │
+│  11 │
+│  12 │
+│  13 │
+│  14 │
+└─────┘
+(14 rows)
+
+Wed 01 Apr 2020 03:13:00 PM PDT (every 0.1s)
+
+┌─────┐
+│ col │
+├─────┤
+│  15 │
+│  16 │
+│  17 │
+│  18 │
+│  19 │
+│  20 │
+│  21 │
+│  22 │
+│  23 │
+│  24 │
+│  25 │
+│  26 │
+│  27 │
+│  28 │
+└─────┘
+(14 rows)
+
+Wed 01 Apr 2020 03:13:00 PM PDT (every 0.1s)
+
+┌─────┐
+│ col │
+├─────┤
+│  15 │
+│  16 │
+│  17 │
+│  18 │
+│  19 │
+│  20 │
+│  21 │
+│  22 │
+│  23 │
+│  24 │
+│  25 │
+│  26 │
+│  27 │
+│  28 │
+└─────┘
+(14 rows)
+
+We continue to get this wrong answer for almost another minute (at
+least on this occasion). Eventually we get "snapshot too old". Note
+that the answer changes when we cross the "minute threshold"
+
+Andres didn't explain anything to me that contributed to finding the
+bug (though it could be a known bug, I don't think that it is). It
+took me a surprisingly short amount of time to stumble upon this bug
+-- I didn't find it because I have good intuitions about how to break
+the feature.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-01 23:59:51
+Message-ID: <20200401235951.vo4ilpdcukdodju2@alap3.anarazel.de>
+
+Hi,
+
+On 2020-04-01 15:30:39 -0700, Peter Geoghegan wrote:
+> On Wed, Apr 1, 2020 at 3:00 PM Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> > I like that idea. I think that I've spotted what may be an independent
+> > bug, but I have to wait around for a minute or two to reproduce it
+> > each time. Makes it hard to get to a minimal test case.
+>
+> I now have simple steps to reproduce a bug when I start Postgres
+> master with "--old_snapshot_threshold=1"  (1 minute).
+
+Thanks, that's super helpful.
+
+> This example shows wrong answers to queries in session 2:
+>
+> Session 1:
+>
+> pg(at)regression:5432 [1444078]=# create table snapshot_bug (col int4);
+> CREATE TABLE
+> pg(at)regression:5432 [1444078]=# create index on snapshot_bug (col );
+> CREATE INDEX
+> pg(at)regression:5432 [1444078]=# insert into snapshot_bug select i from
+> generate_series(1, 500) i;
+> INSERT 0 500
+>
+> Session 2 starts, and views the data in a serializable transaction:
+>
+> pg(at)regression:5432 [1444124]=# begin isolation level serializable ;
+> BEGIN
+> pg(at)regression:5432 [1444124]=*# select col from snapshot_bug where col
+> >= 0 order by col limit 14;
+> ┌─────┐
+> │ col │
+> ├─────┤
+> │   1 │
+> │   2 │
+> │   3 │
+> │   4 │
+> │   5 │
+> │   6 │
+> │   7 │
+> │   8 │
+> │   9 │
+> │  10 │
+> │  11 │
+> │  12 │
+> │  13 │
+> │  14 │
+> └─────┘
+> (14 rows)
+>
+> So far so good. Now session 2 continues:
+
+> pg(at)regression:5432 [1444078]=# delete from snapshot_bug where col < 15;
+> DELETE 14
+
+I got a bit confused here - you seemed to have switched session 1 and 2
+around? Doesn't seem to matter much though, I was able to reproduce this.
+
+This indeed seems a separate bug.
+
+The backtrace to the point where the xmin horizon is affected by
+TransactionIdLimitedForOldSnapshots() is:
+
+#0  TransactionIdLimitedForOldSnapshots (recentXmin=2082816071, relation=0x7f52ff3b56f8) at /home/andres/src/postgresql/src/backend/utils/time/snapmgr.c:1870
+#1  0x00005567f4cd1a55 in heap_page_prune_opt (relation=0x7f52ff3b56f8, buffer=175) at /home/andres/src/postgresql/src/backend/access/heap/pruneheap.c:106
+#2  0x00005567f4cc70e2 in heapam_index_fetch_tuple (scan=0x5567f6db3028, tid=0x5567f6db2e40, snapshot=0x5567f6d67d68, slot=0x5567f6db1b60,
+    call_again=0x5567f6db2e46, all_dead=0x7ffce13d78de) at /home/andres/src/postgresql/src/backend/access/heap/heapam_handler.c:137
+#3  0x00005567f4cdf5e6 in table_index_fetch_tuple (scan=0x5567f6db3028, tid=0x5567f6db2e40, snapshot=0x5567f6d67d68, slot=0x5567f6db1b60,
+    call_again=0x5567f6db2e46, all_dead=0x7ffce13d78de) at /home/andres/src/postgresql/src/include/access/tableam.h:1020
+#4  0x00005567f4ce0767 in index_fetch_heap (scan=0x5567f6db2de0, slot=0x5567f6db1b60) at /home/andres/src/postgresql/src/backend/access/index/indexam.c:577
+#5  0x00005567f4f19191 in IndexOnlyNext (node=0x5567f6db16a0) at /home/andres/src/postgresql/src/backend/executor/nodeIndexonlyscan.c:169
+#6  0x00005567f4ef4bc4 in ExecScanFetch (node=0x5567f6db16a0, accessMtd=0x5567f4f18f20 <IndexOnlyNext>, recheckMtd=0x5567f4f1951c <IndexOnlyRecheck>)
+    at /home/andres/src/postgresql/src/backend/executor/execScan.c:133
+#7  0x00005567f4ef4c39 in ExecScan (node=0x5567f6db16a0, accessMtd=0x5567f4f18f20 <IndexOnlyNext>, recheckMtd=0x5567f4f1951c <IndexOnlyRecheck>)
+    at /home/andres/src/postgresql/src/backend/executor/execScan.c:182
+#8  0x00005567f4f195d4 in ExecIndexOnlyScan (pstate=0x5567f6db16a0) at /home/andres/src/postgresql/src/backend/executor/nodeIndexonlyscan.c:317
+#9  0x00005567f4ef0f71 in ExecProcNodeFirst (node=0x5567f6db16a0) at /home/andres/src/postgresql/src/backend/executor/execProcnode.c:444
+#10 0x00005567f4f1d694 in ExecProcNode (node=0x5567f6db16a0) at /home/andres/src/postgresql/src/include/executor/executor.h:245
+#11 0x00005567f4f1d7d2 in ExecLimit (pstate=0x5567f6db14b8) at /home/andres/src/postgresql/src/backend/executor/nodeLimit.c:95
+#12 0x00005567f4ef0f71 in ExecProcNodeFirst (node=0x5567f6db14b8) at /home/andres/src/postgresql/src/backend/executor/execProcnode.c:444
+#13 0x00005567f4ee57c3 in ExecProcNode (node=0x5567f6db14b8) at /home/andres/src/postgresql/src/include/executor/executor.h:245
+#14 0x00005567f4ee83dd in ExecutePlan (estate=0x5567f6db1280, planstate=0x5567f6db14b8, use_parallel_mode=false, operation=CMD_SELECT, sendTuples=true,
+    numberTuples=0, direction=ForwardScanDirection, dest=0x5567f6db3c78, execute_once=true)
+    at /home/andres/src/postgresql/src/backend/executor/execMain.c:1646
+#15 0x00005567f4ee5e23 in standard_ExecutorRun (queryDesc=0x5567f6d0c490, direction=ForwardScanDirection, count=0, execute_once=true)
+    at /home/andres/src/postgresql/src/backend/executor/execMain.c:364
+#16 0x00005567f4ee5c35 in ExecutorRun (queryDesc=0x5567f6d0c490, direction=ForwardScanDirection, count=0, execute_once=true)
+    at /home/andres/src/postgresql/src/backend/executor/execMain.c:308
+#17 0x00005567f510c4de in PortalRunSelect (portal=0x5567f6d49260, forward=true, count=0, dest=0x5567f6db3c78)
+    at /home/andres/src/postgresql/src/backend/tcop/pquery.c:912
+#18 0x00005567f510c191 in PortalRun (portal=0x5567f6d49260, count=9223372036854775807, isTopLevel=true, run_once=true, dest=0x5567f6db3c78,
+    altdest=0x5567f6db3c78, qc=0x7ffce13d7de0) at /home/andres/src/postgresql/src/backend/tcop/pquery.c:756
+#19 0x00005567f5106015 in exec_simple_query (query_string=0x5567f6cdd7a0 "select col from snapshot_bug where col >= 0 order by col limit 14;")
+    at /home/andres/src/postgresql/src/backend/tcop/postgres.c:1239
+
+which in my tree is the elog() in the block below:
+		if (!same_ts_as_threshold)
+		{
+			if (ts == update_ts)
+			{
+				PrintOldSnapshotMapping("non cached limit via update_ts", false);
+
+				xlimit = latest_xmin;
+				if (NormalTransactionIdFollows(xlimit, recentXmin))
+				{
+					elog(LOG, "increasing threshold from %u to %u (via update_ts)",
+						 recentXmin, xlimit);
+					SetOldSnapshotThresholdTimestamp(ts, xlimit);
+				}
+			}
+
+the mapping at that point is:
+
+2020-04-01 16:14:00.025 PDT [1272381][4/2:0] WARNING:  old snapshot mapping at "non cached limit via update_ts" with head ts: 1, current entries: 2 max entries: 11, offset: 0
+	  entry 0 (ring 0): min 1: xid 2082816067
+	  entry 1 (ring 1): min 2: xid 2082816071
+
+and the xmin changed is:
+2020-04-01 16:14:00.026 PDT [1272381][4/2:0] LOG:  increasing threshold from 2082816071 to 2082816072 (via update_ts)
+
+in the frame of heap_prune_page_opt():
+(rr) p snapshot->whenTaken
+$5 = 639097973135655
+(rr) p snapshot->lsn
+$6 = 133951784192
+(rr) p MyPgXact->xmin
+$7 = 2082816071
+(rr) p BufferGetBlockNumber(buffer)
+$11 = 0
+
+in the frame for TransactionIdLimitedForOldSnapshots:
+(rr) p ts
+$8 = 639098040000000
+(rr) p latest_xmin
+$9 = 2082816072
+(rr) p update_ts
+$10 = 639098040000000
+
+The primary issue here is that there is no TestForOldSnapshot() in
+heap_hot_search_buffer(). Therefore index fetches will never even try to
+detect that tuples it needs actually have already been pruned away.
+
+The wrong queries I saw took longer to reproduce, so I've not been able
+to debug the precise reasons.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-02 00:17:21
+Message-ID: <20200402001721.7l6rhcihwuo2buqg@alap3.anarazel.de>
+
+Hi,
+
+On 2020-04-01 16:59:51 -0700, Andres Freund wrote:
+> The primary issue here is that there is no TestForOldSnapshot() in
+> heap_hot_search_buffer(). Therefore index fetches will never even try to
+> detect that tuples it needs actually have already been pruned away.
+
+FWIW, with autovacuum=off the query does not get killed until a manual
+vacuum, nor if fewer rows are deleted and the table has previously been
+vacuumed.
+
+The vacuum in the second session isn't required. There just needs to be
+something consuming an xid, so that oldSnapshotControl->latest_xmin is
+increased. A single SELECT txid_current(); or such in a separate session
+is sufficient.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-02 00:54:06
+Message-ID: <20200402005406.xtn6wgqu7veqie4p@alap3.anarazel.de>
+
+Hi,
+
+On 2020-04-01 16:59:51 -0700, Andres Freund wrote:
+> The primary issue here is that there is no TestForOldSnapshot() in
+> heap_hot_search_buffer(). Therefore index fetches will never even try to
+> detect that tuples it needs actually have already been pruned away.
+
+bitmap heap scan doesn't have the necessary checks either. In the
+non-lossy case it uses heap_hot_search_buffer, for the lossy case it has
+an open coded access without the check (that's bitgetpage() before v12,
+and heapam_scan_bitmap_next_block() after that).
+
+Nor do sample scans, but that was "at least" introduced later.
+
+As far as I can tell there's not sufficient in-tree explanation of when
+code needs to test for an old snapshot. There's just the following
+comment above TestForOldSnapshot():
+ * Check whether the given snapshot is too old to have safely read the given
+ * page from the given table.  If so, throw a "snapshot too old" error.
+ *
+ * This test generally needs to be performed after every BufferGetPage() call
+ * that is executed as part of a scan.  It is not needed for calls made for
+ * modifying the page (for example, to position to the right place to insert a
+ * new index tuple or for vacuuming).  It may also be omitted where calls to
+ * lower-level functions will have already performed the test.
+
+But I don't find "as part of a scan" very informative. I mean, it
+was explicitly not called from with the executor back then (for a while
+the check was embedded in BufferGetPage()):
+
+static void
+bitgetpage(HeapScanDesc scan, TBMIterateResult *tbmres)
+...
+		Page		dp = BufferGetPage(buffer, NULL, NULL, BGP_NO_SNAPSHOT_TEST);
+
+I am more than a bit dumbfounded here.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-02 01:46:46
+Message-ID: <20200402014646.dr5brit4cubph3k5@alap3.anarazel.de>
+
+Hi,
+
+On 2020-04-01 17:54:06 -0700, Andres Freund wrote:
+>  * Check whether the given snapshot is too old to have safely read the given
+>  * page from the given table.  If so, throw a "snapshot too old" error.
+>  *
+>  * This test generally needs to be performed after every BufferGetPage() call
+>  * that is executed as part of a scan.  It is not needed for calls made for
+>  * modifying the page (for example, to position to the right place to insert a
+>  * new index tuple or for vacuuming).  It may also be omitted where calls to
+>  * lower-level functions will have already performed the test.
+
+To me this sounds like we'd not need to check for an old snapshot in
+heap_delete/update/lock_tuple. And they were explictly not testing for
+old snapshots.  But I don't understand why that'd be correct?
+
+In a lot of UPDATE/DELETE queries there's no danger that the target
+tuple will be pruned away, because the underlying scan node will hold a
+pin. But I don't think that's guaranteed. E.g. if a tidscan is below the
+ModifyTable node, it will not hold a pin by the time we heap_update,
+because there's no scan holding a pin, and the slot will have been
+materialized before updating.
+
+There are number of other ways, I think.
+
+So it's possible to get to heap_update/delete (and probably lock_tuple
+as well) with a tid that's already been pruned away. Neither contains a
+non-assert check ensuring the tid still is normal.
+
+With assertions we'd fail with an assertion in PageGetItem(). But
+without it looks like we'll interpret the page header as a tuple. Which
+can't be good.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Kevin Grittner <kgrittn(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-02 16:05:14
+Message-ID: <CACjxUsMKLpDO_-A8p_oyp3FGdRc02we3=CopsicMk0ELm_XCpw@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 6:59 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+> index fetches will never even try to
+> detect that tuples it needs actually have already been pruned away.
+>
+
+I looked at this flavor of problem today and from what I saw:
+
+(1) This has been a problem all the way back to 9.6.0.
+(2) The behavior is correct if the index creation is skipped or if
+enable_indexscan is turned off in the transaction, confirming Andres'
+analysis.
+(3) Pruning seems to happen as intended; the bug found by Peter seems to be
+entirely about failing to TestForOldSnapshot() where needed.
+
+--
+Kevin Grittner
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Kevin Grittner <kgrittn(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-02 16:36:32
+Message-ID: <CACjxUsOOMAsAkYy8EEQQNcfzj=VZqJEYwevoP_CD8OofG++kSg@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 7:17 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+> FWIW, with autovacuum=off the query does not get killed until a manual
+> vacuum, nor if fewer rows are deleted and the table has previously been
+> vacuumed.
+>
+> The vacuum in the second session isn't required. There just needs to be
+> something consuming an xid, so that oldSnapshotControl->latest_xmin is
+> increased. A single SELECT txid_current(); or such in a separate session
+> is sufficient.
+>
+
+Agreed.  I don't see that part as a problem; if no xids are being consumed,
+it's hard to see how we could be heading into debilitating levels of bloat,
+so there is no need to perform the early pruning.  It would not be worth
+consuming any cycles to ensure that pruning happens sooner than it does in
+this case.  It's OK for it to happen any time past the moment that the
+snapshot hits the threshold, but it's also OK for it to wait until a vacuum
+of the table or until some activity consumes an xid.
+
+--
+Kevin Grittner
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-02 18:28:06
+Message-ID: <CAH2-Wz=s9fJx=KkOX1UH54UnvPQe3j6OqJxQGxX+ZNz2B0YH8A@mail.gmail.com>
+
+On Tue, Mar 31, 2020 at 11:40 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> The problem, as far as I can tell, is that
+> oldSnapshotControl->head_timestamp appears to be intended to be the
+> oldest value in the ring. But we update it unconditionally in the "need
+> a new bucket, but it might not be the very next one" branch of
+> MaintainOldSnapshotTimeMapping().
+>
+> While there's not really a clear-cut comment explaining whether
+> head_timestamp() is intended to be the oldest or the newest timestamp,
+> it seems to me that the rest of the code treats it as the "oldest"
+> timestamp.
+
+At first, I was almost certain that it's supposed to be the oldest
+based only on the OldSnapshotControlData struct fields themselves. It
+seemed pretty unambiguous:
+
+    int         head_offset;    /* subscript of oldest tracked time */
+    TimestampTz head_timestamp; /* time corresponding to head xid */
+
+(Another thing that supports this interpretation is the fact that
+there is a separate current_timestamp latest timestamp field in
+OldSnapshotControlData.)
+
+But then I took another look at the "We need a new bucket, but it
+might not be the very next one" branch. It does indeed seem to
+directly contradict the OldSnapshotControlData comments/documentation.
+Note just the code itself, either. Even comments from this "new
+bucket" branch disagree with the OldSnapshotControlData comments:
+
+                if (oldSnapshotControl->count_used ==
+OLD_SNAPSHOT_TIME_MAP_ENTRIES)
+                {
+                    /* Map full and new value replaces old head. */
+                    int         old_head = oldSnapshotControl->head_offset;
+
+                    if (old_head == (OLD_SNAPSHOT_TIME_MAP_ENTRIES - 1))
+                        oldSnapshotControl->head_offset = 0;
+                    else
+                        oldSnapshotControl->head_offset = old_head + 1;
+                    oldSnapshotControl->xid_by_minute[old_head] = xmin;
+                }
+
+Here, the comment says the map (circular buffer) is full, and that we
+must replace the current head with a *new* value/timestamp (the one we
+just got in GetSnapshotData()). It looks as if the design of the data
+structure changed during the development of the original patch, but
+this entire branch was totally overlooked.
+
+In conclusion, I share Andres' concerns here. There are glaring
+problems with how we manipulate the data structure that controls the
+effective horizon for pruning. Maybe they can be fixed while leaving
+the code that manages the OldSnapshotControl circular buffer in
+something resembling its current form, but I doubt it. In my opinion,
+there is no approach to fixing "snapshot too old" that won't have some
+serious downside.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-03 00:12:35
+Message-ID: <20200403001235.e6jfdll3gh2ygbuc@alap3.anarazel.de>
+
+Hi,
+
+I just spend a good bit more time improving my snapshot patch, so it
+could work well with a fixed version of the old_snapshot_threshold
+feature. Mostly so there's no unnecessary dependency on the resolution
+of the issues in that patch.
+
+When testing my changes, for quite a while, I could not get
+src/test/modules/snapshot_too_old/ to trigger a single too-old error.
+
+It turns out, that's because there's not a single tuple removed due to
+old_snapshot_threshold in src/test/modules/snapshot_too_old/. The only
+reason the current code triggers any such errors is that
+
+a) TransactionIdLimitedForOldSnapshots() is always called in
+   heap_page_prune_opt(), even if the "not limited" horizon
+   (i.e. RecentGlobalDataXmin) is more than old enough to allow for
+   pruning. That includes pages without a pd_prune_xid.
+
+b) TransactionIdLimitedForOldSnapshots(), in the old_snapshot_threshold
+   == 0 branch, always calls
+    SetOldSnapshotThresholdTimestamp(ts, xlimit)
+   even if the horizon has not changed due to snapshot_too_old (xlimit
+   is initially set tot the "input" horizon, and only increased if
+   between (recentXmin, MyProc->xmin)).
+
+To benefit from the snapshot scalability improvements in my patchset, it
+is important to avoid unnecessarily determining the "accurate" xmin
+horizon, if it's clear from the "lower boundary" horizon that pruning
+can happen. Therefore I changed heap_page_prune_opt() and
+heap_page_prune() to only limit when we couldn't prune.
+
+In the course of that I separated getting the horizon from
+TransactionIdLimitedForOldSnapshots() and triggering errors when an
+already removed tuple would be needed via
+TransactionIdLimitedForOldSnapshots().
+
+Because there are no occasions to actually remove tuples in the entire
+test, there now were no TransactionIdLimitedForOldSnapshots() calls. And
+thus no errors.  My code turns out to actually work.
+
+Thus, if I change the code in master from:
+		TransactionId xlimit = recentXmin;
+...
+		if (old_snapshot_threshold == 0)
+		{
+			if (TransactionIdPrecedes(latest_xmin, MyPgXact->xmin)
+				&& TransactionIdFollows(latest_xmin, xlimit))
+				xlimit = latest_xmin;
+
+			ts -= 5 * USECS_PER_SEC;
+			SetOldSnapshotThresholdTimestamp(ts, xlimit);
+
+			return xlimit;
+		}
+
+to
+...
+		if (old_snapshot_threshold == 0)
+		{
+			if (TransactionIdPrecedes(latest_xmin, MyPgXact->xmin)
+				&& TransactionIdFollows(latest_xmin, xlimit))
+			{
+				xlimit = latest_xmin;
+				SetOldSnapshotThresholdTimestamp(ts, xlimit);
+			}
+
+			ts -= 5 * USECS_PER_SEC;
+
+			return xlimit;
+		}
+
+there's not a single error raised in the existing tests. Not a *single*
+tuple removal is caused by old_snapshot_threshold. We just test the
+order of SetOldSnapshotThresholdTimestamp() calls. We have code in the
+backend to support testing old_snapshot_threshold, but we don't test
+anything meaningful in the feature. We basically test a oddly behaving
+version version of "transaction_timeout = 5s".  I can't emphasize enough
+how baffling I find this.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-03 00:17:13
+Message-ID: <20200403001713.3ukjhhqwscsgf2rl@alap3.anarazel.de>
+
+Hi,
+
+On 2020-04-01 12:02:18 -0400, Robert Haas wrote:
+> I have no objection to the idea that *if* the feature is hopelessly
+> broken, it should be removed.
+
+I don't think we have a real choice here at this point, at least for the
+back branches.
+
+Just about nothing around old_snapshot_threshold works correctly:
+
+* There are basically no tests (see [1] I jsut sent, and also
+  old_snapshot_threshold bypassing a lot of the relevant code).
+
+* We don't detect errors after hot pruning (to allow that is a major
+  point of the feature) when access is via any sort of index
+  scans. Wrong query results.
+
+* The time->xid mapping is is entirely broken. We don't prevent bloat
+  for many multiples of old_snapshot_threshold (if above 1min).
+
+  It's possible, but harder, to have this cause wrong query results.
+
+* In read-mostly workloads it can trigger errors in sessions that are
+  much younger than old_snapshot_threshold, if the transactionid is not
+  advancing.
+
+  I've not tried to reproduce, but I suspect this can also cause wrong
+  query results. Because a later snapshot can have the same xmin as
+  older transactions, it sure looks like we can end up with data from an
+  older xmin getting removed, but the newer snapshot's whenTaken will
+  prevent TestForOldSnapshot_impl() from raising an error.
+
+* I am fairly sure that it can cause crashes (or even data corruption),
+  because it assumes that DML never needs to check for old snapshots
+  (with no meaningful justificiation). Leading to heap_update/delete to
+  assume the page header is a tuple.
+
+* There's obviously also the wraparound issue that made me start this
+  thread initially.
+
+Since this is a feature that can result in wrong query results (and
+quite possibly crashes / data corruption), I don't think we can just
+leave this unfixed.  But given the amount of code / infrastructure
+changes required to get this into a working feature, I don't see how we
+can unleash those changes onto the stable branches.
+
+There's quite a few issues in here that require not just local bugfixes,
+but some design changes too. And it's pretty clear that the feature
+didn't go through enough review before getting committed. I see quite
+some merit in removing the code in master, and having a potential
+reimplementation go through a normal feature integration process.
+
+I don't really know what to do here. Causing problems by neutering a
+feature in the back branch *sucks*. While not quite as bad, removing a
+feature without a replacement in a major release is pretty harsh
+too. But I don't really see any other realistic path forward.
+
+FWIW, I've now worked around the interdependency of s_t_o my snapshot
+scalability patch (only took like 10 days). I have manually confirmed it
+works with 0/1 minute thresholds.  I can make the tests pass unmodified
+if I just add SetOldSnapshotThresholdTimestamp() calls when not
+necessary (which obviously makes no sense).  Lead to some decent
+improvements around pruning that are independent of s_t_o (with more
+possibilities "opened").  But I still think we need to do something
+here.
+
+Greetings,
+
+Andres Freund
+
+[1] https://postgr.es/m/20200403001235.e6jfdll3gh2ygbuc%40alap3.anarazel.de
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-03 09:02:09
+Message-ID: <CAA4eK1JRwGcVSq0SMzHk_AX9=BW50-gcGea6iGQ2Wx=v1akJWQ@mail.gmail.com>
+
+On Fri, Apr 3, 2020 at 6:52 AM Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+>
+> On Thu, Apr 2, 2020 at 5:17 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> > Since this is a feature that can result in wrong query results (and
+> > quite possibly crashes / data corruption), I don't think we can just
+> > leave this unfixed.  But given the amount of code / infrastructure
+> > changes required to get this into a working feature, I don't see how we
+> > can unleash those changes onto the stable branches.
+>
+
+As per my initial understanding, the changes required are (a) There
+seem to be multiple places where TestForOldSnapshot is missing,  (b)
+TestForOldSnapshot itself need to be reviewed carefully to see if it
+has problems, (c) Some of the members of OldSnapshotControlData like
+head_timestamp and xid_by_minute are not maintained accurately, (d)
+handling of wraparound for xids in the in-memory data-structure for
+this feature is required, (e) test infrastructure is not good enough
+to catch bugs or improve this feature.
+
+Now, this sounds like a quite of work but OTOH, if we see most of the
+critical changes required will be in only a few functions like
+TransactionIdLimitedForOldSnapshots(),
+MaintainOldSnapshotTimeMapping(), TestForOldSnapshot().  I don't deny
+the possibility that we might need much more work or we need to come
+up with quite a different design to address all these problems but
+unless Kevin or someone else doesn't come up with a solution to
+address all of these problems, we can't be sure of that.
+
+> I don't think that the feature can be allowed to remain in anything
+> like its current form. The current design is fundamentally unsound.
+>
+
+Agreed, but OTOH, not giving time to Kevin or others who might be
+interested to support this work is also not fair.  I think once
+somebody comes up with patches for problems we can decide whether this
+feature can be salvaged in back-branches or we need to disable it in a
+hard-way.  Now, if Kevin himself is not interested in fixing or nobody
+shows up to help, then surely we can take the decision sooner but
+giving time for a couple of weeks (or even till we are near for PG13
+release) in this case doesn't seem like a bad idea.
+
+--
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-04 08:57:56
+Message-ID: <CAA4eK1+ZtEyfq2zEeL7H7PYR8r6OMDh3PFWb+0RaUcd2Y40jLg@mail.gmail.com>
+
+On Sat, Apr 4, 2020 at 12:33 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+>
+> On 2020-04-03 14:32:09 +0530, Amit Kapila wrote:
+> >
+> > Agreed, but OTOH, not giving time to Kevin or others who might be
+> > interested to support this work is also not fair.  I think once
+> > somebody comes up with patches for problems we can decide whether this
+> > feature can be salvaged in back-branches or we need to disable it in a
+> > hard-way.  Now, if Kevin himself is not interested in fixing or nobody
+> > shows up to help, then surely we can take the decision sooner but
+> > giving time for a couple of weeks (or even till we are near for PG13
+> > release) in this case doesn't seem like a bad idea.
+>
+> It'd certainly be great if somebody came up with fixes, yes. Even if we
+> had to disable it in the back branches, that'd allow us to keep the
+> feature around, at least.
+>
+> The likelihood of regressions even when the feature is not on does not
+> seem that low.
+>
+
+Yeah, that is the key point.  IIRC, when this feature got added Kevin
+and others spent a lot of effort to ensure that point.
+
+> But you're right, we'll be able to better judge it with
+> fixes to look at.
+>
+
+I am hoping Kevin would take the lead and then others also can help.
+Kevin, please do let us know if you are *not* planning to work on the
+issues raised in this thread so that we can think of an alternative?
+
+--
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Thomas Munro <thomas(dot)munro(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-13 02:58:34
+Message-ID: <CA+hUKGKDcKgVfgHQ+NXVqumd76PcAQp-SGM5ypvNj36yccAnFw@mail.gmail.com>
+
+On Fri, Apr 3, 2020 at 2:22 PM Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> I think that it's worth considering whether or not there are a
+> significant number of "snapshot too old" users that rarely or never
+> rely on old snapshots used by new queries. Kevin said that this
+> happens "in some cases", but how many cases? Might it be that many
+> "snapshot too old" users could get by with a version of the feature
+> that makes the most conservative possible assumptions, totally giving
+> up on the idea of differentiating which blocks are truly safe to
+> access with an "old" snapshot? (In other words, one that assumes that
+> they're *all* unsafe for an "old" snapshot.)
+>
+> I'm thinking of a version of "snapshot too old" that amounts to a
+> statement timeout that gets applied for xmin horizon type purposes in
+> the conventional way, while only showing an error to the client if and
+> when they access literally any buffer (though not when the relation is
+> a system catalog). Is it possible that something along those lines is
+> appreciably better than nothing to users? If it is, and if we can find
+> a way to manage the transition, then maybe we could tolerate
+> supporting this greatly simplified implementation of "snapshot too
+> old".
+
+Hi Peter,
+
+Interesting idea.  I'm keen to try prototyping it to see how well it
+works out it practice.  Let me know soon if you already have designs
+on that and I'll get out of your way, otherwise I'll give it a try and
+share what I come up with.
+<!-- horizontal-rule -->
+
+From: Thomas Munro <thomas(dot)munro(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2020-04-15 02:21:16
+Message-ID: <CA+hUKG+h1waWw0MHMkY_cvA2zxo9jn81TOJz9js6on0F4vcPHA@mail.gmail.com>
+
+On Mon, Apr 13, 2020 at 2:58 PM Thomas Munro <thomas(dot)munro(at)gmail(dot)com> wrote:
+> On Fri, Apr 3, 2020 at 2:22 PM Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> > I think that it's worth considering whether or not there are a
+> > significant number of "snapshot too old" users that rarely or never
+> > rely on old snapshots used by new queries. Kevin said that this
+> > happens "in some cases", but how many cases? Might it be that many
+> > "snapshot too old" users could get by with a version of the feature
+> > that makes the most conservative possible assumptions, totally giving
+> > up on the idea of differentiating which blocks are truly safe to
+> > access with an "old" snapshot? (In other words, one that assumes that
+> > they're *all* unsafe for an "old" snapshot.)
+> >
+> > I'm thinking of a version of "snapshot too old" that amounts to a
+> > statement timeout that gets applied for xmin horizon type purposes in
+> > the conventional way, while only showing an error to the client if and
+> > when they access literally any buffer (though not when the relation is
+> > a system catalog). Is it possible that something along those lines is
+> > appreciably better than nothing to users? If it is, and if we can find
+> > a way to manage the transition, then maybe we could tolerate
+> > supporting this greatly simplified implementation of "snapshot too
+> > old".
+>
+> Interesting idea.  I'm keen to try prototyping it to see how well it
+> works out it practice.  Let me know soon if you already have designs
+> on that and I'll get out of your way, otherwise I'll give it a try and
+> share what I come up with.
+
+Here's a quick and dirty test patch of that idea (or my understanding
+of it), just for experiments.  It introduces snapshot->expire_time and
+a new timer SNAPSHOT_TIMEOUT to cause the next CHECK_FOR_INTERRUPTS()
+to set snapshot->too_old on any active or registered snapshots whose
+time has come, and then try to advance MyPgXact->xmin, without
+considering the ones marked too old.  That gets rid of the concept of
+"early pruning".  You can use just regular pruning, because the
+snapshot is no longer holding the regular xmin back.  Then
+TestForOldSnapshot() becomes simply if (snapshot->too_old)
+ereport(...).
+
+There are certainly some rough edges, missed details and bugs in here,
+not least the fact (pointed out to me by Andres in an off-list chat)
+that we sometimes use short-lived snapshots without registering them;
+we'd have to fix that.  It also does nothing to ensure that
+TestForOldSnapshot() is actually called at all the right places, which
+is still required for correct results.
+
+If those problems can be fixed, you'd have a situation where
+snapshot-too-old is a coarse grained, blunt instrument that
+effectively aborts your transaction even if the whole cluster is
+read-only.  I am not sure if that's really truly useful to anyone (ie
+if these ODBC cursor users would be satisfied; I'm not sure I
+understand that use case).
+
+Hmm.  I suppose it must be possible to put the LSN check back: if
+(snapshot->too_old && PageGetLSN(page) > snapshot->lsn) ereport(...).
+Then the granularity would be the same as today -- block level -- but
+the complexity is transferred from the pruning side (has to deal with
+xid time map) to the snapshot-owning side (has to deal with timers,
+CFI() and make sure all snapshots are registered).  Maybe not a great
+deal, and maybe not easier than fixing the existing bugs.
+
+One problem is all the new setitimer() syscalls.  I feel like that
+could be improved, as could statement_timeout, by letting existing
+timers run rather than repeatedly rescheduling eagerly, so that eg a 1
+minute timeout never gets rescheduled more than once per minute.  I
+haven't looked into that, but I guess it's no worse than the existing
+implement's overheads anyway.
+
+PS in the patch the GUC is interpreted as milliseconds, which is more
+fun for testing but it should really be minutes like before.
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-15 16:51:28
+Message-ID: <426708.1623775888@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> Oh, maybe I'm the one who misunderstood...
+
+So, it's well over a year later, and so far as I can see exactly
+nothing has been done about snapshot_too_old's problems.
+
+I never liked that feature to begin with, and I would be very
+glad to undertake the task of ripping it out.  If someone thinks
+this should not happen, please commit to fixing it ... and not
+"eventually".
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-15 17:10:42
+Message-ID: <CAH2-WzmL4LhxCgAFxJ38tVxSBfP8DdesdPEW5Sjo7HK6sA50vg@mail.gmail.com>
+
+On Tue, Jun 15, 2021 at 9:51 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> So, it's well over a year later, and so far as I can see exactly
+> nothing has been done about snapshot_too_old's problems.
+
+FWIW I think that the concept itself is basically reasonable. The
+implementation is very flawed, though, so it hardly enters into it.
+
+> I never liked that feature to begin with, and I would be very
+> glad to undertake the task of ripping it out.  If someone thinks
+> this should not happen, please commit to fixing it ... and not
+> "eventually".
+
+ISTM that this is currently everybody's responsibility, and therefore
+nobody's responsibility. That's probably why the problems haven't been
+resolved yet.
+
+I propose that the revert question be explicitly timeboxed. If the
+issues haven't been fixed by some date, then "snapshot too old"
+automatically gets reverted without further discussion. This gives
+qualified hackers the opportunity to save the feature if they feel
+strongly about it, and are actually willing to take responsibility for
+its ongoing maintenance.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-15 19:17:05
+Message-ID: <CA+TgmoYQOJkki7N7923-Tp5KVE_GR+F1Di77_Vi5imSTioEQ1w@mail.gmail.com>
+
+On Tue, Jun 15, 2021 at 12:51 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> So, it's well over a year later, and so far as I can see exactly
+> nothing has been done about snapshot_too_old's problems.
+
+Progress has been pretty limited, but not altogether nonexistent.
+55b7e2f4d78d8aa7b4a5eae9a0a810601d03c563 fixed, or at least seemed to
+fix, the time->XID mapping, which is one of the main things that
+Andres said was broken originally. Also, there are patches on this
+thread from Thomas Munro to add some test coverage for that case,
+another problem Andres noted in his original email. I guess it
+wouldn't be too hard to get something committed there, and I'm willing
+to do it if Thomas doesn't want to and if there's any prospect of
+salvaging the feature.
+
+But that's not clear to me. I'm not clear how exactly how many
+problems we know about and need to fix in order to keep the feature,
+and I'm also not clear how deep the hole goes. Like, if we need to get
+a certain number of specific bugs fixed, I might be willing to do
+that. If we need to commit to a major rewrite of the current
+implementation, that's more than I can do. But I guess I don't
+understand exactly how bad the current problems are. Reviewing
+complaints from Andres from this thread:
+
+> Looking at TransactionIdLimitedForOldSnapshots() I think the ts ==
+> update_ts threshold actually needs to be ts >= update_ts, right now we
+> don't handle being newer than the newest bin correctly afaict (mitigated
+> by autovacuum=on with naptime=1s doing a snapshot more often). It's hard
+> to say, because there's no comments.
+
+This seems specific enough to be analyzed and anything that is broken
+can be fixed.
+
+> The whole lock nesting is very hazardous. Most (all?)
+> TestForOldSnapshot() calls happen with locks on on buffers held, and can
+> acquire lwlocks itself. In some older branches we do entire *catalog
+> searches* with the buffer lwlock held (for RelationHasUnloggedIndex()).
+
+I think it's unclear whether there are live problems in master in this area.
+
+> GetSnapshotData() using snapshot->lsn = GetXLogInsertRecPtr(); as the
+> basis to detect conflicts seems dangerous to me. Isn't that ignoring
+> inserts that are already in progress?
+
+Discussion on this point trailed off. Upon rereading, I think Andres
+is correct that there's an issue; the snapshot's LSN needs to be set
+to a value not older than the last xlog insertion that has been
+completed rather than, as now, the last one that is started. I guess
+to get that value we would need to do something like
+WaitXLogInsertionsToFinish(), or some approximation of it e.g.
+GetXLogWriteRecPtr() at the risk of unnecessary snapshot-too-old
+errors.
+
+> * In read-mostly workloads it can trigger errors in sessions that are
+>  much younger than old_snapshot_threshold, if the transactionid is not
+>  advancing.
+>
+>  I've not tried to reproduce, but I suspect this can also cause wrong
+>  query results. Because a later snapshot can have the same xmin as
+>  older transactions, it sure looks like we can end up with data from an
+>  older xmin getting removed, but the newer snapshot's whenTaken will
+>  prevent TestForOldSnapshot_impl() from raising an error.
+
+I haven't really wrapped my head around this one, but it seems
+amenable to a localized fix. It basically amounts to a complaint that
+GetOldSnapshotThresholdTimestamp() is returning a newer value than it
+should. I don't know exactly what's required to make it not do that,
+but it doesn't seem intractable.
+
+> * I am fairly sure that it can cause crashes (or even data corruption),
+>  because it assumes that DML never needs to check for old snapshots
+>  (with no meaningful justificiation). Leading to heap_update/delete to
+>  assume the page header is a tuple.
+
+I don't understand the issue here, really. I assume there might be a
+wrong word here, because assuming that the page header is a tuple
+doesn't sound like a thing that would actually happen. I think one of
+the key problems for this feature is figuring out whether you've got
+snapshot-too-old checks in all the right places. I think what is being
+alleged here is that heap_update() and heap_delete() need them, and
+that it's not good enough to rely on the scan that found the tuple to
+be updated or deleted having already performed those checks. It is not
+clear to me whether that is true, or how it could cause crashes.
+Andres may have explained this to me at some point, but if he did I
+have unfortunately forgotten.
+
+My general point here is that I would like to know whether we have a
+finite number of reasonably localized bugs or a three-ring disaster
+that is unrecoverable no matter what we do. Andres seems to think it
+is the latter, and I *think* Peter Geoghegan agrees, but I think that
+the point might be worth a little more discussion. I'm unclear whether
+Tom's dislike for the feature represents hostility to the concept -
+with which I would have to disagree - or a judgement on the quality of
+the implementation - which might be justified. For the record, and to
+Peter's point, I think it's reasonable to set v15 feature freeze as a
+drop-dead date for getting this feature into acceptable shape, but I
+would like to try to nail down what we think "acceptable" means in
+this context.
+
+Thanks,
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-15 19:49:03
+Message-ID: <439211.1623786543@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> My general point here is that I would like to know whether we have a
+> finite number of reasonably localized bugs or a three-ring disaster
+> that is unrecoverable no matter what we do. Andres seems to think it
+> is the latter, and I *think* Peter Geoghegan agrees, but I think that
+> the point might be worth a little more discussion.
+
+TBH, I am not clear on that either.
+
+> I'm unclear whether
+> Tom's dislike for the feature represents hostility to the concept -
+> with which I would have to disagree - or a judgement on the quality of
+> the implementation - which might be justified.
+
+I think it's a klugy, unprincipled solution to a valid real-world
+problem.  I suspect the implementation issues are not unrelated to
+the kluginess of the concept.  Thus, I would really like to see us
+throw this away and find something better.  I admit I have nothing
+to offer about what a better solution to the problem would look like.
+But I would really like it to not involve random-seeming query failures.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-15 21:12:27
+Message-ID: <CAH2-Wz=dOHuefXH_weCKjO6sq9TcZoaPJsTuKLyW7m_R5EsThg@mail.gmail.com>
+
+On Tue, Jun 15, 2021 at 12:49 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> > My general point here is that I would like to know whether we have a
+> > finite number of reasonably localized bugs or a three-ring disaster
+> > that is unrecoverable no matter what we do. Andres seems to think it
+> > is the latter, and I *think* Peter Geoghegan agrees, but I think that
+> > the point might be worth a little more discussion.
+>
+> TBH, I am not clear on that either.
+
+I don't know for sure which it is, but that in itself isn't actually
+what matters to me. The most concerning thing is that I don't really
+know how to *assess* the design now. The clear presence of at least
+several very severe bugs doesn't necessarily prove anything (it just
+*hints* at major design problems).
+
+If I could make a very clear definitive statement on this then I'd
+probably have to do ~1/3 of the total required work -- that'd be my
+guess. If it was easy to be quite sure here then we wouldn't still be
+here 12 months later. In any case I don't think that the feature
+deserves to be treated all that differently to something that was
+committed much more recently, given what we know. Frankly it took me
+about 5 minutes to find a very serious bug in the feature, pretty much
+without giving it any thought. That is not a good sign.
+
+> I think it's a klugy, unprincipled solution to a valid real-world
+> problem.  I suspect the implementation issues are not unrelated to
+> the kluginess of the concept.  Thus, I would really like to see us
+> throw this away and find something better.  I admit I have nothing
+> to offer about what a better solution to the problem would look like.
+> But I would really like it to not involve random-seeming query failures.
+
+I would be very happy to see somebody take this up, because it is
+important. The reality is that anybody that undertakes this task
+should start with the assumption that they're starting from scratch,
+at least until they learn otherwise. So ISTM that it might as well be
+true that it needs a total rewrite, even if it turns out to not be
+strictly true.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-15 21:45:50
+Message-ID: <CAH2-WzmMaET22wc46nK-=CUhoYLDRey0a9EOo-BZUeuGsEaAKA@mail.gmail.com>
+
+On Wed, Apr 1, 2020 at 4:59 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> The primary issue here is that there is no TestForOldSnapshot() in
+> heap_hot_search_buffer(). Therefore index fetches will never even try to
+> detect that tuples it needs actually have already been pruned away.
+
+This is still true, right? Nobody fixed this bug after 14 months? Even
+though we're talking about returning rows that are not visible to the
+xact's snapshot?
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 00:20:46
+Message-ID: <20210616002046.hllne3z7t6leh2h6@alap3.anarazel.de>
+
+Hi,
+
+On 2021-06-15 15:17:05 -0400, Robert Haas wrote:
+> But that's not clear to me. I'm not clear how exactly how many
+> problems we know about and need to fix in order to keep the feature,
+> and I'm also not clear how deep the hole goes. Like, if we need to get
+> a certain number of specific bugs fixed, I might be willing to do
+> that. If we need to commit to a major rewrite of the current
+> implementation, that's more than I can do. But I guess I don't
+> understand exactly how bad the current problems are. Reviewing
+> complaints from Andres from this thread:
+
+One important complaints I think your (useful!) list missed is that there's
+missing *read side* checks that demonstrably lead to wrong query results:
+https://www.postgresql.org/message-id/CAH2-Wz%3DFQ9rbBKkt1nXvz27kmd4A8i1%2B7dcLTNqpCYibxX83VQ%40mail.gmail.com
+and that it's currently very hard to figure out where they need to be, because
+there's no real explained model of what needs to be checked and what not.
+
+> > * I am fairly sure that it can cause crashes (or even data corruption),
+> >  because it assumes that DML never needs to check for old snapshots
+> >  (with no meaningful justificiation). Leading to heap_update/delete to
+> >  assume the page header is a tuple.
+>
+> I don't understand the issue here, really. I assume there might be a
+> wrong word here, because assuming that the page header is a tuple
+> doesn't sound like a thing that would actually happen.
+
+I suspect what I was thinking of is that a tuple could get pruned away due to
+s_t_o, which would leave a LP_DEAD item around. As heap_update/delete neither
+checks s_t_o, nor balks at targetting LP_DEAD items, we'd use the offset from
+a the LP_DEAD item. ItemIdSetDead() sets lp_off to 0 - which would mean that
+the page header is interpreted as a tuple. Right?
+
+> I think one of the key problems for this feature is figuring out
+> whether you've got snapshot-too-old checks in all the right places. I
+> think what is being alleged here is that heap_update() and
+> heap_delete() need them, and that it's not good enough to rely on the
+> scan that found the tuple to be updated or deleted having already
+> performed those checks. It is not clear to me whether that is true, or
+> how it could cause crashes.  Andres may have explained this to me at
+> some point, but if he did I have unfortunately forgotten.
+
+I don't think it is sufficient to rely on the scan. That works only as long as
+the page with the to-be-modified tuple is pinned (since that'd prevent pruning
+/ vacuuming from working on the page), but I am fairly sure that there are
+plans where the target tuple is not pinned from the point it was scanned until
+it is modified. In which case it is entirely possible that the u/d target can
+be pruned away due to s_t_o between the scan checking s_t_o and the u/d
+executing.
+
+> My general point here is that I would like to know whether we have a
+> finite number of reasonably localized bugs or a three-ring disaster
+> that is unrecoverable no matter what we do. Andres seems to think it
+> is the latter
+
+Correct. I think there's numerous architectural issues the way the feature is
+implemented right now, and that it'd be a substantial project to address them.
+
+> For the record, and to Peter's point, I think it's reasonable to set
+> v15 feature freeze as a drop-dead date for getting this feature into
+> acceptable shape, but I would like to try to nail down what we think
+> "acceptable" means in this context.
+
+I think the absolute minimum would be to have
+- actually working tests
+- a halfway thorough code review of the feature
+- added documentation explaining where exactly s_t_o tests need to be
+- bugfixes obviously
+
+If I were to work on the feature, I cannot imagine being sufficient confident
+the feature works as long as the xid->time mapping granularity is a
+minute. It's just not possible to write reasonable tests with the granularity
+being that high. Or even to do manual tests of it - I'm not that patient. But
+I "can accept" if somebody actually doing the work differs on this.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Noah Misch <noah(at)leadboat(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 04:59:45
+Message-ID: <20210616045945.GB965392@rfd.leadboat.com>
+
+On Tue, Jun 15, 2021 at 02:32:11PM -0700, Peter Geoghegan wrote:
+> What I had in mind was this: a committer adopting the feature
+> themselves. The committer would be morally obligated to maintain the
+> feature on an ongoing basis, just as if they were the original
+> committer. This seems like the only sensible way of resolving this
+> issue once and for all.
+>
+> If it really is incredibly important that we keep this feature, or one
+> like it, then I have to imagine that somebody will step forward --
+> there is still ample opportunity. But if nobody steps forward, I'll be
+> forced to conclude that perhaps it wasn't quite as important as I
+> first thought.
+
+Hackers are rather wise, but the variety of PostgreSQL use is enormous.  We
+see that, among other ways, when regression fixes spike in each vN.1.  The
+$SUBJECT feature was born in response to a user experience; a lack of hacker
+interest doesn't invalidate that user experience.  We face these competing
+interests, at least:
+
+1) Some users want the feature kept so their application can use a certain
+   pattern of long-running, snapshot-bearing transactions.
+
+2) (a) Some hackers want the feature gone so they can implement changes
+   without making those changes cooperate with this feature.  (b) Bugs in this
+   feature make such cooperation materially harder.
+
+3) Some users want the feature gone because (2) is slowing the progress of
+   features they do want.
+
+4) Some users want the feature kept because they don't use it but will worry
+   what else is vulnerable to removal.  PostgreSQL has infrequent history of
+   removing released features.  Normally, PostgreSQL lets some bugs languish
+   indefinitely, e.g. in
+   https://wiki.postgresql.org/wiki/PostgreSQL_13_Open_Items#Live_issues
+
+5) Some users want the feature gone because they try it, find a bug, and
+   regret trying it or fear trying other features.
+
+A hacker adopting the feature would be aiming to reduce (2)(b) to zero,
+essentially.  What other interests are relevant?
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 06:48:47
+Message-ID: <CAH2-Wzn0=7Hz4Lt7fSjFMAYEeL3gKXWX99Sif8t=NwB7wdKp3w@mail.gmail.com>
+
+On Tue, Jun 15, 2021 at 11:24 PM Noah Misch <noah(at)leadboat(dot)com> wrote:
+> When I say "some hackers", I don't mean that specific people think such
+> thoughts right now.  I'm saying that the expected cost of future cooperation
+> with the feature is nonzero, and bugs in the feature raise that cost.
+
+I see.
+
+> > > A hacker adopting the feature would be aiming to reduce (2)(b) to zero,
+> > > essentially.  What other interests are relevant?
+> >
+> > The code simply isn't up to snuff. If the code was in a niche contrib
+> > module then maybe it would be okay to let this slide. But the fact is
+> > that it touches critical parts of the system. This cannot be allowed
+> > to drag on forever. It's as simple as that.
+>
+> Even if we were to stipulate that this feature "isn't up to snuff", purging
+> PostgreSQL of substandard features may or may not add sufficient value to
+> compensate for (1) and (4).
+
+I'm more concerned about 1 (compatibility) than about 4 (perception
+that we deprecate things when we shouldn't), FWIW.
+
+It's not that this is a substandard feature in the same way that (say)
+contrib/ISN is a substandard feature -- it's not about the quality
+level per se. Nor is it the absolute number of bugs. The real issue is
+that this is a substandard feature that affects crucial areas of the
+system. Strategically important things that we really cannot afford to
+break.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 16:00:57
+Message-ID: <709179.1623859257@sss.pgh.pa.us>
+
+Greg Stark <stark(at)mit(dot)edu> writes:
+> Fwiw I too think the basic idea of the feature is actually awesome.
+> There are tons of use cases where you might have one long-lived
+> transaction working on a dedicated table (or even a schema) that will
+> never look at the rapidly mutating tables in another schema and never
+> trigger the error even though those tables have been vacuumed many
+> times over during its run-time.
+
+I agree that's a great use-case.  I don't like this implementation though.
+I think if you want to set things up like that, you should draw a line
+between the tables it's okay for the long transaction to touch and those
+it isn't, and then any access to the latter should predictably draw an
+error.  I really do not like the idea that it might work anyway, because
+then if you accidentally break the rule, you have an application that just
+fails randomly ... probably only on the days when the boss wants that
+report *now* not later.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 17:04:07
+Message-ID: <760169.1623863047@sss.pgh.pa.us>
+
+Stephen Frost <sfrost(at)snowman(dot)net> writes:
+> I've long felt that the appropriate approach to addressing that is to
+> improve on VACUUM and find a way to do better than just having the
+> conditional of 'xmax < global min' drive if we can mark a given tuple as
+> no longer visible to anyone.
+
+Yeah, I think this scenario of a few transactions with old snapshots
+and the rest with very new ones could be improved greatly if we exposed
+more info about backends' snapshot state than just "oldest xmin".  But
+that might be expensive to do.
+
+I remember that Heikki was fooling with a patch that reduced snapshots
+to LSNs.  If we got that done, it'd be practical to expose complete
+info about backends' snapshot state in a lot of cases (i.e., anytime
+you had less than N live snapshots).
+
+Of course, there's still the question of how VACUUM could cheaply
+apply such info to decide what could be purged.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 18:06:10
+Message-ID: <20210616180610.6pmqbkgz2q7oldqy@alap3.anarazel.de>
+
+Hi,
+
+On 2021-06-15 21:59:45 -0700, Noah Misch wrote:
+> Hackers are rather wise, but the variety of PostgreSQL use is enormous.  We
+> see that, among other ways, when regression fixes spike in each vN.1.  The
+> $SUBJECT feature was born in response to a user experience; a lack of hacker
+> interest doesn't invalidate that user experience.  We face these competing
+> interests, at least:
+>
+> 1) Some users want the feature kept so their application can use a certain
+>    pattern of long-running, snapshot-bearing transactions.
+
+This is obviously true. However, given that the feature practically did
+not work at all before 55b7e2f4d78d8aa7b4a5eae9a0a810601d03c563 and
+still cannot really be described to work (e..g index scans returning
+wrong query results), and there have been two complaints about it as far
+as I know leads me to believe that it does not have a great many
+features.
+
+> 2) (a) Some hackers want the feature gone so they can implement changes
+>    without making those changes cooperate with this feature.  (b) Bugs in this
+>    feature make such cooperation materially harder.
+
+I think the a) part is a large problem. Primarily because it's so
+unclear what one exactly has to do where (no docs/comments explaining
+that) and because there's no usable test framework.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 18:27:57
+Message-ID: <20210616182757.h3myscpshwlzdj3m@alap3.anarazel.de>
+
+Hi,
+
+On 2021-06-16 13:04:07 -0400, Tom Lane wrote:
+> Yeah, I think this scenario of a few transactions with old snapshots
+> and the rest with very new ones could be improved greatly if we exposed
+> more info about backends' snapshot state than just "oldest xmin".  But
+> that might be expensive to do.
+
+I think it'd be pretty doable now. The snapshot scalability changes
+separated out information needed to do vacuuming / pruning (i.e. xmin)
+from the information needed to build a snapshot (xid, flags, subxids
+etc). Because xmin is not frequently accessed from other backends
+anymore, it is not important anymore to touch it as rarely as
+possible. From the cross-backend POV I think it'd be practically free to
+track a backend's xmax now.
+
+It's not quite as obvious that it'd essentially free to track a
+backend's xmax across all the snapshots it uses. I think we'd basically
+need a second pairingheap in snapmgr.c to track the "most advanced"
+xmax? That's *probably* fine, but I'm not 100% - Heikki wrote a faster
+heap implementation for snapmgr.c for a reason I assume.
+
+I think the hard part of this would be much more on the pruning / vacuum
+side of things. There's two difficulties:
+
+1) Keeping it cheap to determine whether a tuple can be vacuumed,
+   particularly while doing on-access pruning. This likely means that
+   we'd only assemble the information to do visibility determination for
+   rows above the "dead for everybody" horizon when encountering a
+   sufficiently old tuple. And then we need a decent datastructure for
+   checking whether an xid is in one of the "not needed" xid ranges.
+
+   This seems solvable.
+
+2) Modeling when it is safe to remove row versions. It is easy to remove
+   a tuple that was inserted and deleted within one "not needed" xid
+   range, but it's far less obvious when it is safe to remove row
+   versions where prior/later row versions are outside of such a gap.
+
+   Consider e.g. an update chain where the oldest snapshot can see one
+   row version, then there is a chain of rows that could be vacuumed
+   except for the old snapshot, and then there's a live version. If the
+   old session updates the row version that is visible to it, it needs
+   to be able to follow the xid chain.
+
+   This seems hard to solve in general.
+
+   It perhaps is sufficiently effective to remove row version chains
+   entirely within one removable xid range. And it'd probably doable to
+   also address the case where a chain is larger than one range, as long
+   as all the relevant row versions are within one page: We can fix up
+   the ctids of older still visible row versions to point to the
+   successor of pruned row versions.
+
+   But I have a hard time seeing a realistic approach to removing chains
+   that span xid ranges and multiple pages. The locking and efficiency
+   issues seem substantial.
+
+Greetings,
+
+Andres
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 18:29:36
+Message-ID: <CAH2-WzmMi3i0d2Gfp-RsoL8FTLFT3qJqTd6H59Ceg5JMF8RPwQ@mail.gmail.com>
+
+On Wed, Jun 16, 2021 at 11:06 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> > 2) (a) Some hackers want the feature gone so they can implement changes
+> >    without making those changes cooperate with this feature.  (b) Bugs in this
+> >    feature make such cooperation materially harder.
+>
+> I think the a) part is a large problem. Primarily because it's so
+> unclear what one exactly has to do where (no docs/comments explaining
+> that) and because there's no usable test framework.
+
+Right. This is what I meant yesterday, when talking about design
+issues. It's really not about the bugs so much. We probably could go
+through them one by one until things stopped being visibly broken,
+without going to a huge amount of trouble -- it's not that hard to
+paper over these things without anybody noticing. This is clear just
+when you look at how long it took anybody to notice the problems we do
+have. Whether or not that amounts to "just fixing the bugs" is perhaps
+open to interpretation. Either way I would not be comfortable with
+even claiming that "fixing the bugs" in this way actually makes the
+situation better overall -- it might make it even worse. So in a more
+fundamental sense it would actually be really hard to fix these bugs.
+I would never have confidence in a fix like that.
+
+I really don't see a way around it -- we have to declare technical
+debt bankruptcy here. Whether or not that means reverting the feature
+or rewriting it from scratch remains to be seen. That's another
+question entirely, and has everything to do with somebody's
+willingness to adopt the project and little to do with how any
+individual feels about it -- just like with a new feature. It does us
+no good to put off the question indefinitely.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 19:06:37
+Message-ID: <20210616190637.qbvle77wgjbh2yff@alap3.anarazel.de>
+
+Hi,
+
+On 2021-06-16 10:44:49 -0700, Peter Geoghegan wrote:
+> On Wed, Jun 16, 2021 at 10:04 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> > Of course, there's still the question of how VACUUM could cheaply
+> > apply such info to decide what could be purged.
+
+> I would think that it wouldn't really matter inside VACUUM -- it would
+> only really need to be either an opportunistic pruning or an
+> opportunistic index deletion thing -- probably both. Most of the time
+> VACUUM doesn't seem to end up doing most of the work of removing
+> garbage versions. It's mostly useful for "floating garbage", to use
+> the proper GC memory management term.
+
+I don't fully agree with this. For one, there are workloads where VACUUM
+removes the bulk of the dead tuples. For another, slowing down VACUUM
+can cause a slew of follow-on problems, so being careful to not
+introduce new bottlenecks is important. And I don't think just doing
+this optimization as part of on-access pruning is reasonable
+solution. And it's not like making on-access pruning slower is
+unproblematic either.
+
+But as I said nearby, I think the hardest part is figuring out how to
+deal with ctid chains, not the efficiency of the xid->visibility lookup
+(or the collection of data necessary for that lookup).
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-16 19:08:18
+Message-ID: <CAH2-WzkwDC9UXiMr7YCHvMzw9Xq92r4cVuK2irrAeGWA621Cfg@mail.gmail.com>
+
+On Wed, Jun 16, 2021 at 11:27 AM Andres Freund <andres(at)anarazel(dot)de> wrote:
+> 2) Modeling when it is safe to remove row versions. It is easy to remove
+>    a tuple that was inserted and deleted within one "not needed" xid
+>    range, but it's far less obvious when it is safe to remove row
+>    versions where prior/later row versions are outside of such a gap.
+>
+>    Consider e.g. an update chain where the oldest snapshot can see one
+>    row version, then there is a chain of rows that could be vacuumed
+>    except for the old snapshot, and then there's a live version. If the
+>    old session updates the row version that is visible to it, it needs
+>    to be able to follow the xid chain.
+>
+>    This seems hard to solve in general.
+
+As I've said to you before, I think that it would make sense to solve
+the problem inside heap_index_delete_tuples() first (for index tuple
+deletion) -- implement and advanced version for heap pruning later.
+That gives users a significant benefit without requiring that you
+solve this hard problem with xmin/xmax and update chains.
+
+I don't think that it matters that index AMs still only have LP_DEAD
+bits set when tuples are dead to all snapshots including the oldest.
+Now that we can batch TIDs within each call to
+heap_index_delete_tuples() to pick up "extra" deletable TIDs from the
+same heap blocks, we'll often be able to delete a significant number
+of extra index tuples whose TIDs are in a "not needed" range. Whereas
+today, without the "not needed" range mechanism in place, we just
+delete the index tuples that are LP_DEAD-set already, plus maybe a few
+others ("extra index tuples" that are not even needed by the oldest
+snapshot) -- but that's it.
+
+We might miss our chance to ever delete the nearby index tuples
+forever, just because we missed the opportunity once. Recall that the
+LP_DEAD bit being set for an index tuple isn't just information about
+the index tuple in Postgres 14+ -- it also suggests that the *heap
+block* has many more index tuples that we can delete that aren't
+LP_DEAD set in the index. And so nbtree will check those extra nearby
+TIDs out in passing within heap_index_delete_tuples(). We currently
+lose this valuable hint about the heap block forever if we delete the
+LP_DEAD-set index tuples, unless we get lucky and somebody sets a few
+more index tuples for the same heap blocks before the next time the
+leaf page fills up (and heap_index_delete_tuples() must be called).
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Thomas Munro <thomas(dot)munro(at)gmail(dot)com>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-18 04:52:43
+Message-ID: <CA+hUKGKQcBru4SmtxTNzA-g1L8h6AbyJw0xmJfP1hK=7kucBkg@mail.gmail.com>
+
+On Wed, Apr 15, 2020 at 2:21 PM Thomas Munro <thomas(dot)munro(at)gmail(dot)com> wrote:
+> On Mon, Apr 13, 2020 at 2:58 PM Thomas Munro <thomas(dot)munro(at)gmail(dot)com> wrote:
+> > On Fri, Apr 3, 2020 at 2:22 PM Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> > > I'm thinking of a version of "snapshot too old" that amounts to a
+> > > statement timeout that gets applied for xmin horizon type purposes in
+> > > the conventional way, while only showing an error to the client if and
+> > > when they access literally any buffer (though not when the relation is
+> > > a system catalog). Is it possible that something along those lines is
+> > > appreciably better than nothing to users? If it is, and if we can find
+> > > a way to manage the transition, then maybe we could tolerate
+> > > supporting this greatly simplified implementation of "snapshot too
+> > > old".
+
+I rebased that patch and fleshed it out just a bit more.  Warning:
+experiment grade, incomplet, inkorrect, but I think it demonstrates
+the main elements of Peter's idea from last year.
+
+For READ COMMITTED, the user experience is much like a statement
+timeout, except that it can keep doing stuff that doesn't read
+non-catalog data.  Trivial example: pg_sleep(10) happily completes
+with old_snapshot_threshold=5s, as do queries that materialise all
+their input data in time, and yet your xmin is zapped.  For REPEATABLE
+READ it's obviously tied to your first query, and produces "snapshot
+too old" if you repeatedly SELECT from a little table and your time
+runs out.
+
+In this version I put the check into the heapam visibility + vismap
+checks, instead of in the buffer access code.  The reason is that the
+lower level buffer access routines don't have a snapshot, but if you
+push the check down to buffer access and just check the "oldest"
+snapshot (definition in this patch, not in master), then you lose some
+potential granularity with different cursors.  If you try to put it at
+a higher level in places that have a snapshot and access a buffer, you
+run into the problem of being uncertain that you've covered all the
+bases.  But I may be underthinking that.
+
+Quite a few unresolved questions about catalog and toast snapshots and
+other special stuff, as well as the question of whether it's actually
+useful or the overheads can be made cheap enough.
+
+> Hmm.  I suppose it must be possible to put the LSN check back: if
+> (snapshot->too_old && PageGetLSN(page) > snapshot->lsn) ereport(...).
+> Then the granularity would be the same as today -- block level -- but
+> the complexity is transferred from the pruning side (has to deal with
+> xid time map) to the snapshot-owning side (has to deal with timers,
+> CFI() and make sure all snapshots are registered).  Maybe not a great
+> deal, and maybe not easier than fixing the existing bugs.
+
+It is a shame to lose the current LSN-based logic; it's really rather
+clever (except for being broken).
+
+> One problem is all the new setitimer() syscalls.  I feel like that
+> could be improved, as could statement_timeout, by letting existing
+> timers run rather than repeatedly rescheduling eagerly, so that eg a 1
+> minute timeout never gets rescheduled more than once per minute.  I
+> haven't looked into that, but I guess it's no worse than the existing
+> implement's overheads anyway.
+
+At least that problem was fixed, by commit 09cf1d52.  (Not entirely
+sure why I got away with not reenabling the timer between queries, but
+I didn't look very hard).
+<!-- horizontal-rule -->
+
+From: Greg Stark <stark(at)mit(dot)edu>
+Subject: Re: snapshot too old issues, first around wraparound and then more.
+Date: 2021-06-23 05:21:00
+Message-ID: <CAM-w4HNjL_AZZfJ9f_sD1Hk4hyMQoFV47k_1==3H0iaJ0VeCDA@mail.gmail.com>
+
+On Thu, 17 Jun 2021 at 23:49, Noah Misch <noah(at)leadboat(dot)com> wrote:
+>
+> On Wed, Jun 16, 2021 at 12:00:57PM -0400, Tom Lane wrote:
+> > I agree that's a great use-case.  I don't like this implementation though.
+> > I think if you want to set things up like that, you should draw a line
+> > between the tables it's okay for the long transaction to touch and those
+> > it isn't, and then any access to the latter should predictably draw an
+> > error.
+
+> I agree that would be a useful capability, but it solves a different problem.
+
+Yeah, I think this discussion veered off into how to improve vacuum
+snapshot tracking. That's an worthwhile endeavour but it doesn't
+really address the use case this patch was there to target.
+
+Fundamentally there's no way in SQL for users to give this information
+to Postgres. There's nothing in SQL or our API that lets a client
+inform Postgres what tables a session is going to access within a
+transaction in the future.
+
+What this alternative would look like would be a command that a client
+would have to issue at the start of every transaction listing every
+table that transaction will be allowed to touch. Any attempt to read
+from any other table during the transaction would then get an error.
+
+That sounds like it would be neat but it wouldn't work great with the
+general approach in Postgres of having internal functions accessing
+relations on demand (think of catalog tables, toast tables, and
+pg_proc functions).
+
+The "snapshot too old" approach is much more in line with Postgres's
+general approach of giving users a general purpose platform and then
+dealing gracefully with the consequences.
+
+--
+greg

@@ -1,0 +1,1380 @@
+---
+title: Unchanged TOAST values in PostgreSQL logical replication
+topic: Database systems
+author: 6 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/CAOzEurQaGBrDu8hFw+p16_uf_+b94A276fYgzwUOK5X-bSX+jg@mail.gmail.com/
+---
+From: Shinya Kato <shinya11(dot)kato(at)gmail(dot)com>
+Subject: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-12 03:22:33
+Message-ID: <CAOzEurQaGBrDu8hFw+p16_uf_+b94A276fYgzwUOK5X-bSX+jg@mail.gmail.com>
+
+Hi hackers,
+
+I found a bug in the row filter's UPDATE to INSERT transformation. An
+unchanged column that is stored out-of-line silently becomes NULL on
+the subscriber, unless it is part of the replica identity. This has
+been there since row filters were added in commit 52e4f0cd472, so 15
+and up are affected.
+
+Reproduction:
+```
+-- publisher
+CREATE TABLE t (id int PRIMARY KEY, body text);
+ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL;
+CREATE PUBLICATION p FOR TABLE t WHERE (id = 7);
+INSERT INTO t VALUES (3, repeat('a', 5000));
+
+-- subscriber
+CREATE TABLE t (id int PRIMARY KEY, body text);
+CREATE SUBSCRIPTION s CONNECTION 'dbname=postgres port=5432' PUBLICATION p;
+
+-- publisher
+UPDATE t SET id = 7;   -- moves the row into the filter
+
+-- subscriber
+\pset null '(null)'
+SELECT id, body FROM t;
+ id |  body
+----+--------
+  7 | (null)
+(1 row)
+```
+pgoutput_row_filter() copies unchanged out-of-line values over from
+the old tuple, but unless the replica identity is FULL the old tuple
+carries only the replica identity columns. Any other column is still
+an external on-disk pointer, so logicalrep_write_tuple() sends it as
+LOGICALREP_COLUMN_UNCHANGED, which an INSERT cannot express, and
+slot_store_data() stores a NULL. Where the column is NOT NULL, the
+apply worker fails with a constraint violation and replication stops.
+
+We cannot simply fill the value in. As Petr put it when
+LOGICALREP_COLUMN_UNCHANGED was being discussed [1], such values "are
+not written to WAL nor accessible via historic snapshot", so the
+output plugin never sees them.
+
+I see three ways to deal with this.
+
+Option A: detect the missing value in pgoutput_row_filter() and raise
+an error naming the table and the column, trading silent data loss for
+a loud failure. The catch is that the error is not recoverable. Once
+the change is in WAL, neither ALTER TABLE ... REPLICA IDENTITY FULL
+nor dropping the row filter helps, because decoding uses the historic
+catalog snapshot from the time of the change. The only way forward is
+pg_replication_slot_advance() or recreating the subscription.
+
+Option B: when a table belongs to a publication with a row filter,
+make heap_update() log the whole old tuple, as it already does for
+REPLICA IDENTITY FULL. The existing copy loop then finds the value,
+the INSERT is complete, and no error is needed. This is the real fix,
+but every UPDATE of such a table writes the unchanged out-of-line
+value to WAL even when no transformation happens, which can be a large
+regression. It also needs a new field in PublicationDesc, so I do not
+think it can be back-patched.
+
+Option C: document the restriction and leave the behavior alone. This
+is the only option that changes nothing on the back branches, but the
+value keeps disappearing without any warning.
+
+I lean towards A because losing data silently seems worse than
+stopping, but the unrecoverable error bothers me. Which approach do
+you prefer, and should the fix be back-patched?
+
+[1] https://www.postgresql.org/message-id/1f3a3b7d-3ea2-630c-1b99-368df3fdecdf%402ndquadrant.com
+
+--
+Shinya Kato
+NTT OSS Center
+<!-- horizontal-rule -->
+
+From: "Hayato Kuroda (Fujitsu)" <kuroda(dot)hayato(at)fujitsu(dot)com>
+Subject: RE: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-12 08:04:36
+Message-ID: <OS9PR01MB12149466F40EBC47BEF7AF553F5DC2@OS9PR01MB12149.jpnprd01.prod.outlook.com>
+
+Dear Kato-san,
+
+> I found a bug in the row filter's UPDATE to INSERT transformation. An
+> unchanged column that is stored out-of-line silently becomes NULL on
+> the subscriber, unless it is part of the replica identity.
+
+I could also reproduce the failure with your reproducer.
+
+> ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL;
+> CREATE PUBLICATION p FOR TABLE t WHERE (id = 7);
+> INSERT INTO t VALUES (3, repeat('a', 5000));
+
+Note that I could reproduce without setting the storage parameter to EXTERNAL.
+E.g., we can put string which has lower compression rate, like below.
+
+```
+CREATE EXTENSION pgcrypto;
+INSERT INTO t SELECT 3, string_agg(encode(gen_random_bytes(1000), 'hex'), '') FROM generate_series(1, 5);
+```
+
+> We cannot simply fill the value in. As Petr put it when
+> LOGICALREP_COLUMN_UNCHANGED was being discussed [1], such values "are
+> not written to WAL nor accessible via historic snapshot", so the
+> output plugin never sees them.
+
+The historic snapshot seems to aim reading old version of catalogs, but toasted tables
+are not.
+
+> I see three ways to deal with this.
+
+Option B would have performance regressions not only for logical replication but
+also for normal workloads. We need to generate for narrower cases, e.g., check
+the filtering rule and generate WAL for unchanged toasted columns, if we want to
+choose this. I'm not sure it's possible or how engineering would be needed though.
+
+So, I prefer to 1) implement option A for all branches first, and 2) investigate
+option B separately. Regarding the C, it can be chosen if the option A needs lots
+of codes.
+
+> The only way forward is
+> pg_replication_slot_advance() or recreating the subscription.
+
+Can we also use ALTER SUBSCRIPTION SKIP?
+
+Best regards,
+Hayato Kuroda
+FUJITSU LIMITED
+<!-- horizontal-rule -->
+
+From: Nikhil Sontakke <nikhil(at)planetscale(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-12 11:02:34
+Message-ID: <CA+UBoq0bj_b1QXeqTGXqdD9Tw1mvCxaxcBs4makOO=uLaOJobg@mail.gmail.com>
+
+Hi Kato-san,
+
+> I see three ways to deal with this.
+>
+> Option A: detect the missing value in pgoutput_row_filter() and raise
+> an error naming the table and the column, trading silent data loss for
+> a loud failure. The catch is that the error is not recoverable. Once
+> the change is in WAL, neither ALTER TABLE ... REPLICA IDENTITY FULL
+> nor dropping the row filter helps, because decoding uses the historic
+> catalog snapshot from the time of the change. The only way forward is
+> pg_replication_slot_advance() or recreating the subscription.
+>
+>
+If the subscriber apply worker raises the error instead, replication stops
+on that
+one transaction and ALTER SUBSCRIPTION ... SKIP steps over exactly it.
+That has been available since 15, so it covers every affected branch.
+The user can also disable the subscription, repair the row by hand and
+re-enable it.  The failure is just as loud, but recovery is ordinary
+rather than drastic. Additionally, if the subscriber was using "NOT NULL"
+constraint on such a column, the issue will be handled similarly anyways.
+
+The apply worker has enough context for a useful message: it knows the
+remote relation and the column name, and can hint at REPLICA IDENTITY
+FULL.  It knows less about the cause than the publisher does, but the
+hint can cover that.
+
+One detail if this route is taken: the check should not go into
+slot_store_data() itself.  That function is also used for old tuples in
+apply_handle_update() and apply_handle_delete(), and in
+apply_handle_update_internal() and apply_handle_tuple_routing() it
+materialises an UPDATE's new tuple purely for conflict reporting
+(CT_UPDATE_MISSING and CT_UPDATE_ORIGIN_DIFFERS).  In that last case an
+unchanged out-of-line column is perfectly legitimate, so a check there
+would fire on ordinary updates whose target row happens to be missing
+locally.
+
+apply_handle_insert(), immediately after slot_store_data(), looks like
+the right place, and appears to be the only one needed: a partitioned
+target routes the already-stored slot through apply_handle_tuple_routing()
+with CMD_INSERT, so one check covers both cases.
+
+Option B: when a table belongs to a publication with a row filter,
+> make heap_update() log the whole old tuple, as it already does for
+> REPLICA IDENTITY FULL. The existing copy loop then finds the value,
+> the INSERT is complete, and no error is needed. This is the real fix,
+> but every UPDATE of such a table writes the unchanged out-of-line
+> value to WAL even when no transformation happens, which can be a large
+> regression. It also needs a new field in PublicationDesc, so I do not
+> think it can be back-patched.
+>
+>
+The concern with option B is that every UPDATE of a row-filtered table
+would write the unchanged out-of-line value even when no transformation
+happens.  I think that can be narrowed considerably: the extra logging
+can be done based on HeapTupleHasExternal(), which is a single infomask bit
+test requiring no deforming.  ExtractReplicaIdentity() already uses
+exactly that gate for REPLICA IDENTITY FULL.
+
+The cost then falls on every UPDATE of a row-filtered table whose row
+currently holds out-of-line values, rather than on every UPDATE of such
+a table.  Where the wide column is usually NULL or stays inline this is
+close to free, and where every row is toasted the cost is real -- but
+that is precisely the case where the current behaviour loses data.
+
+What makes B attractive is that it needs no change to the output plugin,
+the protocol or the subscriber.  Once the old tuple carries the
+flattened values, the copy loop already in pgoutput_row_filter() finds
+them and the INSERT goes out complete.  It is the same mechanism that
+makes REPLICA IDENTITY FULL work today.
+
+I agree it cannot be back-patched, for the reasons given: it needs to
+know at heap_update() time that the table is published with a row
+filter, and it would introduce a WAL volume regression in a minor
+release.
+
+> Option C: document the restriction and leave the behavior alone. This
+> is the only option that changes nothing on the back branches, but the
+> value keeps disappearing without any warning.
+
+I lean towards A because losing data silently seems worse than
+> stopping, but the unrecoverable error bothers me. Which approach do
+> you prefer, and should the fix be back-patched?
+>
+>
+
+Rather than choosing among the three, would this combination work?
+
+  - back branches (15 and up): the subscriber-side error described
+    above, together with a documentation note in the UPDATE
+    transformation section stating that a column which is stored
+    out-of-line, unchanged, and outside the replica identity cannot be
+    carried through the transformation, and that REPLICA IDENTITY FULL
+    avoids it.
+
+  - master: option B, so the INSERT is complete and no error is needed.
+
+Option C then becomes the documentation half of the first item rather
+than a standalone choice.
+
+One thing worth being explicit about: back-patching an error changes
+behaviour in a minor release. I still think it is the right trade, since the
+alternative is undetectable data loss, and where the column is NOT NULL
+replication already fails today—just with a constraint violation that points
+at the symptom rather than the cause.
+
+Thanks,
+---
+Nikhil Sontakke
+PlanetScale
+<!-- horizontal-rule -->
+
+From: Nikhil Sontakke <nikhil(at)planetscale(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-12 12:56:09
+Message-ID: <CA+UBoq14JpCzk0pQuc9Tb1YArmNG_-dL31zmrNhgLcn46iVNnQ@mail.gmail.com>
+
+>
+> Option B: when a table belongs to a publication with a row filter,
+>> make heap_update() log the whole old tuple, as it already does for
+>> REPLICA IDENTITY FULL. The existing copy loop then finds the value,
+>> the INSERT is complete, and no error is needed. This is the real fix,
+>> but every UPDATE of such a table writes the unchanged out-of-line
+>> value to WAL even when no transformation happens, which can be a large
+>> regression. It also needs a new field in PublicationDesc, so I do not
+>> think it can be back-patched.
+>>
+>>
+> The concern with option B is that every UPDATE of a row-filtered table
+> would write the unchanged out-of-line value even when no transformation
+> happens.  I think that can be narrowed considerably: the extra logging
+> can be done based on HeapTupleHasExternal(), which is a single infomask bit
+> test requiring no deforming.  ExtractReplicaIdentity() already uses
+> exactly that gate for REPLICA IDENTITY FULL.
+>
+> The cost then falls on every UPDATE of a row-filtered table whose row
+> currently holds out-of-line values, rather than on every UPDATE of such
+> a table.  Where the wide column is usually NULL or stays inline this is
+> close to free, and where every row is toasted the cost is real -- but
+> that is precisely the case where the current behaviour loses data.
+>
+> What makes B attractive is that it needs no change to the output plugin,
+> the protocol or the subscriber.  Once the old tuple carries the
+> flattened values, the copy loop already in pgoutput_row_filter() finds
+> them and the INSERT goes out complete.  It is the same mechanism that
+> makes REPLICA IDENTITY FULL work today.
+>
+>
+I took a close look at option B and it might not be so attractive (what
+ever is? :-))
+and might need invasive changes.
+
+> I agree it cannot be back-patched, for the reasons given: it needs to
+> know at heap_update() time that the table is published with a row
+> filter, and it would introduce a WAL volume regression in a minor
+> release.
+>
+>
+>> Option C: document the restriction and leave the behavior alone. This
+>> is the only option that changes nothing on the back branches, but the
+>> value keeps disappearing without any warning.
+>
+> I lean towards A because losing data silently seems worse than
+>> stopping, but the unrecoverable error bothers me. Which approach do
+>> you prefer, and should the fix be back-patched?
+>>
+>>
+>
+> Rather than choosing among the three, would this combination work?
+>
+>   - back branches (15 and up): the subscriber-side error described
+>     above, together with a documentation note in the UPDATE
+>     transformation section stating that a column which is stored
+>     out-of-line, unchanged, and outside the replica identity cannot be
+>     carried through the transformation, and that REPLICA IDENTITY FULL
+>     avoids it.
+>
+>
+But this backpatching reason still holds good as far as I can see!
+
+Regards,
+Nikhil
+
+>   - master: option B, so the INSERT is complete and no error is needed.
+>
+> Option C then becomes the documentation half of the first item rather
+> than a standalone choice.
+>
+> One thing worth being explicit about: back-patching an error changes
+> behaviour in a minor release. I still think it is the right trade, since
+> the
+> alternative is undetectable data loss, and where the column is NOT NULL
+> replication already fails today—just with a constraint violation that
+> points
+> at the symptom rather than the cause.
+>
+> Thanks,
+> ---
+> Nikhil Sontakke
+> PlanetScale
+>
+<!-- horizontal-rule -->
+
+From: Nikhil Sontakke <nikhil(at)planetscale(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-13 07:42:10
+Message-ID: <CA+UBoq0jv0BafwSFYDd680SxEwGYUTSjrPW0iQyZdqKFfRZokw@mail.gmail.com>
+
+Hi Zhijie,
+
+>
+> I feel catching such an unchanged toasted column issue during INSERT in the
+> apply worker could be better. The apply worker provides native context
+> about the
+> transaction and the action being replayed, making the error easier to
+> diagnose.
+> Erroring in the apply worker also gives users more flexibility to resolve
+> the
+> issue,
+
+This is what I was arriving at myself as well.  FWIW, here is a patch
+that does precisely that along with test case changes.
+
+I think this should go in now, so that a change which cannot be applied
+completely stops being silently turned into a NULL on the subscriber.
+For the same reason I think it should be back-patched to 15, which is
+where row filters were added and so is the first affected branch.
+
+Any option along the lines of the option B that Shinya-san outlined
+changes what the publisher writes to WAL, so for master it will need a
+commitfest cycle regardless.  I would rather not have the silent data
+loss wait for that.
+
+Thanks,
+Nikhil
+---
+Nikhil Sontakke
+PlanetScale
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-13 11:38:47
+Message-ID: <CAA4eK1JqUQQOKHaC8+gsFZq-W_yb6rhG__ruHozFTx9AApvgAQ@mail.gmail.com>
+
+On Thu, Aug 13, 2026 at 11:12 AM Zhijie Hou (Fujitsu)
+<houzj(dot)fnst(at)fujitsu(dot)com> wrote:
+>
+> I feel catching such an unchanged toasted column issue during INSERT in the
+> apply worker could be better. The apply worker provides native context about the
+> transaction and the action being replayed, making the error easier to diagnose.
+> Erroring in the apply worker also gives users more flexibility to resolve the
+> issue, for example, they could define a temporary trigger on the target table to
+> skip the conflict or fill in the toasted value manually (after querying it from
+> the publisher), or skip the whole transaction using ALTER SUB SKIP, or disable
+> the subscription for now and analyze the issue and resolve later.
+>
+
+Sounds like a reasonable approach to fix the problem.
+
+> I also thought of reporting ERROR during DML, like putting this in
+> CheckCmdReplicaIdentity, but we can't tell at that point whether the tuple
+> being updated has a toasted column. And we also could not simply error out in
+> CheckCmdReplicaIdentity for any column that could be toasted, because lots of
+> columns types (text, varchar ...) is default with EXTENDED storage that can
+> potentially be toasted, so that would be too broad.
+>
+> The only feasible place for DML error is at a lower level, like heap_update,
+> where we can error out if an unchanged toasted column (that is not part of the
+> replica identity) is being updated on a table published with a row filter.
+> However, this might overkill in cases where the row filter would not convert the
+> update to an INSERT, and I'm not sure we want to evaluate the row filter
+> expression during DML to do more detailed check. So I think it's not a great
+> idea to do it in DML.
+>
+> Beyond this specific row filter issue, I'm thinking about a more general
+> problem: when an unchanged toasted column is not logged in the new tuple, the
+> subscriber cannot perform proper conflict resolution. For example, if an update
+> hits an update_exists conflict and the user wants to keep the remote change
+> (converting the UPDATE to an INSERT), without the unchanged toasted value, the
+> resolution lacks the data needed for the INSERT. I think we may need to support
+> logging additional columns beyond the replica identity in the future to address
+> this.
+>
+> BTW, other CDC solutions also suffer from the lack of unchanged toasted
+> columns - I've seen several blogs mention this as a limitation [1][2].
+>
+> So, I think after applying the fix to report an ERROR, it would be worth
+> implementing an additional WAL logging feature on top of it, allowing users to specify
+> which columns should be logged in WAL for logical decoding and replication. I
+> can see several use cases for this: 1) Allowing users to add non-RI columns to
+> publication row filter expressions. 2) Helping with conflict resolution. 3)
+> Giving subscriber replication workers more column data for analysis, such as
+> detecting whether two transactions modify the same subscriber-only unique index
+> and enabling parallel apply if not. 4) Making it easier for other CDC solutions
+> to handle missing values.
+>
+
+The only way to support these currently is to use REPLICA IDENTITY
+FULL which could be costly. One idea is to have INCLUDE-like syntax
+similar to what we have for CREATE INDEX to include columns for WAL
+logging unchanged toast columns. However, we can do that as a
+HEAD-only improvement in a separate thread.
+
+--
+With Regards,
+Amit Kapila.
+<!-- horizontal-rule -->
+
+From: Matthias van de Meent <boekewurm+postgres(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-13 13:50:34
+Message-ID: <CAEze2WjKEQqXaD-wtJK=1M-ok3Ud7AdK9Z0hfsChyY9twoatKg@mail.gmail.com>
+
+On Wed, 12 Aug 2026 at 05:23, Shinya Kato <shinya11(dot)kato(at)gmail(dot)com> wrote:
+>
+> I see three ways to deal with this.
+>
+> Option A: detect the missing value in pgoutput_row_filter() and raise
+> an error naming the table and the column, trading silent data loss for
+> a loud failure. [...]
+>
+> Option B: when a table belongs to a publication with a row filter,
+> make heap_update() log the whole old tuple, as it already does for
+> REPLICA IDENTITY FULL. [...]
+>
+> Option C: document the restriction and leave the behavior alone. [...]
+
+Or, an option D: Forbid the creation (and use) of filtered publication
+table definitions for tables which contain a non-identity
+varlena-typed column (i.e. the type's typlen is -1).
+
+Publishing varlena identity columns is safe, and users can just avoid
+including varlena columns when they add a filter; we should not allow
+users to create publications of which we know ahead of time that the
+data stream is likely to break on our side.
+
+I think this option D can be backported, but would require some
+pg_upgrade checks.
+
+Kind regards,
+
+Matthias van de Meent
+Databricks (https://www.databricks.com)
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-14 11:50:08
+Message-ID: <CAA4eK1JjZefzC-qtf6dOeMbfbnHPx8YXv-9Q0DobT_UH5fsJPg@mail.gmail.com>
+
+On Thu, Aug 13, 2026 at 7:20 PM Matthias van de Meent
+<boekewurm+postgres(at)gmail(dot)com> wrote:
+>
+> On Wed, 12 Aug 2026 at 05:23, Shinya Kato <shinya11(dot)kato(at)gmail(dot)com> wrote:
+> >
+> > I see three ways to deal with this.
+> >
+> > Option A: detect the missing value in pgoutput_row_filter() and raise
+> > an error naming the table and the column, trading silent data loss for
+> > a loud failure. [...]
+> >
+> > Option B: when a table belongs to a publication with a row filter,
+> > make heap_update() log the whole old tuple, as it already does for
+> > REPLICA IDENTITY FULL. [...]
+> >
+> > Option C: document the restriction and leave the behavior alone. [...]
+>
+> Or, an option D: Forbid the creation (and use) of filtered publication
+> table definitions for tables which contain a non-identity
+> varlena-typed column (i.e. the type's typlen is -1).
+>
+
+I think even if we want to block operations that can create such a
+situation, we should reject only the specific updates that lead to the
+problem, not every update on a table that merely has the potential for
+it. We already do something similar: UPDATE/DELETE is rejected when
+there's no replica identity and the table's publications publish those
+operations. I'd like to apply the same principle here.
+
+With that in mind, I could think of following two options:
+
+Option 1
+Check at DML time, inside heap_update(): Detect the problem per-row,
+at the point where old/new tuple data is actually available when
+following conditions are met: the relation is published and has
+UPDATEs enabled, (b) some publication defines a row filter on it, (c)
+the replica identity key changed value in this UPDATE, (d) the old
+tuple has some externally-stored (TOASTed) attribute
+(HeapTupleHasExternal()), and (e) some specific non-replica-identity
+column's value is unchanged and still stored out-of-line.
+
+Only an UPDATE that actually satisfies all five conditions is
+rejected, with an error naming the offending column. All other UPDATEs
+on the same table proceed normally, including ones that don't touch
+the key, or ones where the TOASTed column did change.
+
+Conditions (a), (b), (c) reuse state heap_update() already computed
+for other purposes, so they add no real cost. Condition (d) gates
+condition (e), so the per-attribute scan only runs when the old tuple
+actually has a toasted value, which shouldn't be a hot code path as
+such an update has other toast related overhead as well.
+
+Option 2:
+Check at statement time, inside CheckCmdReplicaIdentity(): Reject
+upfront, before any row is touched, whenever: (a) the relation is
+published and has UPDATEs enabled, (b) some publication defines a row
+filter on it, (c) the relation has some toastable column outside the
+replica identity, and (d) the relation has a TOAST table
+(reltoastrelid is valid).
+
+This is cheaper to check (no per-row work, no tuple deform) and fails
+fast, but it's necessarily broader: toastability and the presence of a
+toast table are static, table-wide properties, not row properties. A
+table matching all four conditions would have every UPDATE rejected,
+including ones that never touch the key column and ones where the
+TOASTed column's current value happens to be short enough to be stored
+inline.
+
+I lean towards Option 1 (at least for master branch) for the reason
+above. Thoughts?
+
+--
+With Regards,
+Amit Kapila.
+<!-- horizontal-rule -->
+
+From: Shinya Kato <shinya11(dot)kato(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-15 08:32:15
+Message-ID: <CAOzEurQ41MNd39No=y-JNkz1viNS7SziQ09M_ag7ajZ-KOjw5A@mail.gmail.com>
+
+Thank you all for the discussion. We now have options A to E and
+Amit's Option 1 and 2, so let me sort the proposals by where each one
+intervenes.
+
+- Publication DDL time: forbid creating the publication (Matthias's
+D), or warn (Greg's E).
+
+- UPDATE time on the publisher: reject the UPDATE, per row in
+heap_update() (Amit's Option 1, Hou's 0001), or per statement in
+CheckCmdReplicaIdentity() (Amit's Option 2, Hou's 0002).
+
+- Decode time on the publisher: error in pgoutput_row_filter() (my A).
+
+- Apply time on the subscriber: error in apply_handle_insert() (Nikhil's patch).
+
+- Make it work instead of erroring: WAL-log the missing values, either
+always (my B) or for user-chosen columns (the INCLUDE-like idea
+upthread).
+
+- Document only (my C).
+
+The earlier a check runs, the more it prevents and the less it knows.
+The DDL and UPDATE time checks fire before anything is written to WAL,
+but they have to be conservative. Even Option 1 rejects an UPDATE
+whose old and new rows both match the filter, which replicates fine as
+a plain UPDATE today. The decode and apply time checks are precise,
+they fire exactly when a value is dropped, but by then the value is
+gone. Between those two, the apply time error is recoverable with
+ALTER SUBSCRIPTION SKIP while the decode time error leaves the slot
+stuck, so Nikhil's check supersedes my A.
+
+Given that, the combination I would aim for is:
+
+- All branches (15+): Nikhil's apply time error plus a documentation
+note. This is not redundant on master even after an UPDATE time check
+lands there, because a master subscriber can replicate from an older
+publisher that has no such check.
+
+- master: additionally reject at UPDATE time. I agree with Amit's lean
+towards Option 1. Option 2 rejects every UPDATE on a row-filtered
+table that merely has a toastable column outside the replica identity,
+which is close to D in impact.
+
+- Future: the INCLUDE-like logging in a separate thread, which would
+turn the remaining errors into working replication.
+
+I will review Nikhil's patch and Hou's patches later.
+
+Thoughts?
+
+--
+Shinya Kato
+NTT OSS Center
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-17 06:42:48
+Message-ID: <CAA4eK1+0y==zsW9snSwZEK-vPp+wdqG35a=99XY19AL88jD2dQ@mail.gmail.com>
+
+On Fri, Aug 14, 2026 at 10:09 PM Zhijie Hou (Fujitsu)
+<houzj(dot)fnst(at)fujitsu(dot)com> wrote:
+>
+> 0001: heap_update check
+>
+
+Few comments on 0001:
+===================
+1.
+[... 1 diff lines omitted ...]
+ItemPointerData *otid, HeapTuple newtup,
+   id_attrs, &oldtup,
+   newtup, &id_has_external);
+
++ id_changed = bms_overlap(modified_attrs, id_attrs);
++
++ /*
++ * If the update could be transformed into an insert by a publication row
++ * filter during decoding, reject it when it would lose an unchanged
++ * out-of-line value of a column that is not part of the replica identity.
++ */
++ if (check_unchanged_external && id_changed)
+
+Why did you place the above check in heap_update before label l2? If
+the check ran before l2: (e.g. right where
+modified_attrs/id_key_changed are first computed), a raised
+ereport(ERROR) there could fire for an update attempt that was never
+actually going to happen, the row might get updated by someone else in
+the interim, EvalPlanQual retries with a different row version, and
+our error would have been wrong or at least premature. Placing the
+check after the TM_Ok confirmation and after the VM-pin retry (i.e.
+after every goto l2 site) guarantees no more retries follow, so
+raising the error here means the update really was about to proceed
+against this exact tuple.
+
+2. Can we check the required value from relation's pubdesc before
+calling RelationBuildPublicationDesc()?
+
+> I haven't added doc yet, but I can add it once we reach consensus.
+>
+
+Feel free to add where required.
+
+--
+With Regards,
+Amit Kapila.
+<!-- horizontal-rule -->
+
+From: Shinya Kato <shinya11(dot)kato(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-18 05:10:18
+Message-ID: <CAOzEurTjhUxx04NHvDbW+OwzMa+BfWUPO+CBUjJ_uzTOXSa33w@mail.gmail.com>
+
+On Mon, Aug 17, 2026 at 2:52 PM Amit Kapila <amit(dot)kapila16(at)gmail(dot)com> wrote:
+
+> Is there a reason for your preference for an apply-time patch for back
+> branches
+
+Neither of the two you list. What I had in mind is that the
+UPDATE-time check, by design, also rejects updates whose old and new
+rows both match the filter, and those replicate correctly today.
+Making them fail in a minor release seemed hard to justify, so I did
+not think that check was a good candidate for back-patching.
+
+But leaving the back branches as they are is worse, because the value
+disappears with nothing on either side to indicate it. Some fix has to
+go in, and that is why I suggested the apply-time check there, since
+it fires only when a value is actually about to be dropped.
+
+--
+Shinya Kato
+NTT OSS Center
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-20 05:54:54
+Message-ID: <CAA4eK1LrrgE5AbHcRPSSK49D-K2jAbc930KzveQH=b_1Ls0Fgw@mail.gmail.com>
+
+On Thu, Aug 20, 2026 at 4:54 AM Masahiko Sawada <sawada(dot)mshk(at)gmail(dot)com> wrote:
+>
+> On Fri, Aug 14, 2026 at 4:50 AM Amit Kapila <amit(dot)kapila16(at)gmail(dot)com> wrote:
+> >
+> > I think even if we want to block operations that can create such a
+> > situation, we should reject only the specific updates that lead to the
+> > problem, not every update on a table that merely has the potential for
+> > it. We already do something similar: UPDATE/DELETE is rejected when
+> > there's no replica identity and the table's publications publish those
+> > operations. I'd like to apply the same principle here.
+> >
+> > With that in mind, I could think of following two options:
+> >
+> > Option 1
+> > Check at DML time, inside heap_update(): Detect the problem per-row,
+> > at the point where old/new tuple data is actually available when
+> > following conditions are met: the relation is published and has
+> > UPDATEs enabled, (b) some publication defines a row filter on it, (c)
+> > the replica identity key changed value in this UPDATE, (d) the old
+> > tuple has some externally-stored (TOASTed) attribute
+> > (HeapTupleHasExternal()), and (e) some specific non-replica-identity
+> > column's value is unchanged and still stored out-of-line.
+> >
+> > Only an UPDATE that actually satisfies all five conditions is
+> > rejected, with an error naming the offending column. All other UPDATEs
+> > on the same table proceed normally, including ones that don't touch
+> > the key, or ones where the TOASTed column did change.
+>
+> It looks like this bug can happen when all of the above five
+> conditions are met, which seems to be narrow in practice. If the
+> affected cases are that narrow, why don't we log the whole old tuple
+> image in exactly that case, instead of erroring out?
+>
+It can cost us high in some cases that can occur in the narrow window
+of above conditions. I could think of two major points to consider:
+(a) Changed toasted columns don't need their old value logged at all —
+once a column is toasted in this transaction, its new value is already
+fully resolvable from the new tuple, so flattening the old tuple just
+pays a detoast fetch and extra WAL for a value nothing downstream
+reads; (b) The trigger condition (rf_exists_for_update &&
+id_key_changed && HeapTupleHasExternal(oldtup)) can't tell whether the
+filter's match result actually differs between old and new row (we
+need additional WAL only when row_filter matches new row but not old),
+since that needs evaluating the filter itself, already rejected as too
+invasive inside heap_update().
+
+So, combining both cases, I am worried it could be additional CPU and
+WAL cost when the same is not required though only in narrow cases.
+But I see there is an argument that all of this work is done when
+toasting for both old and new tuples is there which is not a very hot
+code path but still I am not sure this additional cost is worth it.
+
+> While it does
+> write more WAL, but only in that narrow case, It would be better than
+> requiring users to change RI setting or publication settings. Also, I
+> guess it can be back-patched as it neither adds a new WAL record type
+> nor changes the existing WAL format. Ideally, it would be sufficient
+> to write RI + unchanged out-of-line column data. But that needs new
+> logic to select the attribute, so I would leave it for the master.
+>
+
+Right, we can have this solution for master but thought first we can
+have a somewhat less risky fix for backbranches (including master).
+Then as a separate task try to improve the situation in master by
+considering various options like the one you suggested, or have
+something like INCLUDE kind of syntax for RI, or yet another one is to
+consider evaluating row_filter for such narrow cases.
+
+--
+With Regards,
+Amit Kapila.
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-20 09:30:56
+Message-ID: <CAA4eK1LMLnZsZLEoHFDQODqUzECj-UUm74nMt0tKDZCJ0pWy3g@mail.gmail.com>
+
+On Thu, Aug 20, 2026 at 1:02 PM Masahiko Sawada <sawada(dot)mshk(at)gmail(dot)com> wrote:
+>
+> On Wed, Aug 19, 2026 at 10:55 PM Amit Kapila <amit(dot)kapila16(at)gmail(dot)com> wrote:
+> >
+> > On Thu, Aug 20, 2026 at 4:54 AM Masahiko Sawada <sawada(dot)mshk(at)gmail(dot)com> wrote:
+> > >
+> > It can cost us high in some cases that can occur in the narrow window
+> > of above conditions. I could think of two major points to consider:
+> > (a) Changed toasted columns don't need their old value logged at all —
+> > once a column is toasted in this transaction, its new value is already
+> > fully resolvable from the new tuple, so flattening the old tuple just
+> > pays a detoast fetch and extra WAL for a value nothing downstream
+> > reads; (b) The trigger condition (rf_exists_for_update &&
+> > id_key_changed && HeapTupleHasExternal(oldtup)) can't tell whether the
+> > filter's match result actually differs between old and new row (we
+> > need additional WAL only when row_filter matches new row but not old),
+> > since that needs evaluating the filter itself, already rejected as too
+> > invasive inside heap_update().
+>
+> I think we can somehow check (a) during heap_update(). But I agree
+> that we should not check (b) during heap_update().
+>
+
+Fair enough. I think we can try to come up with a patch and see if it
+is good for both HEAD and back-branches. BTW, one thing to note in at
+least the current posted patch, there is an ABI break with new member
+rf_exists_for_update in PublicationDesc. I feel as it can be added at
+the end of structure, the chances of breaking any existing extension
+are very less. Also, the new parameter in
+pub_rf_contains_invalid_column could be harmless as the function
+shouldn't be used but we can overcome that by having a separate
+function like pub_has_row_filter() as shown in Hou-San's patch for
+PG18 version.
+
+> >
+> > So, combining both cases, I am worried it could be additional CPU and
+> > WAL cost when the same is not required though only in narrow cases.
+> > But I see there is an argument that all of this work is done when
+> > toasting for both old and new tuples is there which is not a very hot
+> > code path but still I am not sure this additional cost is worth it.
+> >
+> > > While it does
+> > > write more WAL, but only in that narrow case, It would be better than
+> > > requiring users to change RI setting or publication settings. Also, I
+> > > guess it can be back-patched as it neither adds a new WAL record type
+> > > nor changes the existing WAL format. Ideally, it would be sufficient
+> > > to write RI + unchanged out-of-line column data. But that needs new
+> > > logic to select the attribute, so I would leave it for the master.
+> > >
+> >
+> > Right, we can have this solution for master but thought first we can
+> > have a somewhat less risky fix for backbranches (including master).
+> > Then as a separate task try to improve the situation in master by
+> > considering various options like the one you suggested, or have
+> > something like INCLUDE kind of syntax for RI, or yet another one is to
+> > consider evaluating row_filter for such narrow cases.
+>
+> While the proposed fix is less risky, I'd like to be clear about what
+> a user can actually do when it fires. The patch suggests "To enable
+> updating the table, set REPLICA IDENTITY FULL or remove the row filter
+> from the publication.". As far as I can see, possible actions are:
+>
+> 1. Set RI FULL.
+> 2. Remove the row filter from the publication.
+> 3. Rewrite the offending statements to also modify the out-of-line column.
+> 4. Change the application so that it never issues such updates.
+>
+> (1) doesn't actually work if the publication has a column list.
+> pub_contains_invalid_column() rejects that combination (RI FULL +
+> column list). So every UPDATE on the table fails. Even if users remove
+> the column list from the publication, RI FULL logs the whole old tuple
+> on every UPDATE, which is more WAL and more CPU than what I proposed.
+>
+> (2) could require some system architecture changes. Dropping the
+> filter sends the subscriber rows it was deliberately not supposed to
+> receive, and adds the network traffic and apply cost for all of them.
+>
+> (3) works: e.g., "UPDATE t SET id = 7, body = body || ''" passes the
+> check. But it writes a fresh copy of the value into the toast table,
+> so it costs at least as much WAL as logging the old value would have,
+> and leaves the previous toast rows behind for vacuum.
+>
+> (4) I don't think this is reachable in practice.
+>
+> Am I missing an option? If there is a workaround that keeps both the
+> row filter and the column list, and does not cost more than the WAL we
+> are trying to avoid, it would be great. Otherwise, I'm concerned that
+> prohibiting these updates leaves users without a practical answer.
+>
+
+If we have to give an ERROR during heap_update then we won't have an
+alternative but if we follow what Nikhil has proposed there is another
+alternative to use Alter Subscription ... Skip on subscriber-side but
+not sure if it is a good idea.
+
+--
+With Regards,
+Amit Kapila.
+<!-- horizontal-rule -->
+
+From: "Hayato Kuroda (Fujitsu)" <kuroda(dot)hayato(at)fujitsu(dot)com>
+Subject: RE: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-25 10:15:40
+Message-ID: <OSOPR01MB12153C1336B130E7CB49F0962F5AF2@OSOPR01MB12153.jpnprd01.prod.outlook.com>
+
+Dear Hou,
+
+> Here is the patch (on HEAD) for the suggested approach. I extended
+> extractReplicaIdentity
+> to also extract unchanged toasted columns, as it fits best there, we only need
+> to log unchanged toast columns when the replica identity changes.
+
+Thanks for posting the patch.
+I cannot find any the conceptual issues. I considered the alternative that new
+tuple can have un-changed toasted values, but it seems not good for the crash
+recovery: the code uses the tuple in the WAL as-is, so we should have the pointer
+to the toast table. Few small comments:
+
+```
++#include "catalog/pg_publication.h"
+```
+
+I could compile the code without the inclusion, maybe because we use
+RelationHasPubRowFilterForUpdate() to obtain the rf_exists_for_update.
+
+```
++        * to protect unchanged, non-replica-identity, TOASTed column values that
+```
+
+Not sure the term "protect" correct. How about "preserve"? Because we try to keep
+the toast value on the memory in heap_update().
+
+Best regards,
+Hayato Kuroda
+FUJITSU LIMITED
+<!-- horizontal-rule -->
+
+From: Shinya Kato <shinya11(dot)kato(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-08-28 07:15:40
+Message-ID: <CAOzEurTYcP-R2o6wzjm4WLBGuJisb_heAO9e4iEtiNsj=wFagg@mail.gmail.com>
+
+On Thu, Aug 27, 2026 at 11:23 AM Zhijie Hou (Fujitsu)
+<houzj(dot)fnst(at)fujitsu(dot)com> wrote:
+> Thanks for the comments. They look good to me and I have addressed them
+> in V4 patch.
+
+Thanks for working on this! I reviewed v4 and have two comments for now.
+
+1. The extra logging does not actually depend on the key changing.
+
+```
++ old_key_tuple = BuildOldKeyTuple(relation, &oldtup, newtup,
++ bms_overlap(modified_attrs, id_attrs) ||
++ id_has_external,
++ log_unchanged_external &&
++ HeapTupleHasExternal(&oldtup) &&
++ HeapTupleHasExternal(newtup),
++ &old_key_copied);
+```
+
+The new columns are only kept when BuildOldKeyTuple() gets past its
+`if (!key_required) return NULL`, and the key_required passed above is
+`bms_overlap(modified_attrs, id_attrs) || id_has_external`, so
+id_has_external alone gets it there. HeapDetermineColumnsInfo() sets
+id_has_external when a replica identity column of the old tuple is
+stored externally, with no key change at all. So on a table whose
+replica identity covers a toasted column and which has another toasted
+column outside it, an UPDATE that touches neither cannot be
+transformed, yet still detoasts and flattens that column into the WAL
+record.
+
+2. The test never checks that val is actually stored out-of-line. If
+that ever changed, the test would keep passing without exercising the
+fix, since an inline value replicates fine anyway. Asserting
+pg_column_toast_chunk_id(val) IS NOT NULL on the publisher before the
+UPDATE would pin that down.
+
+--
+Shinya Kato
+NTT OSS Center
+<!-- horizontal-rule -->
+
+From: vignesh C <vignesh21(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-09-01 06:06:04
+Message-ID: <CALDaNm1841L9w9By0OBHBZsqV=io63XG3nOdNKrRtQ818BwkGg@mail.gmail.com>
+
+On Mon, 31 Aug 2026 at 08:45, Zhijie Hou (Fujitsu)
+<houzj(dot)fnst(at)fujitsu(dot)com> wrote:
+>
+> Here is the updated patch which addressed all comments including Kuroda-San's[1].
+
+Thanks for the updated patch.
+I found one case where the update fails with the following test:
+CREATE TABLE t (id int PRIMARY KEY, a text, b text, c text);
+ALTER TABLE t ALTER COLUMN a SET STORAGE EXTERNAL;
+ALTER TABLE t ALTER COLUMN b SET STORAGE EXTERNAL;
+ALTER TABLE t ALTER COLUMN c SET STORAGE EXTERNAL;
+
+-- Create a row with more than 400MB of TOASTed data
+INSERT INTO t VALUES (1, repeat('a', 400 * 1024 * 1024));
+
+-- Add another 400 MB value to the row.
+UPDATE t SET b = repeat('b', 400 * 1024 * 1024) WHERE id = 1;
+
+-- Add another 400 MB value, bringing the total row data to ~1.2 GB.
+UPDATE t SET c = repeat('c', 400 * 1024 * 1024) WHERE id = 1;
+
+CREATE PUBLICATION p FOR TABLE t WHERE (id < 0);
+
+UPDATE t SET id = 2 WHERE id = 1;
+ERROR:  invalid memory alloc request size 1258291264
+
+DROP PUBLICATION p;
+-- Without the publication, the same update succeeds.
+UPDATE t SET id = 2 WHERE id = 1;  -- succeeds
+
+The failure appears to be caused by BuildOldKeyTuple. It inlines all
+three TOASTed column values (a, b, and c) into a single tuple and then
+passes the resulting tuple to heap_form_tuple(). Since each column is
+approximately 400 MB, the resulting tuple requires roughly 1.2 GB of
+memory. In this case, palloc0() attempts to allocate 1,258,291,264
+bytes, which exceeds PostgreSQL's MaxAllocSize of 1,073,741,823 bytes,
+resulting in the error.
+
+Interestingly, the update succeeds after dropping the publication, so
+this appears to be specific to the code path triggered by the
+publication's row filter.
+
+Regards,
+Vignesh
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-09-01 11:55:29
+Message-ID: <CAA4eK1+Tx4D+kN15AH2=vHVGNtdtU+P7oFuvk4TXEvwRGA0xbw@mail.gmail.com>
+
+On Tue, Sep 1, 2026 at 12:27 PM vignesh C <vignesh21(at)gmail(dot)com> wrote:
+>
+> I analyzed the issue further and found that the same allocation
+> failure already exists through other code paths, independent of the
+> patch.
+>
+> For both examples, I used the following setup:
+> CREATE TABLE tab_huge (id int PRIMARY KEY, a text, b text, c text);
+> ALTER TABLE tab_huge ALTER COLUMN a SET STORAGE EXTERNAL;
+> ALTER TABLE tab_huge ALTER COLUMN b SET STORAGE EXTERNAL;
+> ALTER TABLE tab_huge ALTER COLUMN c SET STORAGE EXTERNAL;
+> INSERT INTO tab_huge VALUES (1, repeat('a', 400 * 1024 * 1024));
+> -- Add another 400 MB value to the row.
+> UPDATE tab_huge SET b = repeat('b', 400 * 1024 * 1024) WHERE id = 1;
+> -- Add another 400 MB value, bringing the total row data to ~1.2 GB.
+> UPDATE tab_huge SET c = repeat('c', 400 * 1024 * 1024) WHERE id = 1;
+>
+> Example 1: REPLICA IDENTITY FULL
+> ALTER TABLE tab_huge REPLICA IDENTITY FULL;
+> UPDATE tab_huge SET id = 2 WHERE id = 1;
+> ERROR:  invalid memory alloc request size 1258291264
+>
+> Example 2: Inserting a row with more than 1 GB of data
+> INSERT INTO tab_huge  VALUES (2, repeat('a', 400 * 1024 * 1024),
+> repeat('a', 400 * 1024 * 1024), repeat('a', 400 * 1024 * 1024));
+> ERROR:  invalid memory alloc request size 1258291264
+>
+> This suggests that the allocation failure is not necessarily
+> introduced by the patch. The same limitation can already be triggered
+> by existing code paths when PostgreSQL needs to form or flatten a
+> tuple containing more than 1 GB of data. Given this, the failure in
+> the earlier test may be an existing limitation rather than a failure
+> caused by the patch.
+>
+
+Agreed that the allocation of more than 1GB for a single row is our
+limitation besides the bug-fix patch we are discussing as can be seen
+by both INSERT/UPDATE cases. Though UPDATE case is slightly different
+as there we are generating such a large tuple (by fetching the entire
+toast tuple data to WAL log as old_tuple) for the REPLICA IDENTIFY
+FULL case, so one could expect it to work. So, if we want to leave
+this limitation for UPDATE/INSERT as it is and just document it (if
+not documented already) then it is okay to proceed with the current
+approach to fix the issue reported by adding another case to the
+limitation.
+
+Even if we get a pass while generating a tuple here, generating a WAL
+record would result in an ERROR for such a large tuple as there we
+have a limit of XLogRecordMaxSize which is less than 1GB. I can't
+think of an easy fix for this, the two possible ways could be:
+
+1. Chunk the value directly into WAL via a new, dedicated record type,
+whose redo is a no-op on the physical database; just bytes riding in
+WAL for logical decoding to consume. This avoids
+heap_insert()/index_insert() overhead entirely per chunk, so it's the
+more efficient option.
+2. Reuse the existing toast-chunk machinery: below a safety margin
+under XLogRecordMaxSize, behavior is unchanged. Above it, persist each
+out-of-line value by writing it out as ordinary toast chunk rows under
+a fresh toast id (streaming from the existing chunks, never
+materializing the whole value in memory), then deleting those rows
+again within the same transaction, so nothing is left live for VACUUM.
+The old tuple keeps only a small placeholder pointer, resolved at
+decode time the same way ReorderBufferToastReplace() already resolves
+changed values for the new tuple — generalized to also handle the old
+tuple.
+
+I went with (2) as the proof of concept as the (1) requires new WAL
+record type and new decoding/reorder buffer logic to reassemble this
+new WAL record_type. This POC patch has been written with the help of
+AI. If this approach is acceptable, we'd extend Hou-san's row-filter
+patch to reuse the same building blocks (the size-check and the
+WAL-only-chunk helper) for the row-filter case, so an oversized
+unchanged column there degrades the same way instead of risking the
+same failure.
+
+I don't think this is a good candidate for backpatching irrespective
+of whichever approach we choose ((1) or (2)) to fix this issue. For
+back-branches, and as a fallback if this direction isn't accepted, the
+alternatives raised earlier in the thread still apply:
+- ERROR at Update/Delete time for this narrow window as proposed by
+Hou-San earlier in this thread.
+- Error at apply time on the subscriber (Nikhil's patch) — recoverable
+via ALTER SUBSCRIPTION ... SKIP
+- Error in pgoutput at decode time
+- Just document the limitation
+
+We can develop something like above (1 or 2) as a separate HEAD-only patch.
+
+Thoughts?
+
+--
+With Regards,
+Amit Kapila.
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-09-02 04:03:39
+Message-ID: <CAA4eK1J1mBaAgnmycYT3-fk=8q2E6QOb__Df5yRtA-YLSN1pJA@mail.gmail.com>
+
+On Wed, Sep 2, 2026 at 6:05 AM Masahiko Sawada <sawada(dot)mshk(at)gmail(dot)com> wrote:
+>
+> On Tue, Sep 1, 2026 at 4:55 AM Amit Kapila <amit(dot)kapila16(at)gmail(dot)com> wrote:
+> >
+> > Agreed that the allocation of more than 1GB for a single row is our
+> > limitation besides the bug-fix patch we are discussing as can be seen
+> > by both INSERT/UPDATE cases. Though UPDATE case is slightly different
+> > as there we are generating such a large tuple (by fetching the entire
+> > toast tuple data to WAL log as old_tuple) for the REPLICA IDENTIFY
+> > FULL case, so one could expect it to work. So, if we want to leave
+> > this limitation for UPDATE/INSERT as it is and just document it (if
+> > not documented already) then it is okay to proceed with the current
+> > approach to fix the issue reported by adding another case to the
+> > limitation.
+>
+> +1
+>
+
+So, we can proceed with the current direction but with additional
+documentation on the limitations.
+
+> >
+> > Even if we get a pass while generating a tuple here, generating a WAL
+> > record would result in an ERROR for such a large tuple as there we
+> > have a limit of XLogRecordMaxSize which is less than 1GB. I can't
+> > think of an easy fix for this, the two possible ways could be:
+> >
+> > 1. Chunk the value directly into WAL via a new, dedicated record type,
+> > whose redo is a no-op on the physical database; just bytes riding in
+> > WAL for logical decoding to consume. This avoids
+> > heap_insert()/index_insert() overhead entirely per chunk, so it's the
+> > more efficient option.
+> > 2. Reuse the existing toast-chunk machinery: below a safety margin
+> > under XLogRecordMaxSize, behavior is unchanged. Above it, persist each
+> > out-of-line value by writing it out as ordinary toast chunk rows under
+> > a fresh toast id (streaming from the existing chunks, never
+> > materializing the whole value in memory), then deleting those rows
+> > again within the same transaction, so nothing is left live for VACUUM.
+> > The old tuple keeps only a small placeholder pointer, resolved at
+> > decode time the same way ReorderBufferToastReplace() already resolves
+> > changed values for the new tuple — generalized to also handle the old
+> > tuple.
+> >
+> > I went with (2) as the proof of concept as the (1) requires new WAL
+> > record type and new decoding/reorder buffer logic to reassemble this
+> > new WAL record_type. This POC patch has been written with the help of
+> > AI. If this approach is acceptable, we'd extend Hou-san's row-filter
+> > patch to reuse the same building blocks (the size-check and the
+> > WAL-only-chunk helper) for the row-filter case, so an oversized
+> > unchanged column there degrades the same way instead of risking the
+> > same failure.
+> >
+> > I don't think this is a good candidate for backpatching irrespective
+> > of whichever approach we choose ((1) or (2)) to fix this issue.
+>
+> Given that this is a HEAD-only patch it might be better to discuss in
+> a separate thread, but let me share my thoughts on these ideas.
+>
+
+Agreed, this is a change large enough that we need a separate thread
+to discuss and develop a patch for it.
+
+> I'm concerned about side effects by (2): IIUC it inserts toast chunks
+> and deletes immediately within the same transaction in order just to
+> convey these toast chunks into WAL stream. It would make the shared
+> buffer dirty, possibly consume disk I/O, and require vacuum to
+> physically remove them. Because the patch targets heap tuples larger
+> than 1GB, there would be a huge impact on the database. While (1)
+> introduces a new WAL record type, it sounds better to me. I've not
+> considered other potential ideas though.
+>
+
+Agreed, I would also prefer (1) among these unless there is any other
+better way to achieve this.
+
+> BTW the commit message of the patch says:
+>
+> REPLICA IDENTITY FULL unconditionally inlines every out-of-line column
+> value into the old tuple via toast_flatten_tuple() before WAL-logging
+> it.  When the combined size is large enough, this can fail outright
+> with "invalid memory alloc request size", or, in a narrower window,
+> succeed but produce a WAL record exceeding XLogRecordMaxSize.  That
+> failure is only discovered inside XLogInsert(), after heap_update()/
+> heap_delete() have already entered the critical section, turning what
+> should be an ordinary ERROR into a PANIC.
+>
+> In which case does heap_update() or heap_delete() on a RI FULL table
+> succeed but produce a WAL record exceeding XLogRecordMaxSize? I think
+> we should fix it in any case as it leads to a server crash.
+>
+
+As the MaxAllocSize is about 4MB larger than XLogRecordMaxSize, so the
+record_size has to fit in-between those two. The following test
+reproduces the problem for me:
+CREATE TABLE t (id int PRIMARY KEY, a text);
+ALTER TABLE t ALTER COLUMN a SET STORAGE EXTERNAL;
+ALTER TABLE t REPLICA IDENTITY FULL;
+INSERT INTO t VALUES (1, repeat('a', 1021*1024*1024));
+DELETE FROM t WHERE id = 1;
+
+The idea proposed to handle large sized toast data for the RI FULL
+case should address this problem as well. I don't think we should try
+to address this problem along with the row_filter related issue for
+which we agreed to proceed with Hou-San's latest patch version idea.
+
+--
+With Regards,
+Amit Kapila.
+<!-- horizontal-rule -->
+
+From: vignesh C <vignesh21(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-09-02 06:10:34
+Message-ID: <CALDaNm2_ViEtbt8c_iPg3wXg773PLX4em-fOEfhkgdUFkjF53A@mail.gmail.com>
+
+On Tue, 1 Sept 2026 at 19:13, vignesh C <vignesh21(at)gmail(dot)com> wrote:
+>
+> I found another issue with the UPDATE-to-INSERT transformation when an
+> unchanged column is stored out-of-line, where the row-filter
+> publication is added while the UPDATE is in progress.
+> The relcache check in heap_update() can become stale before the WAL
+> record is written. For example, ALTER PUBLICATION ... ADD TABLE can
+> commit while the UPDATE is parked, since its ShareUpdateExclusiveLock
+> does not conflict with the UPDATE's RowExclusiveLock. The UPDATE
+> therefore does not preserve the unchanged TOAST value, but pgoutput
+> later sees the row filter and transforms the UPDATE into an INSERT.
+
+Following up on the concurrent 'ALTER PUBLICATION' problem I reported
+yesterday: the race window itself is not specific to this patch. It
+also exists on HEAD through a different scenario of the same stale
+relcache state, and I think that issue can be fixed separately.
+
+The relevant invariant is that a publication row filter may only
+reference replica identity columns. This is not checked when the
+filter is created — 'ALTER PUBLICATION' accepts a filter on any column
+— but it is checked at DML time from the publication descriptor:
+...
+RelationBuildPublicationDesc(rel, &pubdesc);
+if (cmd == CMD_UPDATE && !pubdesc.rf_valid_for_update)
+    ereport(ERROR,
+            errmsg("cannot update table \"%s\"", ...),
+            errdetail("Column used in the publication WHERE expression "
+                      "is not part of the replica identity."));
+...
+
+Since 'ALTER PUBLICATION ... ADD TABLE' takes only
+'ShareUpdateExclusiveLock', a filter on a non-replica-identity column
+can be committed after 'CheckCmdReplicaIdentity()' has already allowed
+the UPDATE.
+
+I can reproduce this with the same injection point as before, without
+any TOAST data:
+CREATE TABLE t (id int PRIMARY KEY, val int);
+CREATE PUBLICATION pub_sync FOR TABLE t;
+CREATE PUBLICATION pub_filtered;
+-- Subscribe to both, then:
+INSERT INTO t VALUES (1, 1);
+ALTER PUBLICATION pub_sync DROP TABLE t;
+
+-- Session A:
+SELECT injection_points_set_local();
+SELECT injection_points_attach('heap_update-before-pin', 'wait');
+UPDATE t SET val = 2 WHERE id = 1;
+
+-- Session B, while Session A is waiting:
+ALTER PUBLICATION pub_filtered ADD TABLE t WHERE (val = 1);
+
+-- Wake Session A:
+SELECT injection_points_wakeup('heap_update-before-pin');
+
+I have attached 'row_filter_nonri_column_race.pl', which reproduces the issue.
+I feel the issue reported at [1] is independent of the patch under
+review and should be addressed separately, along with this issue, in a
+separate thread.
+
+[1] - https://www.postgresql.org/message-id/CALDaNm2MF18JPUz_rwMzbgeqy1PUwxVKwEU8E1cWPObq-yqxrg%40mail.gmail.com
+
+Regards,
+Vignesh
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Logical replication row filter loses unchanged toasted columns
+Date: 2026-09-02 10:31:58
+Message-ID: <CAA4eK1KQysGW-f_=-E_2WFvPVZL_X7E1DY6W_J679qHrtA9e6Q@mail.gmail.com>
+
+On Wed, Sep 2, 2026 at 11:40 AM vignesh C <vignesh21(at)gmail(dot)com> wrote:
+>
+> Following up on the concurrent 'ALTER PUBLICATION' problem I reported
+> yesterday: the race window itself is not specific to this patch. It
+> also exists on HEAD through a different scenario of the same stale
+> relcache state, and I think that issue can be fixed separately.
+>
+> The relevant invariant is that a publication row filter may only
+> reference replica identity columns. This is not checked when the
+> filter is created — 'ALTER PUBLICATION' accepts a filter on any column
+> — but it is checked at DML time from the publication descriptor:
+> ...
+> RelationBuildPublicationDesc(rel, &pubdesc);
+> if (cmd == CMD_UPDATE && !pubdesc.rf_valid_for_update)
+>     ereport(ERROR,
+>             errmsg("cannot update table \"%s\"", ...),
+>             errdetail("Column used in the publication WHERE expression "
+>                       "is not part of the replica identity."));
+> ...
+>
+> Since 'ALTER PUBLICATION ... ADD TABLE' takes only
+> 'ShareUpdateExclusiveLock', a filter on a non-replica-identity column
+> can be committed after 'CheckCmdReplicaIdentity()' has already allowed
+> the UPDATE.
+>
+> I can reproduce this with the same injection point as before, without
+> any TOAST data:
+> CREATE TABLE t (id int PRIMARY KEY, val int);
+> CREATE PUBLICATION pub_sync FOR TABLE t;
+> CREATE PUBLICATION pub_filtered;
+> -- Subscribe to both, then:
+> INSERT INTO t VALUES (1, 1);
+> ALTER PUBLICATION pub_sync DROP TABLE t;
+>
+> -- Session A:
+> SELECT injection_points_set_local();
+> SELECT injection_points_attach('heap_update-before-pin', 'wait');
+> UPDATE t SET val = 2 WHERE id = 1;
+>
+> -- Session B, while Session A is waiting:
+> ALTER PUBLICATION pub_filtered ADD TABLE t WHERE (val = 1);
+>
+> -- Wake Session A:
+> SELECT injection_points_wakeup('heap_update-before-pin');
+>
+> I have attached 'row_filter_nonri_column_race.pl', which reproduces the issue.
+> I feel the issue reported at [1] is independent of the patch under
+> review and should be addressed separately, along with this issue, in a
+> separate thread.
+>
+
+Agreed. Let's start a separate thread for this case.
+
+--
+With Regards,
+Amit Kapila.

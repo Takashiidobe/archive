@@ -1,0 +1,750 @@
+---
+title: Temporary Tables, Local XIDs, and Hot Standby
+topic: Database systems
+author: 10 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/20120425035515.GA2236@tornado.leadboat.com/
+---
+From: Noah Misch <noah(at)leadboat(dot)com>
+Subject: Temporary tables under hot standby
+Date: 2012-04-25 03:55:15
+Message-ID: <20120425035515.GA2236@tornado.leadboat.com>
+
+A key barrier to migrations from trigger-based replication to WAL-based
+replication is the lack of temporary tables under hot standby.  I'd like to
+close that gap; the changes needed will also reduce the master-side cost of
+temporary table usage.  Here is a high-level design for your advice and
+comments.  Much of this builds on ideas from past postings noted below.
+
+Our temporary tables are cataloged and filled like permanent tables.  This has
+the major advantage of making most code operate on tables with minimal regard
+for their relpersistence.  It also brings disadvantages:
+
+1. High catalog turnover in rapid create/drop workloads.  Heavy temporary
+   table users often need to REINDEX relation-oriented catalogs.  Hot standby
+   cannot assign OIDs or modify system catalogs at all.
+2. Consumption of permanent XIDs for DML on the table.  This increases COMMIT
+   cost on the master and is a non-starter under hot standby.
+3. autovacuum cannot VACUUM temporary tables, but their relfrozenxid values
+   delay pg_clog truncation and can trigger a wraparound-prevention shutdown.
+4. sinval traffic from every CREATE TEMP TABLE et al.
+5. CREATE TEMP TABLE records AccessExclusiveLock in the global lock table.
+6. We don't automatically drop temporary tables that existed at the point of a
+   crash, because they look much like permanent tables.
+
+To resolve points 2 and 3, let's change the XID values stored in temporary
+tables from regular TransactionId to LocalTransactionId.  This entails an lxid
+counterpart for clog.c.  Functions like GetCurrentTransactionId() and
+HeapTupleSatisfiesVisibility() will take a Relation argument to identify the
+XID type.  One open question is whether to add conditional logic to functions
+like HeapTupleSatisfiesMVCC() or to have parallel implementations like
+HeapTupleSatisfiesMVCCLocal().  I lean toward the latter, perhaps with the
+help of some code generation.  I don't think a counterpart for pg_subtrans
+will be necessary; the backend knows its own XID tree, and the
+TRANSACTION_STATUS_SUB_COMMITTED interlock is superfluous with only one
+backend as reader and writer.  I'm also thinking the local clog can live
+strictly in memory; a session that retains a temporary table across 2B local
+transactions can afford 512 MiB of RAM.  With this change, VACUUM can ignore
+relfrozenxid of temporary tables when calculating a new datfrozenxid.  This
+change can form an independent patch.
+
+I do not see a clean behind-the-scenes fix for points 1, 4 and 5.  We can
+resolve those by adding a new variety of temporary table, one coincidentally
+matching the SQL standard's notion of a temporary table.  The developer will
+declare it once, after which all sessions observe it as an initially-empty
+table whose contents remain local to the session.  Most relation catalog
+entries, including all OIDs, are readily sharable among sessions.  The
+exceptions are relpages, reltuples, relallvisible, relfrozenxid, and
+pg_statistic rows.  I will handle the pg_class columns by introducing new
+backend APIs abstracting them.  Those APIs will consult the relcache for
+permanent tables and a local-memory hash for temporary tables.  For
+statistics, add a new catalog pg_temp_statistic, an inheritance child of
+pg_statistic and itself one of these new-variety temporary tables.
+
+Past discussions have raised the issue of interaction between commands like
+ALTER TABLE and sessions using the new-variety temporary table.  As a first
+cut, let's keep this simple and have ongoing use of the table block operations
+requiring AccessExclusiveLock.  Note that you can always just make a new
+temporary table with a different name to deploy a change quickly.  Implement
+this with a heavyweight lock having a novel life cycle.  When a session first
+takes an ordinary relation lock on the table, acquire the longer-term lock and
+schedule it for release on transaction abort.  On TRUNCATE, schedule a release
+on transaction commit.  Of course, also release the lock at session end.
+
+For new-variety temporary tables, change file names from "relfilenode[_fork]"
+to "refilenode[_fork].pid.localnode".  During crash recovery, delete all files
+conforming to that pattern for refilenodes of known temporary tables.  This
+also lets backends share pg_class.relfilenode.  The "localnode" field would
+distinguish multiple generations of a table across VACUUM FULL, CLUSTER, and
+TRUNCATE.  We could build on this strategy to safely resolve point 6 for the
+existing kind of temporary table, but that entails enough other details to
+probably not mix it into the same patch.
+
+A third patch will permit the following commands in read-only transactions,
+where they will throw an error if the subject is not a temporary table:
+
+INSERT
+UPDATE
+DELETE
+COPY ... FROM
+TRUNCATE
+ANALYZE
+VACUUM (including VACUUM FULL)
+CLUSTER (without USING clause)
+REINDEX
+
+I considered whether to instead separate the set of commands allowed in a
+read-only transaction from the set allowed under hot standby.  This proposal
+is closer to the SQL standard, which explicitly allows INSERT, UPDATE and
+DELETE on temporary tables during read-only transactions.  Only the first five
+commands are essential; support for the rest could wait for follow-on patches.
+
+Concerning everyone's favorite topic, how to name the new type of table, I
+liked Tom's proposal[1] to make CREATE TEMP TABLE retain current behavior and
+have CREATE GLOBAL TEMP TABLE and/or CREATE LOCAL TEMP TABLE request the new
+SQL-standard variety.  (I'd vote for using CREATE GLOBAL and retaining CREATE
+LOCAL for future expansion.)  As he mentions, to get there, we'd ideally start
+by producing a warning instead of silently accepting GLOBAL as a noise word.
+Should we put such a warning into 9.2?
+
+How important is support for VACUUM on these tables under hot standby?  The
+alternative is to fail when a session retains a temporary table across 2B
+local transactions.  I do not currently see any challenges sufficient to
+motivate not supporting VACUUM, but it might be a useful simplification to
+keep in mind.  What about ANALYZE support; how important is the ability to
+collect statistics on temporary tables?  Again, I tentatively expect to
+support it regardless of the answer.
+
+Key past threads:
+http://archives.postgresql.org/message-id/7903.1050417344@sss.pgh.pa.us
+http://archives.postgresql.org/message-id/162867790707011431u71e53543x19e64e5bb160b124@mail.gmail.com
+http://archives.postgresql.org/message-id/162867790904271344s1ec96d90j6cde295fdcc7806f@mail.gmail.com
+http://archives.postgresql.org/message-id/u2o603c8f071004231952i36642ae6u9d6a7eae6eb6ff32@mail.gmail.com
+http://archives.postgresql.org/message-id/BANLkTin1Gha0SS77E64jczPfAPn6Oxb8hQ%40mail.gmail.com
+
+Thanks,
+nm
+
+[1] http://archives.postgresql.org/message-id/5422.1240936705@sss.pgh.pa.us
+<!-- horizontal-rule -->
+
+From: Simon Riggs <simon(at)2ndQuadrant(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-04-25 08:00:16
+Message-ID: <CA+U5nMLcj7aSZCf0ie-aWAPW5CNWsOQ6A8w_exx7wqogUotCJw@mail.gmail.com>
+
+On Wed, Apr 25, 2012 at 4:55 AM, Noah Misch <noah(at)leadboat(dot)com> wrote:
+
+> 1. High catalog turnover in rapid create/drop workloads.  Heavy temporary
+>   table users often need to REINDEX relation-oriented catalogs.  Hot standby
+>   cannot assign OIDs or modify system catalogs at all.
+> 4. sinval traffic from every CREATE TEMP TABLE et al.
+> 5. CREATE TEMP TABLE records AccessExclusiveLock in the global lock table.
+
+> I do not see a clean behind-the-scenes fix for points 1, 4 and 5.  We can
+> resolve those by adding a new variety of temporary table, one coincidentally
+> matching the SQL standard's notion of a temporary table.  The developer will
+> declare it once, after which all sessions observe it as an initially-empty
+> table whose contents remain local to the session.
+
+The rest of your post is very good and I'm excited. This part doesn't
+work for me.
+
+I don't see how introducing a new type of temp table solves this
+problem. How would the developer declare this in HS? How would it then
+be globally visible without using global OIDs, causing sinval and
+using global locks? This feels like a suggestion from somewhere else
+grafted onto your proposal. I'm not against introducing a new type of
+temp table, I just think it is orthogonal to the OT.
+
+For me, the solutions are
+4. Invent a "linval" - an invalidation that always stays local
+5. invent a LocalRelationLock that takes AccessExclusiveLock but never
+goes to the global lock table.
+So those aspects stay completely in local memory.
+
+1. is a little harder. I suggest we have a range of say 16384 OIDs
+reserved for use by temporary relations. If that range is used up we
+do then move to using real global Ids, though that is code we'll
+almost never need, so it would be acceptable to restrict HS sessions
+to only ever use 16384 temp tables concurrently in one session.
+
+--
+ Simon Riggs                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Nicolas Barbier <nicolas(dot)barbier(at)gmail(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-04-25 10:08:23
+Message-ID: <CAP-rdTbCr2TAaKgeDVvWGoEMAUqapR9_DHXNnC9Qhir9aZ_ERg@mail.gmail.com>
+
+2012/4/25 Simon Riggs <simon(at)2ndquadrant(dot)com>:
+
+> So you are saying it is OK to not be able to *create* them on HS, just
+> *use* pre-defined tables?
+>
+> That's almost useless IMHO.
+>
+> Applications expect to be able to do this all in the same transaction
+> on one session
+> CREATE TEMP TABLE x;
+>  ...DML commands...
+> SELECT ... FROM x;
+
+That’s not how standard-like temporary tables work, they are supposed
+to be declared beforehand. That makes sense if you consider the schema
+and the set of database-using applications as one. I assume that
+wanting to define applications independently from the database schema
+is the reason of existence for the PG-like temporary transactions.
+
+The way standard-like temporary tables work is exactly why I assume
+Noah proposes to implement them: because they work nicely with HS.
+
+Nicolas
+
+--
+A. Because it breaks the logical sequence of discussion.
+Q. Why is top posting bad?
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-04-25 15:49:23
+Message-ID: <CA+Tgmob=L1k0cpXRcipdsaE07ok+On=tTjRiw7FtD_D2T=Jwhg@mail.gmail.com>
+
+On Tue, Apr 24, 2012 at 11:55 PM, Noah Misch <noah(at)leadboat(dot)com> wrote:
+> A key barrier to migrations from trigger-based replication to WAL-based
+> replication is the lack of temporary tables under hot standby.  I'd like to
+> close that gap; the changes needed will also reduce the master-side cost of
+> temporary table usage.  Here is a high-level design for your advice and
+> comments.  Much of this builds on ideas from past postings noted below.
+>
+> Our temporary tables are cataloged and filled like permanent tables.  This has
+> the major advantage of making most code operate on tables with minimal regard
+> for their relpersistence.  It also brings disadvantages:
+>
+> 1. High catalog turnover in rapid create/drop workloads.  Heavy temporary
+>   table users often need to REINDEX relation-oriented catalogs.  Hot standby
+>   cannot assign OIDs or modify system catalogs at all.
+> 2. Consumption of permanent XIDs for DML on the table.  This increases COMMIT
+>   cost on the master and is a non-starter under hot standby.
+> 3. autovacuum cannot VACUUM temporary tables, but their relfrozenxid values
+>   delay pg_clog truncation and can trigger a wraparound-prevention shutdown.
+> 4. sinval traffic from every CREATE TEMP TABLE et al.
+> 5. CREATE TEMP TABLE records AccessExclusiveLock in the global lock table.
+> 6. We don't automatically drop temporary tables that existed at the point of a
+>   crash, because they look much like permanent tables.
+
+#6 is already fixed in 9.1.  Temporary tables now have names like
+tBACKENDID_RELFILENODE, and are cleaned up during start-up in exactly
+the same way you're propose to do it further down.
+
+> To resolve points 2 and 3, let's change the XID values stored in temporary
+> tables from regular TransactionId to LocalTransactionId.  This entails an lxid
+> counterpart for clog.c.  Functions like GetCurrentTransactionId() and
+> HeapTupleSatisfiesVisibility() will take a Relation argument to identify the
+> XID type.  One open question is whether to add conditional logic to functions
+> like HeapTupleSatisfiesMVCC() or to have parallel implementations like
+> HeapTupleSatisfiesMVCCLocal().  I lean toward the latter, perhaps with the
+> help of some code generation.  I don't think a counterpart for pg_subtrans
+> will be necessary; the backend knows its own XID tree, and the
+> TRANSACTION_STATUS_SUB_COMMITTED interlock is superfluous with only one
+> backend as reader and writer.  I'm also thinking the local clog can live
+> strictly in memory; a session that retains a temporary table across 2B local
+> transactions can afford 512 MiB of RAM.  With this change, VACUUM can ignore
+> relfrozenxid of temporary tables when calculating a new datfrozenxid.  This
+> change can form an independent patch.
+
+Agreed.  If you can pull it off, this will be a nice improvement
+regardless of what happens with the rest of this, and it makes sense
+to do it as a separate patch.  I don't yet have a strong opinion on
+what to do with the HeapTupleSatisfies* functions, but I suspect
+you're correct in thinking that separate functions are better.  For
+one thing, those functions are very much performance-critical, so
+introducing extra branches is something to avoid.
+
+Maybe this is a silly idea, but if you're thinking about creating a
+local XID space and a global XID space, it might be a good idea to
+also make allowance for an "unlogged" XID space - that is, an XID
+space that is global to all backends but need not survive crashes.
+This would potentially allow unlogged tables to be used in HS mode.  I
+would expect that you probably don't want to go as far as actually
+trying to make this work as part of your current project, but maybe as
+you're structuring the code it would be worth considering the
+possibility that we'll eventually want >2 XID spaces, either for this
+or other reasons.
+
+> I do not see a clean behind-the-scenes fix for points 1, 4 and 5.  We can
+> resolve those by adding a new variety of temporary table, one coincidentally
+> matching the SQL standard's notion of a temporary table.  The developer will
+> declare it once, after which all sessions observe it as an initially-empty
+> table whose contents remain local to the session.  Most relation catalog
+> entries, including all OIDs, are readily sharable among sessions.  The
+> exceptions are relpages, reltuples, relallvisible, relfrozenxid, and
+> pg_statistic rows.  I will handle the pg_class columns by introducing new
+> backend APIs abstracting them.  Those APIs will consult the relcache for
+> permanent tables and a local-memory hash for temporary tables.  For
+> statistics, add a new catalog pg_temp_statistic, an inheritance child of
+> pg_statistic and itself one of these new-variety temporary tables.
+
+With respect to problem #5, I've been wondering if we couldn't just
+forget about taking AccessExclusiveLock when first creating a table
+(temporary or permanent).  Unless and until the transaction commits,
+nobody can see the catalog entry anyway, so nobody else is going to
+attempt to take a conflicting lock.  So why bother?  Maybe there's
+some reason here that's not obvious to me.  If not, it might be worth
+doing on general principle independent of this project.
+
+Problem #4 is a little stickier, but I think also solvable.  Basically
+all cross-backend access to temp tables ought to be prohibited anyway,
+but it currently isn't, because there's at least one cross-backend
+operation that we categorically need to support: DROP.  Separating the
+global and local XID spaces would help with that, but not really all
+that much, since if a session manages to exit without cleaning up
+after itself, we'd like someone to be able to do that later (and maybe
+more aggressively than what we do now, which is to only clean things
+up after 2B txns or so).  Nevertheless it's currently possible for
+backend A to build a relcache entry for backend B's temporary
+relation, and it might be that if we prohibited that and maybe a few
+other things we could see our way clear to removing most or all of the
+sinval traffic here.  Still, it may not really help that much without
+a solution to problem #1.
+
+On that note, I had a thought in the pat that it might be possible to
+do solve problem #1 by using global temp tables as system catalogs -
+that is, for each type of system catalog that relates to table
+creation, you'd have a permanent catalog and a global temp catalog.
+So if someone wants to create a temporary table of the existing
+variety on the standby, you can make all the entries in the
+global-temp version of pg_class, pg_attribute, etc.  However, this
+seems extremely difficult to manage in general - there's a lot of code
+churn involved, and also possible temporary -> permanent dependencies;
+for example, the temporary table might have a pg_attrdef entry that
+needs to depend on a non-temporary pg_proc entry.  That's tricky to
+solve on the master and even trickier to solve in HS operation.  So
+I'm inclined to agree with you that it makes more sense to just aim to
+support global temp tables in HS mode, and if we want to beat our head
+against the brick wall of making regular temp tables work there
+eventually, that can be a later project.
+
+I would suggest just not worrying about the statistical stuff for the
+first version of the patch.  Assume that it's adequate to have one set
+of statistics for all copies of the table, both pg_statistic entries
+and the stats-related stuff in pg_class (relpages, reltuples,
+relallvisible).  It's not unreasonable to think that the table will be
+used in broadly similiar ways across all backends, so in some cases
+this might actually give better performance than what you're proposing
+to do.  If not, you can solve that problem in a future patch.  This
+project is hard enough without throwing that problem onto the pile,
+and I really think that if you do throw it on the pile you're going to
+be adding a lot of complexity and code churn that isn't really
+necessary for a v1.
+
+> Past discussions have raised the issue of interaction between commands like
+> ALTER TABLE and sessions using the new-variety temporary table.  As a first
+> cut, let's keep this simple and have ongoing use of the table block operations
+> requiring AccessExclusiveLock.  Note that you can always just make a new
+> temporary table with a different name to deploy a change quickly.  Implement
+> this with a heavyweight lock having a novel life cycle.  When a session first
+> takes an ordinary relation lock on the table, acquire the longer-term lock and
+> schedule it for release on transaction abort.  On TRUNCATE, schedule a release
+> on transaction commit.  Of course, also release the lock at session end.
+
+I'm not sure I believe this will work, but maybe I'm just not understanding it.
+
+> For new-variety temporary tables, change file names from "relfilenode[_fork]"
+> to "refilenode[_fork].pid.localnode".  During crash recovery, delete all files
+> conforming to that pattern for refilenodes of known temporary tables.  This
+> also lets backends share pg_class.relfilenode.  The "localnode" field would
+> distinguish multiple generations of a table across VACUUM FULL, CLUSTER, and
+> TRUNCATE.  We could build on this strategy to safely resolve point 6 for the
+> existing kind of temporary table, but that entails enough other details to
+> probably not mix it into the same patch.
+
+In lieu of including localnode in the filename, I would suggest that
+for a global temp table, we set relfilenode = 0, and let each backend
+assign one (and reassign new ones) whenever it feels like it.  The
+mapping from reloid -> relfilenode can be kept in backend-local
+memory, or you can keep a <backend id, rel oid> -> relfilenode mapping
+in a separate relation fork.  The latter would have the additional
+advantage of simplifying cleanup and might also be helpful in
+detecting when the table is or is not in use by multiple backends.
+
+> How important is support for VACUUM on these tables under hot standby?  The
+> alternative is to fail when a session retains a temporary table across 2B
+> local transactions.  I do not currently see any challenges sufficient to
+> motivate not supporting VACUUM, but it might be a useful simplification to
+> keep in mind.  What about ANALYZE support; how important is the ability to
+> collect statistics on temporary tables?  Again, I tentatively expect to
+> support it regardless of the answer.
+
+I think it's probably pretty important to support VACUUM, because even
+ignoring wraparound considerations, not vacuuming tends to cause
+performance to suck.  I think ANALYZE is less important for the
+reasons stated above.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Jaime Casanova <jaime(at)2ndquadrant(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-04-25 23:15:19
+Message-ID: <CAJKUy5jhW-oZPYLy=v6v=Jt9i3gmY-ku+2v73xOL5JHztfpAEQ@mail.gmail.com>
+
+On Wed, Apr 25, 2012 at 5:46 PM, Merlin Moncure <mmoncure(at)gmail(dot)com> wrote:
+>
+> I don't know how GTT play inside the Oracle stack such that they
+> aren't super popular, but if they work in the standby they will
+> quickly become a killer feature.  IMNSHO it's annoying but acceptable
+> to be forced to define them into the permanent schema.  Lack of temp
+> tables on the standby is a popular question/complaint on irc and in
+> most cases the proposal would satisfactorily address the problem.
+>
+
+The problem with using GTT for this is, IMHO, that you need to know
+what your temp table will look before hand.
+
+I have seen applications that uses the same name (ie: temp1, t1, tt or
+t_temp) for all or almost all temp tables and, of course, all those
+have different structures.
+
+I have seen also temp tables created dinamically based in a query
+(which has more or less columns based on some criteria).
+
+In any case, this means for being able to use GTT on HS for these
+applications, the apps needs to be fixed to ensure all temp tables
+have different names through the app, also you need to ensure that all
+queries that create temp tables to have a fixed set of columns.
+
+Finally, you will need to modify apps to remove all CREATE TEMP TABLE
+because they already exists. And i have not mentioned the problem i
+will have if i need different behaviour for ON COMMIT (oh! i just did)
+
+so yes, you can workaround things to make this something usable to fix
+the problem of "temp tables in HS" but is not transparent (unless you
+come from oracle, most db's uses local temp tables just as postgres
+does) and certainly is not an ideal solution... FWIW, no one that i
+know will want to do those "fixes" in their app.
+
+--
+Jaime Casanova         www.2ndQuadrant.com
+Professional PostgreSQL: Soporte 24x7 y capacitación
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-04-26 04:57:05
+Message-ID: <CA+TgmoaSxrvk_G-cK5zjvqLrPeE9UUpsY9QUKwzJZaiYH8JkaA@mail.gmail.com>
+
+On Wed, Apr 25, 2012 at 10:04 PM, Noah Misch <noah(at)leadboat(dot)com> wrote:
+> Based on the range of assessments spanning your "almost useless" to Merlin's
+> "killer feature", I gather that its utility is exceptionally site-specific.
+
+Well said, sir.
+
+It might be worth taking a couple of steps backward, here.  Regardless
+of whether one finds the feature as proposed "almost useless" or a
+"killer feature", there's no denying that what you're proposing
+amounts to three major development projects the net payoff of which
+will be the ability to do an extremely limited amount of writing on
+the standby server.  Why should we draw the line between GTTs and
+LTTs?  What about unlogged tables?  What about, for that matter,
+permanent tables?  What about other kinds of SQL objects, such as
+functions?  It could be useful to create any of those things on the
+standby, and it's going to be extremely difficult if not outright
+impossible to make that work, because we're building it on top of a
+replication architecture that is oriented around physical replication,
+which means that any change that makes the standby anything other than
+a byte-for-byte copy of the master is going to be difficult and, in
+some sense, a kludge.  I would put this proposal in that category as
+well, even though I find it a rather elegant and well-thought-out
+kludge.
+
+It is pretty obvious that we could get around all of these problems
+easily if we instead did logical replication.  So why not just install
+Slony, Bucardo, Londiste, or, if I may presume to toot my employer's
+horn just slightly, xDB replication server?  If you use one of those
+products, you can not only create temporary tables on your "standby"
+servers, but also unlogged tables, permanent tables, and any other
+sort of SQL object you might want.  You can also do partial
+replication, replication between different major versions of
+PostgreSQL, and replication between PostgreSQL and some other
+database.  A given node can be the master for some tables and a slave
+for other tables, allowing far more deployment flexibility than you
+can get with streaming replication; and you have neither replication
+conflicts nor the necessity of replicating bloat (and the exclusive
+lock that you must take to remove the bloat) between machines.  You
+can even do multi-master replication, with the right product choice.
+Despite all that, people still love streaming replication, because
+it's fast, administratively simple, and very reliable.
+
+So, I can't help wonder if what we're really missing here is a
+high-performance, log-based logical replication solution with good
+core support.  I'm sure that there will be opposition to that idea
+from a variety of people for a variety of reasons, and that is fine.
+But I think we need to confront the fact that as long as we stick with
+physical replication, any sort of write capability on slaves is going
+to be a lot of work and offer only fairly marginal capabilities.  We
+can either live with those limitations, or change our approach.
+Either way is fine, but I think that hoping the limitations will go
+away without a fundamental change in the architecture is just wishful
+thinking.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Greg Stark <stark(at)mit(dot)edu>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-04-26 13:57:59
+Message-ID: <CAM-w4HNHtM1hVDNpCokGGx-tQWNChcSYYXuCM6Fif1wuTj_g0g@mail.gmail.com>
+
+On Thu, Apr 26, 2012 at 9:18 AM, Simon Riggs <simon(at)2ndquadrant(dot)com> wrote:
+> Implementing a feature that *requires* those things is madness and
+> obscuring those crucial points is not balanced or fair.
+
+I think this whole discussion started the wrong way around. If the
+goal of implementing GTTs is to solve a need with replication then
+yes, it's kind of weird. But GTTs solve lots of problems with our
+existing implementation of temporary tables. Our existing temporary
+tables are really normal tables that just get cleaned up automatically
+but incur almost all the overhead of a real table including needless
+heavyweight DDL in your OLTP application. It's a bad design and
+providing GTTs would be providing a nice feature that allows people to
+implement much better systems. As a side benefit they would be easy to
+support on a standby as well which would be a pretty nice feature.
+
+I do think storing local xids is a bit scary. It might be a dead-end
+if we ever want to support having persistent non-local objects in the
+standby database. We'll need some way to generate a separate xid space
+(along with other feature we don't need for GTTs of course) in that
+case and then the ability to store local xids and check snapshots
+against them would be kind of useless once we have that.
+
+--
+greg
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-04-26 14:22:03
+Message-ID: <CA+TgmoaO0ZFHsGQcMOW8fMVMcoURjXLCNbUUth14WQPVJaDY=Q@mail.gmail.com>
+
+On Thu, Apr 26, 2012 at 10:12 AM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+>> On Thu, Apr 26, 2012 at 3:56 AM, Simon Riggs <simon(at)2ndquadrant(dot)com> wrote:
+>>> Previous discussions had Tom proposing ways of extending catalogs to
+>>> allow exactly this. So designs that address that point are already on
+>>> record.
+>
+>> Link?
+>
+> There was a thread a couple years ago ...
+> http://archives.postgresql.org/pgsql-hackers/2010-10/msg01203.php
+> particularly here:
+> http://archives.postgresql.org/pgsql-hackers/2010-10/msg01448.php
+>
+> But I have a feeling that that idea is much older.
+
+Yeah, so, basically this is what I already proposed upthread: put the
+catalog entries for your temporary tables in system catalogs that are
+themselves temporary tables.  One difference is that you suggested
+this could be done without GTTs by using LTTs that insert
+bootstrapping entries describing themselves when they are initialized
+- so you never need to modify the "real" pg_class, etc.  I hadn't
+thought of that, and it might be feasible.  I have my doubts about
+whether it's the path of least resistance because, as you point out
+(and as Noah pointed out, and as I pointed out) any kind of change
+that involves having moving some system catalog entries into a
+separate set of temporary catalogs is likely to be extremely difficult
+for many reasons.  Noah's design is somewhat less powerful, but it
+avoids getting sucked down that rathole.
+
+In addition to the already-mentioned issue of temp->perm dependencies,
+any such design would break the assumption that every table is
+identified by a unique OID, which seems likely to break a whole lot of
+things.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Bruce Momjian <bruce(at)momjian(dot)us>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-05-02 15:14:27
+Message-ID: <20120502151427.GH25122@momjian.us>
+
+On Thu, Apr 26, 2012 at 08:56:40AM +0100, Simon Riggs wrote:
+> A full GTT implementation is not required and the design differed from
+> that. I don't think "hideously complicated" is accurate, that's just
+> you're way of saying "and I disagree". Either route is pretty complex
+> and not much to choose between them, apart from the usefulness of the
+> end product - GTTs are not that beneficial as a feature in themselves.
+>
+> The current problems of our temp table approach are
+> 1. Catalog bloat
+> 2. Consumption of permanent XIDs for DML on temp tables.  This increases COMMIT
+>   cost on the master and is a non-starter under hot standby.
+> 3. autovacuum cannot VACUUM temporary tables, but their relfrozenxid values
+>   delay pg_clog truncation and can trigger a wraparound-prevention shutdown.
+> 4. sinval traffic from every CREATE TEMP TABLE et al.
+> 5. CREATE TEMP TABLE records AccessExclusiveLock in the global lock table.
+> 6. We don't automatically drop temporary tables that existed at the point of a
+>   crash, because they look much like permanent tables.2. Cross-backend
+> access/security
+> 7. Temp tables don't work on HS
+> 8. No Global Temp tables
+>
+> Implementing GTTs solves (8) and provides some useful tools to solve
+> other points. Note that GTTs do not themselves solve 1-7 in full,
+> hence my point that GTTs are an endpoint not a way station. The way
+> forwards is not to concentrate on GTTs but to provide a set of
+> facilities that allow all the more basic points 1-6 to be addressed,
+> in full and then solve (7) and (8).  If we pretend (8) solves (7) as
+> well, we will make mistakes in implementation that will waste time and
+> deliver reduced value.
+>
+> In passing I note that GTTs are required to allow PostgresXC to
+> support temp tables, since they need a mechanism to makes a single
+> temp table definition work on multiple nodes with different data in
+> each.
+>
+> Simply put, I don't think we should be emphasising things that are
+> needed for PostgresXC and EDB AS, but not that important for
+> PostgreSQL users.
+
+I think if implementing global temporary tables only for hot standby
+user (#7), it might be of limited usefulness, but the ability to avoid
+system table churn (#1) means global temporary tables would have a wide
+usefulness, even without hot standby use.  The idea of sharing optimizer
+statistics also has a lot of merit.
+
+FYI, global temp tables have been on the TODO list long before EDB
+employment or PostgresXC.
+
+--
+  Bruce Momjian  <bruce(at)momjian(dot)us>        http://momjian.us
+  EnterpriseDB                             http://enterprisedb.com
+
+  + It's impossible for everything to be true. +
+<!-- horizontal-rule -->
+
+From: Christopher Browne <cbbrowne(at)gmail(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-05-02 15:53:58
+Message-ID: <CAFNqd5UMv5WLq_n4Ru_UgDBn0gpX3c4KVURJ1UtaE0JftJpD6g@mail.gmail.com>
+
+On Wed, May 2, 2012 at 11:39 AM, Michael Nolan <htfoot(at)gmail(dot)com> wrote:
+> What is the use case for temporary tables on a hot standby server?
+
+Simple...
+
+We required a "hot standby" server in order to get improved reliability.
+
+But we don't want it to sit there chewing power + money, unused.
+
+We want to *use* it to support our reporting applications.
+
+And the developers used temporary tables to marshal results used in
+some of those reports.
+
+There are conflicting senses of "read-only" here...
+  - In one strict sense, to generate tuples in temp tables means it's
+not "read only" access.
+  - But since the users running reports aren't allowed to modify the
+data in the application tables that they are querying, how is that
+*not* fairly characterized as "read only" access???
+--
+When confronted by a difficult problem, solve it by reducing it to the
+question, "How would the Lone Ranger handle this?"
+<!-- horizontal-rule -->
+
+From: Josh Berkus <josh(at)agliodbs(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-05-03 00:57:19
+Message-ID: <4FA1D7EF.4020208@agliodbs.com>
+
+Michael,
+
+> What is the use case for temporary tables on a hot standby server?
+>
+> Perhaps this is a noobie question, but it seems to me that a hot standby
+> server's use by* applications* or *users* should be limited to transactions
+> that don't alter the database in any form.
+
+A very common use for asynchronous replicas is to offload long-running
+reporting jobs onto the replica so that they don't bog down the master.
+ However, long-running reporting jobs often require temporary tables,
+especially if they use some 3rd-party vendor's reporting tool.  For
+example, the average Microstrategy report involves between 1 and 12
+temporary tables.
+
+--
+Josh Berkus
+PostgreSQL Experts Inc.
+http://pgexperts.com
+<!-- horizontal-rule -->
+
+From: Merlin Moncure <mmoncure(at)gmail(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-05-03 13:19:01
+Message-ID: <CAHyXU0xyox=B0XsCkSrZVDhpw89_KzynwueSD8bRos3-U6PVPQ@mail.gmail.com>
+
+On Thu, May 3, 2012 at 4:11 AM, Simon Riggs <simon(at)2ndquadrant(dot)com> wrote:
+> which seems to me to be actually harder than just rewriting as derived
+> table and isn't an option on Microstrategy etc, hence my observation
+> that GTTs don't help HS much. What I would like to see, one day, is
+> for temp tables to work without any changes.
+
+yes. except (global) temp tables can:
+*) be updated with data not derived from permanent tables (think:
+session management, etc)
+*) outlive a single transaction
+*) be indexed independently of the sourcing tables
+*) be referred to from multiple queries (you can simulate this with
+CTE, but that approach obviously has limits)
+
+of course, temp tables that would 'just work' would be wonderful.
+
+merlin
+<!-- horizontal-rule -->
+
+From: Noah Misch <noah(at)leadboat(dot)com>
+Subject: Re: Temporary tables under hot standby
+Date: 2012-05-08 09:01:05
+Message-ID: <20120508090105.GA3757@tornado.leadboat.com>
+
+On Mon, May 07, 2012 at 09:04:28AM -0500, Merlin Moncure wrote:
+> On Mon, May 7, 2012 at 8:52 AM, Michael Nolan <htfoot(at)gmail(dot)com> wrote:
+> > To cross-pollinate with another thread, if temporary tables (and
+> > insert/delete/update transactions to them) are to be supported on a slave,
+> > will the applications using those temporary tables expect to be able to use
+> > 'nextval' on inserts to temporary tables as well?
+>
+> That's a very good question.  I'm moving it  -hackers...how do non
+> table temporary objects work?  Do you have CREATE GLOBAL TEMPORARY
+> SEQUENCE?  etc.
+
+Probably so, yes.
+
+> My understanding of the current proposal is that the sequence (along
+> with the rest of the table) has to be defined in the master as a
+> global temporary table.
+
+Yes.
+
+> It seems that it wouldn't be possible or
+> desirable to serialize sequence fetches between the master and standby
+> servers, but I'm not sure about that.
+
+Like global temporary tables, each session has an independent copy of each
+global temporary sequence.  "nextval" would have no interaction with other
+local backends, let alone remote ones.

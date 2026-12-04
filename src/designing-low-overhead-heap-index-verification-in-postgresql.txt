@@ -1,0 +1,2112 @@
+---
+title: Designing Low-Overhead Heap–Index Verification in PostgreSQL
+topic: Database systems
+author: 8 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/CAH2-Wzm5VmG7cu1N-H=nnS57wZThoSDQU+F5dewx3o84M+jY=g@mail.gmail.com/
+---
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: A design for amcheck heapam verification
+Date: 2017-04-29 01:02:26
+Message-ID: <CAH2-Wzm5VmG7cu1N-H=nnS57wZThoSDQU+F5dewx3o84M+jY=g@mail.gmail.com>
+
+It seems like a good next step for amcheck would be to add
+functionality that verifies that heap tuples have matching index
+tuples, and that heap pages are generally sane. I've been thinking
+about a design for this for a while now, and would like to present
+some tentative ideas before I start writing code.
+
+Using a bloom filter built with hashed index tuples, and then matching
+that against the heap is an approach to index/heap consistency
+checking that has lots of upsides, but at least one downside. The
+downside is pretty obvious: we introduce a low though quantifiable
+risk of false negatives (failure to detect corruption due to the
+actual absence of an appropriate index tuple). That's not great,
+especially because it occurs non-deterministically, but the upsides to
+this approach are considerable. Perhaps it's worth it.
+
+Here is the general approach that I have in mind right now:
+
+* Size the bloom filter based on the pg_class.reltuples of the index
+to be verified, weighing a practical tolerance for false negatives,
+capping with work_mem.
+  - We might throw an error immediately if it's impossible to get a
+reasonably low probability of false negatives -- for some value of
+"reasonable".
+* Perform existing verification checks for a B-Tree. While scanning
+the index, hash index tuples, including their heap TID pointer. Build
+the bloom filter with hashed values as we go.
+
+As we Scan the heap, we:
+
+* Verify that HOT safety was correctly assessed in respect of the
+index (or indexes) being verified.
+* Test the visibility map, and sanity check MultiXacts [1].
+* Probe index/heap match check (uses bloom filter):
+
+   If a heap tuple meets the following conditions:
+
+ - Is not a HOT update tuple.
+ - Is committed, and committed before RecentGlobalXmin.
+ - Satisfies any predicate (for partial index case).
+
+   Then:
+
+  - Build a would-be index tuple value, perhaps reusing CREATE INDEX code.
+  - Hash that in the same manner as in the original index pass.
+  - Raise an error if the bloom filter indicates it is not present in the index.
+
+Seems like we should definitely go to the index first, because the
+heap is where we'll find visibility information.
+
+If I wanted to go about implementing the same index/heap checks in a
+way that does not have the notable downside around false negatives, I
+suppose I'd have to invent a new, internal mechanism that performed a
+kind of special merge join of an index against the heap. That would be
+complicated, and require a lot of code; in other words, it would be
+bug-prone. I wouldn't say that amcheck is simple today, but at least
+the complexity owes everything to how B-Trees already work, as opposed
+to how a bunch of custom infrastructure we had to invent works. The
+amount of code in amcheck's verify_nbtree.c file is pretty low, and
+that's a good goal to stick with. The very detailed comment that
+argues for the correctness of amcheck's bt_right_page_check_scankey()
+function is, to a large degree, also arguing for the correctness of a
+bunch of code within nbtree. amcheck verification should be
+comprehensive, but also simple and minimal, which IMV is a good idea
+for about the same reason that that's a good idea when writing unit
+tests.
+
+The merge join style approach would also make verification quite
+expensive, particularly when one table has multiple indexes. A tool
+whose overhead can only really be justified when we're pretty sure
+that there is already a problem is *significantly* less useful. And,
+it ties verification to the executor, which could become a problem if
+we make the functionality into a library that is usable by backup
+tools that don't want to go through the buffer manager (or any SQL
+interface).
+
+Apart from the low memory overhead of using a bloom filter, resource
+management is itself made a lot easier. We won't be sensitive to
+misestimations, because we only need an estimate of the number of
+tuples in the index, which will tend to be accurate enough in the vast
+majority of cases. reltuples is needed to size the bloom filter bitmap
+up-front. It doesn't matter how wide individual index tuples turn out
+to be, because we simply hash everything, including even the heap TID
+contained within the index.
+
+Using a bloom filter makes verification "stackable" in a way that
+might become important later. For example, we can later improve
+amcheck to verify a table in parallel, by having a parallel worker
+verify one index each, with bloom filters built in fixed size shared
+memory buffers. A parallel heap scan then has workers concurrently
+verify heap pages, and concurrently probe each final bloom filter.
+Similarly, everything works the same if we add the option of scanning
+a B-Tree in physical order (at the expense of not doing cross-page
+verification). And, while I'd start with nbtree, you can still pretty
+easily generalize the approach to building the bloom filter across
+AMs. All index AMs other than BRIN have index tuples that are
+essentially some values that are either the original heap values
+themselves, or values that are a function of those original values,
+plus a heap TID pointer. So, GIN might compress the TIDs, and
+deduplicate the values, and SP-GiST might use its own compression, but
+it's pretty easy to build a conditioned IndexTuple binary string that
+normalizes away these differences, which is what we actually hash.
+When WARM introduces the idea of a RED or BLUE tuple, it may be
+possible to add that to the conditioning logic.
+
+(BTW, the more advanced requirements are why I think that at least
+some parts of amcheck should eventually end up in core -- most of
+these are a long way off, but seem worth thinking about now.)
+
+We can add a random seed value to the mix when hashing, so that any
+problem that is masked by hash collisions won't stay masked on repeat
+verification attempts. Errors from corruption display this value,
+which lets users reliably recreate the original error by explicitly
+setting the seed the next time around. Say, when users need to verify
+with total confidence that a particular issue has been fixed within a
+very large table in production.
+
+I'd like to hear feedback on the general idea, and what the
+user-visible interface ought to look like. The non-deterministic false
+negatives may need to be considered by the user visible interface,
+which is the main reason I mention it.
+
+[1] postgr.es/m/20161017014605.GA1220186@tornado.leadboat.com
+
+--
+Peter Geoghegan
+
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-05-01 19:46:28
+Message-ID: <CA+TgmobYcavF4yFuQu-Z0fEAP7A6uQkG03aJgmbR-1Th3ntbvA@mail.gmail.com>
+
+On Fri, Apr 28, 2017 at 9:02 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> I'd like to hear feedback on the general idea, and what the
+> user-visible interface ought to look like. The non-deterministic false
+> negatives may need to be considered by the user visible interface,
+> which is the main reason I mention it.
+
+Bloom filters are one of those things that come up on this mailing
+list incredibly frequently but rarely get used in committed code; thus
+far, contrib/bloom is the only example we've got, and not for lack of
+other proposals.  One problem is that Bloom filters assume you can get
+n independent hash functions for a given value, which we have not got.
+That problem would need to be solved somehow.  If you only have one
+hash function, the size of the required bloom filter probably gets
+very large.
+
+When hashing index and heap tuples, do you propose to include the heap
+TID in the data getting hashed?  I think that would be a good idea,
+because otherwise you're only verifying that every heap tuple has an
+index pointer pointing at something, not that every heap tuple has an
+index tuple pointing at the right thing.
+
+I wonder if it's also worth having a zero-error mode, even if it runs
+for a long time.  Scan the heap, and probe the index for the value
+computed from each heap tuple.  Maybe that's so awful that nobody
+would ever use it, but I'm not sure.  It might actually be simpler to
+implement than what you have in mind.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-05-01 20:39:45
+Message-ID: <CAH2-WzmiKCsFL9RsYn98WGvQN9NN+BHTD-jA=aRRL7QQt_tTcg@mail.gmail.com>
+
+On Mon, May 1, 2017 at 12:46 PM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+> Bloom filters are one of those things that come up on this mailing
+> list incredibly frequently but rarely get used in committed code; thus
+> far, contrib/bloom is the only example we've got, and not for lack of
+> other proposals.
+
+They certainly are a fashionable data structure, but it's not as if
+they're a new idea. The math behind them is very well understood. They
+solve one narrow class of problem very well.
+
+> One problem is that Bloom filters assume you can get
+> n independent hash functions for a given value, which we have not got.
+> That problem would need to be solved somehow.  If you only have one
+> hash function, the size of the required bloom filter probably gets
+> very large.
+
+I don't think that that's a problem, because you really only need 2
+hash functions [1], which we have already (recall that Andres added
+Murmur hash to Postgres 10). It's an area that I'd certainly need to
+do more research on if I'm to go forward with bloom filters, but I'm
+pretty confident that there is a robust solution to the practical
+problem of not having arbitrary many hash functions at hand. (I think
+that you rarely need all that many independent hash functions, in any
+case.)
+
+It isn't that hard to evaluate whether or not an implementation has
+things right, at least for a variety of typical cases. We know how to
+objectively evaluate a hash function while making only some pretty
+mild assumptions.
+
+> When hashing index and heap tuples, do you propose to include the heap
+> TID in the data getting hashed?  I think that would be a good idea,
+> because otherwise you're only verifying that every heap tuple has an
+> index pointer pointing at something, not that every heap tuple has an
+> index tuple pointing at the right thing.
+
+Yes -- I definitely want to hash the heap TID from each IndexTuple.
+
+> I wonder if it's also worth having a zero-error mode, even if it runs
+> for a long time.  Scan the heap, and probe the index for the value
+> computed from each heap tuple.  Maybe that's so awful that nobody
+> would ever use it, but I'm not sure.  It might actually be simpler to
+> implement than what you have in mind.
+
+It's easy if you don't mind that the implementation will be an ad-hoc
+nested loop join. I guess I could do that too, if only because it
+won't be that hard, and that's really what you want when you know you
+have corruption. Performance will probably be prohibitively poor when
+verification needs to be run in any kind of routine way, which is a
+problem if that's the only way it can work. My sense is that
+verification needs to be reasonably low overhead, and it needs to
+perform pretty consistently, even if you only use it for
+stress-testing new features.
+
+To reiterate, another thing that makes a bloom filter attractive is
+how it simplifies resource management relative to an approach
+involving sorting or a hash table. There are a bunch of edge cases
+that I don't have to worry about around resource management (e.g., a
+subset of very wide outlier IndexTuples, or two indexes that are of
+very different sizes associated with the same table that need to
+receive an even share of memory).
+
+As I said, even if I was totally willing to duplicate the effort that
+went into respecting work_mem as a budget within places like
+tuplesort.c, having as little infrastructure code as possible is a
+specific goal for amcheck.
+
+[1] https://www.eecs.harvard.edu/~michaelm/postscripts/rsa2008.pdf
+--
+Peter Geoghegan
+
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-05-01 23:53:03
+Message-ID: <CAH2-Wzm0LwnpgH06XeO2q5XdT+qp2sjQkuAgmgKTX78UrfJZOw@mail.gmail.com>
+
+On Mon, May 1, 2017 at 4:28 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> Anyone have an opinion on any of this? Offhand, I think that calling
+> GetOldestXmin() once per index when its "amcheck whole index scan"
+> finishes would be safe, and yet provide appreciably better test
+> coverage than only expecting things visible to our original MVCC
+> snapshot to be present in the index. I don't see a great reason to be
+> more aggressive and call GetOldestXmin() more often than once per
+> whole index scan, though.
+
+Wait, that's wrong, because in general RecentGlobalXmin may advance at
+any time as new snapshots are acquired by other backends. The only
+thing that we know for sure is that our MVCC snapshot is an interlock
+against things being recycled that the snapshot needs to see
+(according to MVCC semantics). And, we don't just have heap pruning to
+worry about -- we also have nbtree's LP_DEAD based recycling to worry
+about, before and during the amcheck full index scan (actually, this
+is probably the main source of problematic recycling for our
+verification protocol).
+
+So, I think that we could call GetOldestXmin() once, provided we were
+willing to recheck in the style of pg_visibility if and when there was
+an apparent violation that might be explained as caused by concurrent
+LP_DEAD recycling within nbtree. That seems complicated enough that
+I'll never be able to convince myself that it's worthwhile before
+actually trying to write the code.
+
+--
+Peter Geoghegan
+
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-05-02 01:20:16
+Message-ID: <5076.1493688016@sss.pgh.pa.us>
+
+Peter Geoghegan <pg(at)bowt(dot)ie> writes:
+> If it's not clear what I mean: existing code that cares about
+> RecentGlobalXmin is using it as a *conservative* point before which
+> every snapshot sees every transaction as committed/aborted (and
+> therefore nobody can care if that other backend hot prunes dead tuples
+> from before then, or whatever it is). Whereas, amcheck needs to care
+> about the possibility that *anyone else* decided that pruning or
+> whatever is okay, based on generic criteria, and not what amcheck
+> happened to see as RecentGlobalXmin during snapshot acquisition.
+
+ISTM if you want to do that you have an inherent race condition.
+That is, no matter what you do, the moment after you look the currently
+oldest open transaction could commit, allowing some other session's
+view of RecentGlobalXmin to move past what you think it is, so that
+that session could start pruning stuff.
+
+Maybe you can fix this by assuming that your own session's advertised xmin
+is a safe upper bound on everybody else's RecentGlobalXmin.  But I'm not
+sure if that rule does what you want.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-05-02 02:24:56
+Message-ID: <CA+TgmobD9O0X4PpMwT5uu33kBjMcz993Q_evLxEHVTu1LA4S6g@mail.gmail.com>
+
+On Mon, May 1, 2017 at 9:20 PM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> ISTM if you want to do that you have an inherent race condition.
+> That is, no matter what you do, the moment after you look the currently
+> oldest open transaction could commit, allowing some other session's
+> view of RecentGlobalXmin to move past what you think it is, so that
+> that session could start pruning stuff.
+
+It can't prune the stuff we care about if we've got a shared content
+lock on the target buffer.  That's the trick pg_visibility uses:
+
+                               /*
+                                 * Time has passed since we computed
+OldestXmin, so it's
+                                 * possible that this tuple is
+all-visible in reality even
+                                 * though it doesn't appear so based on our
+                                 * previously-computed value.  Let's
+compute a new value so we
+                                 * can be certain whether there is a problem.
+                                 *
+                                 * From a concurrency point of view,
+it sort of sucks to
+                                 * retake ProcArrayLock here while
+we're holding the buffer
+                                 * exclusively locked, but it should
+be safe against
+                                 * deadlocks, because surely
+GetOldestXmin() should never take
+                                 * a buffer lock. And this shouldn't
+happen often, so it's
+                                 * worth being careful so as to avoid
+false positives.
+                                 */
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-05-11 23:30:39
+Message-ID: <CAH2-Wzk3jkC-MweYfaRFsXGk3POmBnsFyRk2+7EGDKkdhu3AoA@mail.gmail.com>
+
+On Mon, May 1, 2017 at 6:39 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> On Mon, May 1, 2017 at 6:20 PM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> Maybe you can fix this by assuming that your own session's advertised xmin
+>> is a safe upper bound on everybody else's RecentGlobalXmin.  But I'm not
+>> sure if that rule does what you want.
+>
+> That's what you might ultimately need to fall back on (that, or
+> perhaps repeated calls to GetOldestXmin() to recheck, in the style of
+> pg_visibility).
+
+I spent only a few hours writing a rough prototype, and came up with
+something that does an IndexBuildHeapScan() scan following the
+existing index verification steps. Its amcheck callback does an
+index_form_tuple() call, hashes the resulting IndexTuple (heap TID and
+all), and tests it for membership of a bloom filter generated as part
+of the main B-Tree verification phase. The IndexTuple memory is freed
+immediately following hashing.
+
+The general idea here is that whatever IndexTuples ought to be in the
+index following a fresh REINDEX also ought to have been found in the
+index already. IndexBuildHeapScan() takes care of almost all of the
+details for us.
+
+I think I can do this correctly when only an AccessShareLock is
+acquired on heap + index, provided I also do a separate
+GetOldestXmin() before even the index scan begins, and do a final
+recheck of the saved GetOldestXmin() value against heap tuple xmin
+within the new IndexBuildHeapScan() callback (if we still think that
+it should have been found by the index scan, then actually throw a
+corruption related error). When there is only a ShareLock (for
+bt_parent_index_check() calls), the recheck isn't necessary. I think I
+should probably also make the IndexBuildHeapScan()-passed indexInfo
+structure "ii_Unique = false", since waiting for the outcome of a
+concurrent conflicting unique index insertion isn't useful, and can
+cause deadlocks.
+
+While I haven't really made my mind up, this design is extremely
+simple, and effectively tests IndexBuildHeapScan() at the same time as
+everything else. The addition of the bloom filter itself isn't
+trivial, but the code added to verify_nbtree.c is.
+
+The downside of going this way is that I cannot piggyback other types
+of heap verification on the IndexBuildHeapScan() scan. Still, perhaps
+it's worth it. Perhaps I should implement this bloom-filter-index-heap
+verification step as one extra option for the existing B-Tree
+verification functions. I may later add new verification functions
+that examine and verify the heap and related SLRUs alone.
+
+--
+Peter Geoghegan
+
+VMware vCenter Server
+https://www.vmware.com/
+<!-- horizontal-rule -->
+
+From: Michael Paquier <michael(dot)paquier(at)gmail(dot)com>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-09-27 08:45:19
+Message-ID: <CAB7nPqSUKppzvNSHY1OM_TdSj0UE18xNFCrOwPC3E8svq7Mb_Q@mail.gmail.com>
+
+On Thu, Sep 7, 2017 at 11:26 AM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> On Wed, Aug 30, 2017 at 9:29 AM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+>> On Wed, Aug 30, 2017 at 5:02 AM, Alvaro Herrera
+>> <alvherre(at)2ndquadrant(dot)com> wrote:
+>>> Eh, if you want to optimize it for the case where debug output is not
+>>> enabled, make sure to use ereport() not elog().  ereport()
+>>> short-circuits evaluation of arguments, whereas elog() does not.
+>>
+>> I should do that, but it's still not really noticeable.
+>
+> Since this patch has now bit-rotted, I attach a new revision, V2.
+> Apart from fixing some Makefile bitrot, this revision also makes some
+> small tweaks as suggested by Thomas and Alvaro. The documentation is
+> also revised and expanded, and now discusses practical aspects of the
+> set membership being tested using a Bloom filter, how that relates to
+> maintenance_work_mem, and so on.
+>
+> Note that this revision does not let the Bloom filter caller use their
+> own dynamic shared memory, which is something that Thomas asked about.
+> While that could easily be added, I think it should happen later. I
+> really just wanted to make sure that my Bloom filter was not in some
+> way fundamentally incompatible with Thomas' planned enhancements to
+> (parallel) hash join.
+
+I have signed up as a reviewer of this patch, and I have looked at the
+bloom filter implementation for now. This is the kind of facility that
+people have asked for on this list for many years.
+
+One first thing striking me is that there is no test for this
+implementation, which would be a base stone for other things, it would
+be nice to validate that things are working properly before moving on
+with 0002, and 0001 is a feature on its own. I don't think that it
+would be complicated to have a small module in src/test/modules which
+plugs in a couple of SQL functions on top of bloomfilter.h.
+
++#define MAX_HASH_FUNCS 10
+Being able to define the number of hash functions used at
+initialization would be nicer. Usually this number is kept way lower
+than the number of elements to check as part of a set, but I see no
+reason to not allow people to play with this API in a more extended
+way. You can then let your module decide what it wants to use.
+
++ * work_mem is sized in KB, in line with the general convention.
+In what is that a general convention? Using bytes would be more
+intuitive IMO.. Still I think that this could be removed, see below
+points.
+
++/*
++ * Hash function is taken from sdbm, a public-domain reimplementation of the
++ * ndbm database library.
++ */
+Reference link?
+
++   bitset_bytes = bitset_bits / BITS_PER_BYTE;
++   filter->bitset = palloc0(bitset_bytes);
++   filter->k_hash_funcs = optimal_k(bitset_bits, total_elems);
++   filter->seed = seed;
+I think that doing the allocation within the initialization phase is a
+mistake. Being able to use a DSA would be nice, but I predict as well
+cases where a module may want to have a bloom filter that persists as
+well across multiple transactions, so the allocation should be able to
+live across memory contexts. What I think you should do instead to
+make this bloom implementation more modular is to let the caller give
+a pointer to a memory area as well as its size. Then what bloom_init
+should do is to just initialize this area of memory with zeros. This
+approach would give a lot of freedom. Not linking a bloom definition
+to work_mem would be nice as well.
+
++   hashb = (filter->k_hash_funcs > 1 ? sdbmhash(elem, len) : 0);
+I am wondering if it would make sense to be able to enforce the hash
+function being used. The default does not look bad to me though, so we
+could live with that.
+
++typedef struct bloom_filter bloom_filter;
+Not allowing callers have a look at the structure contents is
+definitely the right approach.
+
+So, in my opinion, this bloom facility still needs more work.
+--
+Michael
+<!-- horizontal-rule -->
+
+From: Thomas Munro <thomas(dot)munro(at)enterprisedb(dot)com>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-09-29 03:34:09
+Message-ID: <CAEepm=0Dy53X1hG5DmYzmpv_KN99CrXzQBTo8gmiosXNyrx7+Q@mail.gmail.com>
+
+On Fri, Sep 29, 2017 at 4:17 PM, Michael Paquier
+<michael(dot)paquier(at)gmail(dot)com> wrote:
+>> As for DSM, I think that that can come later, and can be written by
+>> somebody closer to that problem. There can be more than one
+>> initialization function.
+>
+> I don't completely disagree with that, there could be multiple
+> initialization functions. Still, an advantage about designing things
+> right from the beginning with a set of correct APIs is that we don't
+> need extra things later and this will never bother module maintainers.
+> I would think that this utility interface should be minimal and
+> portable to maintain a long-term stance.
+
+FWIW I think if I were attacking that problem the first thing I'd
+probably try would be getting rid of that internal pointer
+filter->bitset in favour of a FLEXIBLE_ARRAY_MEMBER and then making
+the interface look something like this:
+
+extern size_t bloom_estimate(int64 total elems, int work_mem);
+extern void bloom_init(bloom_filter *filter, int64 total_elems, int work_mem);
+
+Something that allocates new memory as the patch's bloom_init()
+function does I'd tend to call 'make' or 'create' or 'new' or
+something, rather than 'init'.  'init' has connotations of being the
+second phase in an allocate-and-init pattern for me.  Then
+bloom_filt_make() would be trivially implemented on top of
+bloom_estimate() and bloom_init(), and bloom_init() could be used
+directly in DSM, DSA, traditional shmem without having to add any
+special DSM support.
+
+--
+Thomas Munro
+http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-09-29 17:29:04
+Message-ID: <CA+TgmoY0tKwisySRCQ0EVZ2gr0znU-bTmqrD2SuJ4eCdGUnABg@mail.gmail.com>
+
+On Thu, Sep 28, 2017 at 11:34 PM, Thomas Munro
+<thomas(dot)munro(at)enterprisedb(dot)com> wrote:
+> FWIW I think if I were attacking that problem the first thing I'd
+> probably try would be getting rid of that internal pointer
+> filter->bitset in favour of a FLEXIBLE_ARRAY_MEMBER and then making
+> the interface look something like this:
+>
+> extern size_t bloom_estimate(int64 total elems, int work_mem);
+> extern void bloom_init(bloom_filter *filter, int64 total_elems, int work_mem);
+
+Yes, that seems quite convenient and is by now an established coding pattern.
+
+I am also wondering whether this patch should consider
+81c5e46c490e2426db243eada186995da5bb0ba7 as a way of obtaining
+multiple hash values.  I suppose that's probably inferior to what is
+already being done on performance grounds, but I'll just throw out a
+mention of it here all the same in case it was overlooked or the
+relevance not spotted...
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-09-29 17:57:58
+Message-ID: <CAH2-Wzk7L5a6D8-kU_zh3eMzHkcRpMzkst=K9LBmrHbUkEHRpQ@mail.gmail.com>
+
+On Fri, Sep 29, 2017 at 10:29 AM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+> I am also wondering whether this patch should consider
+> 81c5e46c490e2426db243eada186995da5bb0ba7 as a way of obtaining
+> multiple hash values.  I suppose that's probably inferior to what is
+> already being done on performance grounds, but I'll just throw out a
+> mention of it here all the same in case it was overlooked or the
+> relevance not spotted...
+
+Well, we sometimes only want one hash value. This happens when we're
+very short on memory (especially relative to the estimated final size
+of the set), so it's a fairly common requirement. And, we have a
+convenient way to get a second independent uint32 hash function now
+(murmurhash32()).
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: A design for amcheck heapam verification
+Date: 2017-10-06 02:00:13
+Message-ID: <CAH2-WzkwnsPSiYBpa=M4LoZLpvD3zKvL1RLUWoqi_ifyfMMYDw@mail.gmail.com>
+
+On Fri, Sep 29, 2017 at 10:54 AM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+>> Something that allocates new memory as the patch's bloom_init()
+>> function does I'd tend to call 'make' or 'create' or 'new' or
+>> something, rather than 'init'.
+>
+> I tend to agree. I'll adopt that style in the next version. I just
+> didn't want the caller to have to manage the memory themselves.
+
+v3 of the patch series, attached, does it that way -- it adds a
+bloom_create(). The new bloom_create() function still allocates its
+own memory, but does so while using a FLEXIBLE_ARRAY_MEMBER. A
+separate bloom_init() function (that works with dynamic shared memory)
+could easily be added later, for the benefit of parallel hash join.
+
+Other notable changes:
+
+* We now support bloom filters that have bitsets of up to 512MB in
+size. The previous limit was 128MB.
+
+* We now use TransactionXmin for our AccessShareLock xmin cutoff,
+rather than calling GetOldestXmin(). This is the same cut-off used by
+xacts that must avoid broken hot chains for their earliest snapshot.
+This avoids a scan of the proc array, and allows more thorough
+verification, since GetOldestXmin() was overly restrictive here.
+
+* Expanded code comments describing the kinds of problems the new
+verification capability is expected to be good at catching.
+
+For example, there is now a passing reference to the CREATE INDEX
+CONCURRENTLY bug that was fixed back in February (it's given as an
+example of a more general problem -- faulty HOT safety assessment).
+With the new heapallindexed enhancement added by this patch, amcheck
+can be expected to catch that issue much of the time. We also go into
+heap-only tuple handling within IndexBuildHeapScan(). The way that
+CREATE INDEX tries to index the most recent tuple in a HOT chain
+(while locating the root tuple in the chain, to get the right heap TID
+for the index) has proven to be very useful as a smoke test while
+investigating HOT/VACUUM FREEZE bugs in the past couple of weeks [1].
+I believe it would have caught several historic MultiXact/recovery
+bugs, too. This all seems worth noting explicitly.
+
+[1] https://postgr.es/m/CAH2-Wznm4rCrhFAiwKPWTpEw2bXDtgROZK7jWWGucXeH3D1fmA@mail.gmail.com
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2017-12-07 19:37:23
+Message-ID: <CAH2-Wznm5ZOjS0_DJoWrcm9Us19gzbkm0aTKt5hHprvjHFVHpQ@mail.gmail.com>
+
+On Tue, Nov 28, 2017 at 9:54 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> On Tue, Nov 28, 2017 at 9:50 PM, Michael Paquier
+> <michael(dot)paquier(at)gmail(dot)com> wrote:
+>>> Would that address your concern? There would be an SQL interface, but
+>>> it would be trivial.
+>>
+>> That's exactly what I think you should do, and mentioned so upthread.
+>> A SQL interface can also show a good example of how developers can use
+>> this API.
+
+Attach revision, v5, adds a new test harness -- test_bloomfilter.
+
+This can be used to experimentally verify that the meets the well
+known "1% false positive rate with 9.6 bits per element" standard. It
+manages to do exactly that:
+
+postgres=# set client_min_messages = 'debug1';
+SET
+postgres=# SELECT test_bloomfilter(power => 23, nelements => 873813,
+seed => -1, tests => 3);
+DEBUG:  beginning test #1...
+DEBUG:  bloom_work_mem (KB): 1024
+DEBUG:  false positives: 8630 (rate: 0.009876, proportion bits set:
+0.517625, seed: 1373191603)
+DEBUG:  beginning test #2...
+DEBUG:  bloom_work_mem (KB): 1024
+DEBUG:  false positives: 8623 (rate: 0.009868, proportion bits set:
+0.517623, seed: 406665822)
+DEBUG:  beginning test #3...
+DEBUG:  bloom_work_mem (KB): 1024
+WARNING:  false positives: 8840 (rate: 0.010117, proportion bits set:
+0.517748, seed: 398116374)
+ test_bloomfilter
+------------------
+
+(1 row)
+
+Here, we repeat the same test 3 times, varying only the seed value
+used for each run.
+
+The last message is a WARNING because we exceed the 1% threshold
+(hard-coded into test_bloomfilter.c), though only by a tiny margin,
+due only to random variations in seed value. We round up to 10 bits
+per element for the regression tests. That's where the *actual*
+"nelements" argument comes from within the tests, so pg_regress tests
+should never see the WARNING (if they do, that counts as a failure).
+
+I've experimentally observed that we get the 1% false positive rate
+with any possible bitset when "nelements" works out at 9.6 bitset bits
+per element. Inter-run variation is tiny. With 50 tests, I didn't
+observe these same Bloom filter parameters produce a false positive
+rate that came near to 1.1%. 1.01% or 1.02% was about as bad as it
+got.
+
+There is a fairly extensive README, which I hope will clear up the
+theory behind the bloomfilter.c strategy on bitset size and false
+positives. Also, there was a regression that I had to fix in
+bloomfilter.c, in seeding. It didn't reliably cause variation in the
+false positives. And, there was bitrot with the documentation that I
+fixed up.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Michael Paquier <michael(dot)paquier(at)gmail(dot)com>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2017-12-12 05:35:24
+Message-ID: <CAB7nPqSWdXuNzxfCz6HfHJDV4-rYWUJoxAr5JW3qYDZgQXi_NQ@mail.gmail.com>
+
+On Fri, Dec 8, 2017 at 4:37 AM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> Here, we repeat the same test 3 times, varying only the seed value
+> used for each run.
+
+Thanks for the updated version! Looking at 0001, I have run a coverage
+test and can see all code paths covered, which is nice. It is also
+easier to check the correctness of the library. There are many ways to
+shape up such tests, you chose one we could live with.
+
+> The last message is a WARNING because we exceed the 1% threshold
+> (hard-coded into test_bloomfilter.c), though only by a tiny margin,
+> due only to random variations in seed value. We round up to 10 bits
+> per element for the regression tests. That's where the *actual*
+> "nelements" argument comes from within the tests, so pg_regress tests
+> should never see the WARNING (if they do, that counts as a failure).
+>
+> I've experimentally observed that we get the 1% false positive rate
+> with any possible bitset when "nelements" works out at 9.6 bitset bits
+> per element. Inter-run variation is tiny. With 50 tests, I didn't
+> observe these same Bloom filter parameters produce a false positive
+> rate that came near to 1.1%. 1.01% or 1.02% was about as bad as it
+> got.
+
+Nice. That's close to what I would expect with the sizing this is doing.
+
+> There is a fairly extensive README, which I hope will clear up the
+> theory behind the bloomfilter.c strategy on bitset size and false
+> positives. Also, there was a regression that I had to fix in
+> bloomfilter.c, in seeding. It didn't reliably cause variation in the
+> false positives. And, there was bitrot with the documentation that I
+> fixed up.
+
++   /*
++    * Generate random seed, or use caller's.  Seed should always be a positive
++    * value less than or equal to PG_INT32_MAX, to ensure that any random seed
++    * can be recreated through callerseed if the need arises.  (Don't assume
++    * that RAND_MAX cannot exceed PG_INT32_MAX.)
++    */
++   seed = callerseed < 0 ? random() % PG_INT32_MAX : callerseed;
+This could use pg_backend_random() instead.
+
++--
++-- These tests don't produce any interesting output, unless they fail.  For an
++-- explanation of the arguments, and the values used here, see README.
++--
++SELECT test_bloomfilter(power => 23,
++    nelements => 838861,
++    seed => -1,
++    tests => 1);
+This could also test the reproducibility of the tests with a fixed
+seed number and at least two rounds, a low number of elements could be
+more appropriate to limit the run time.
+
++   /*
++    * Aim for two bytes per element; this is sufficient to get a false
++    * positive rate below 1%, independent of the size of the bitset or total
++    * number of elements.  Also, if rounding down the size of the bitset to
++    * the next lowest power of two turns out to be a significant drop, the
++    * false positive rate still won't exceed 2% in almost all cases.
++    */
++   bitset_bytes = Min(bloom_work_mem * 1024L, total_elems * 2);
++   /* Minimum allowable size is 1MB */
++   bitset_bytes = Max(1024L * 1024L, bitset_bytes);
+I would vote for simplifying the initialization routine and just
+directly let the caller decide it. Are there implementation
+complications if this is not a power of two? I cannot guess one by
+looking at the code. I think that the key point is just to document
+that a false positive rate of 1% can be reached with just having
+9.6bits per elements, and that this factor can be reduced by 10 if
+adding 4.8 bits per elements. So I would expect people using this API
+are smart enough to do proper sizing. Note that some callers may
+accept even a larger false positive rate. In short, this basically
+brings us back to Thomas' point upthread with a size estimation
+routine, and an extra routine doing the initialization:
+https://www.postgresql.org/message-id/CAEepm=0Dy53X1hG5DmYzmpv_KN99CrXzQBTo8gmiosXNyrx7+Q@mail.gmail.com
+Did you consider it? Splitting the size estimation and the actual
+initialization has a lot of benefits in my opinion.
+
++/*
++ * What proportion of bits are currently set?
++ *
++ * Returns proportion, expressed as a multiplier of filter size.
++ *
+[...]
++ */
++double
++bloom_prop_bits_set(bloom_filter *filter)
+Instead of that, having a function that prints direct information
+about the filter's state would be enough with the real number of
+elements and the number of bits set in the filter. I am not sure that
+using rates is a good idea, sometimes rounding can cause confusion.
+--
+Michael
+<!-- horizontal-rule -->
+
+From: Andrey Borodin <x4mmm(at)yandex-team(dot)ru>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-01-11 10:14:06
+Message-ID: <049AE496-791B-4C0E-8ACB-43832F9FA2B8@yandex-team.ru>
+
+Hello!
+
+I like heapam verification functionality and use it right now. So, I'm planning to provide review for this patch, probably, this week.
+
+From my current use I have some thoughts on interface. Here's what I get.
+
+# select bt_index_check('messagefiltervalue_group_id_59490523e6ee451f',true);
+ERROR:  XX001: heap tuple (45,21) from table "messagefiltervalue" lacks matching index tuple within index "messagefiltervalue_group_id_59490523e6ee451f"
+HINT:  Retrying verification using the function bt_index_parent_check() might provide a more specific error.
+LOCATION:  bt_tuple_present_callback, verify_nbtree.c:1316
+Time: 45.668 ms
+
+# select bt_index_check('messagefiltervalue_group_id_59490523e6ee451f');
+bt_index_check
+----------------
+
+(1 row)
+Time: 32.873 ms
+
+# select bt_index_parent_check('messagefiltervalue_group_id_59490523e6ee451f');
+ERROR:  XX002: down-link lower bound invariant violated for index "messagefiltervalue_group_id_59490523e6ee451f"
+DETAIL:  Parent block=6259 child index tid=(1747,2) parent page lsn=4A0/728F5DA8.
+LOCATION:  bt_downlink_check, verify_nbtree.c:1188
+Time: 391194.113 ms
+
+Seems like new check is working 4 orders of magnitudes faster then bt_index_parent_check() and still finds my specific error that bt_index_check() missed.
+From this output I see that there is corruption, but cannot understand:
+1. What is the scale of corruption
+2. Are these corruptions related or not
+
+I think an interface to list all or top N error could be useful.
+
+> 14 дек. 2017 г., в 0:02, Peter Geoghegan <pg(at)bowt(dot)ie> написал(а):
+>>
+>> This could also test the reproducibility of the tests with a fixed
+>> seed number and at least two rounds, a low number of elements could be
+>> more appropriate to limit the run time.
+>
+> The runtime is already dominated by pg_regress overhead. As it says in
+> the README, using a fixed seed in the test harness is pointless,
+> because it won't behave in a fixed way across platforms. As long as we
+> cannot ensure deterministic behavior, we may as well fully embrace
+> non-determinism.
+I think that determinism across platforms is not that important as determinism across runs.
+
+Thanks for the amcheck! It is very useful.
+
+Best regards, Andrey Borodin.
+<!-- horizontal-rule -->
+
+From: Andrey Borodin <x4mmm(at)yandex-team(dot)ru>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-01-12 09:41:11
+Message-ID: <A08BC5DC-6659-48D0-B765-08E012F20E0C@yandex-team.ru>
+
+Hi, Peter!
+
+> 11 янв. 2018 г., в 15:14, Andrey Borodin <x4mmm(at)yandex-team(dot)ru> написал(а):
+> I like heapam verification functionality and use it right now. So, I'm planning to provide review for this patch, probably, this week.
+
+I've looked into the code and here's my review.
+
+The new functionality works and is useful right now. I believe it should be shipped in the Postgres box (currently, I install it with packet managers).
+The code is nice and well documented.
+
+I'd be happy, if I could pass argument like ErrorLevel, which would help me to estimate scale of corruption. Or any other way to list more than one error. But, clearly, this functionality is not necessary for this patch.
+Also, I couldn't find where is check that ensures that there is a heap tuple for every B-tree leaf tuple. Is it there?
+
+I've found few neatpicks in bloom filter:
+1. Choice of sdbmhash does not seems like a best option from my point of view. I'd stick with MurmurX, with any available X. Or anything doing 32-bit alligned computations. Hacks like (hash << 6) + (hash << 16) - hash are cool, but nowadays there is no point not to use hash * 65599.
+2.
++	bitset_bytes = Max(1024L * 1024L, bitset_bytes);
+bloom_work_mem was supposed to be the limit? Why we do not honor this limit?
+3.
++	filter = palloc0(offsetof(bloom_filter, bitset) +
++					 sizeof(unsigned char) * bitset_bytes);
+sizeof(unsigned char) == 1 by C standard
+4. function my_bloom_power() returns bit numers, then it's result is powered INT64CONST(1) << bloom_power; back. I'd stik with removing bits in a loop by while(target_bitset_bits & (target_bitset_bits-1)) { target_bitset_bits&=target_bitset_bits-1; } or something like that. Or, if we use code like sdbm hash, fallback to bithacks :) https://graphics.stanford.edu/~seander/bithacks.html#RoundUpPowerOf2
+5. I would implement k_hashed with the folllowing code:
+static void
+k_hashes(bloom_filter *filter, uint32 *hashes, unsigned char *elem, size_t len)
+{
+    uint64  hasha,
+            hashb;
+    int     i;
+
+    hasha = DatumGetUInt32(hash_any(elem, len));
+    hashb = (filter->k_hash_funcs > 1 ? sdbmhash(elem, len) : 0);
+
+    /*
+     * Mix seed value using XOR.  Mixing with addition instead would defeat the
+     * purpose of having a seed (false positives would never change for a given
+     * set of input elements).
+     */
+    hasha ^= filter->seed;
+
+    for (i = 0; i < filter->k_hash_funcs; i++)
+    {
+        /* Accumulate hash value for caller */
+        hashes[i] = (hasha + i * hashb + i) % filter->bitset_bits;
+    }
+}
+It produces almost same result (hashes 1..k-1 are +1'd), but uses a lot less % operations. Potential overflow is governed by uint64 type.
+
+That's all what I've found. I do not know did the patch had all necessary reviewers attention. Please, feel free to change status if you think that patch is ready. From my point of view, the patch is in a good shape.
+
+It was a pleasure to read amcheck code, thanks for writing it.
+
+Best regards, Andrey Borodin.
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-01-22 22:01:15
+Message-ID: <CAH2-WzmVKiwcNrhYFH9CTLLcmQTMH_xjW=AvxfDKAftmY47QKw@mail.gmail.com>
+
+On Thu, Jan 11, 2018 at 2:14 AM, Andrey Borodin <x4mmm(at)yandex-team(dot)ru> wrote:
+> I like heapam verification functionality and use it right now. So, I'm planning to provide review for this patch, probably, this week.
+
+Great!
+
+> Seems like new check is working 4 orders of magnitudes faster then bt_index_parent_check() and still finds my specific error that bt_index_check() missed.
+> From this output I see that there is corruption, but cannot understand:
+> 1. What is the scale of corruption
+> 2. Are these corruptions related or not
+
+I don't know the answer to either question, and I don't think that
+anyone else could provide much more certainty than that, at least when
+it comes to the general case. I think it's important to remember why
+that is.
+
+When amcheck raises an error, that really should be a rare,
+exceptional event. When I ran amcheck on Heroku's platform, that was
+what we found - it tended to be some specific software bug in all
+cases (turns out that Amazon's EBS is very reliable in the last few
+years, at least when it comes to avoiding silent data corruption). In
+general, the nature of those problems was very difficult to predict.
+
+The PostgreSQL project strives to provide a database system that never
+loses data, and I think that we generally do very well there. It's
+probably also true that (for example) Yandex have some very good DBAs,
+that take every reasonable step to prevent data loss (validating
+hardware, providing substantial redundancy at the storage level, and
+so on). We trust the system, and you trust your own operational
+procedures, and for the most part everything runs well, because you
+(almost) think of everything.
+
+I think that running amcheck at scale is interesting because its very
+general approach to validation gives us an opportunity to learn *what
+we were wrong about*. Sometimes the reasons will be simple, and some
+times they'll be complicated, but they'll always be something that we
+tried to account for in some way, and just didn't think of, despite
+our best efforts. I know that torn pages can happen, which is a kind
+of corruption -- that's why crash recovery replays FPIs. If I knew
+what problems amcheck might find, then I probably would have already
+found a way to prevent them from happening in the first place - there
+are limits to what we can predict. (Google "Ludic fallacy" for more
+information on this general idea.)
+
+I try to be humble about these things. Very complicated systems can
+have very complicated problems that stay around for a long time
+without being discovered. Just ask Intel. While it might be true that
+some people will use amcheck as the first line of defense, I think
+that it makes much more sense as the last line of defense. So, to
+repeat myself -- I just don't know.
+
+> I think an interface to list all or top N error could be useful.
+
+I think that it might be useful if you could specify a limit on how
+many errors you'll accept before giving up. I think that it's likely
+less useful than you think, though. Once amcheck detects even a single
+problem, all bets are off. Or at least any prediction that I might try
+to give you now isn't worth much. Theoretically, amcheck should
+*never* find any problem, which is actually what happens in the vast
+majority of real world cases. When it does find a problem, there
+should be some new lesson to be learned. If there isn't some new
+insight, then somebody somewhere is doing a bad job.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-01-22 23:22:05
+Message-ID: <CAH2-WzmFxtPmepZgPrkXkHK3hc0juFOdf2ZtYxt05iDtTuetFQ@mail.gmail.com>
+
+Hi,
+
+On Fri, Jan 12, 2018 at 1:41 AM, Andrey Borodin <x4mmm(at)yandex-team(dot)ru> wrote:
+> I've looked into the code and here's my review.
+>
+> The new functionality works and is useful right now. I believe it should be shipped in the Postgres box (currently, I install it with packet managers).
+> The code is nice and well documented.
+
+Thanks.
+
+> I'd be happy, if I could pass argument like ErrorLevel, which would help me to estimate scale of corruption. Or any other way to list more than one error. But, clearly, this functionality is not necessary for this patch.
+
+My previous remarks apply here, too. I don't know how to rate severity
+among error messages.
+
+> Also, I couldn't find where is check that ensures that there is a heap tuple for every B-tree leaf tuple. Is it there?
+
+No, there isn't, because that's inherently race-prone. This is not so
+bad. If you don't end up discovering a problem the other way around
+(going from the heap to the index/Bloom filter), then the only way
+that an index tuple pointing to the wrong place can go undetected is
+because there is a duplicate heap TID in the index, or the heap TID
+doesn't exist in any form.
+
+I actually prototyped a patch that makes bt_index_parent_check()
+detect duplicate heap TIDs in an index, by collecting heap TIDs from
+the index, sorting them, and scanning the sorted array. That seems
+like material for another patch, though.
+
+> I've found few neatpicks in bloom filter:
+> 1. Choice of sdbmhash does not seems like a best option from my point of view.
+
+I don't mind changing the second hash function, but I want to
+emphasize that this shouldn't be expected to make anything more than a
+very small difference. The bloom filter probes are slow because the
+memory accesses are random.
+
+There are many hash functions that would be suitable here, and not too
+many reasons to prefer one over the other. My choice was based on a
+desire for simplicity, and for something that seemed to be in
+widespread usage for a long time.
+
+> +       bitset_bytes = Max(1024L * 1024L, bitset_bytes);
+> bloom_work_mem was supposed to be the limit? Why we do not honor this limit?
+
+The minimum maintenance_work_mem setting is 1MB anyway.
+
+> 3.
+> +       filter = palloc0(offsetof(bloom_filter, bitset) +
+> +                                        sizeof(unsigned char) * bitset_bytes);
+> sizeof(unsigned char) == 1 by C standard
+
+I know. That's just what I prefer to do as a matter of style.
+
+> 4. function my_bloom_power() returns bit numers, then it's result is powered INT64CONST(1) << bloom_power; back. I'd stik with removing bits in a loop by while(target_bitset_bits & (target_bitset_bits-1)) { target_bitset_bits&=target_bitset_bits-1; } or something like that. Or, if we use code like sdbm hash, fallback to bithacks :) https://graphics.stanford.edu/~seander/bithacks.html#RoundUpPowerOf2
+
+my_bloom_power() is only called once per Bloom filter. So again, I
+think that this is not very important. Thomas Munro talked about using
+popcount() in another function, which is from the book Hacker's
+Delight. While I'm sure that these techniques have their use, they
+just don't seem to make sense when the alternative is simpler code
+that is only going to be executed at most once per verification
+operation anyway.
+
+>     for (i = 0; i < filter->k_hash_funcs; i++)
+>     {
+>         /* Accumulate hash value for caller */
+>         hashes[i] = (hasha + i * hashb + i) % filter->bitset_bits;
+>     }
+> }
+> It produces almost same result (hashes 1..k-1 are +1'd), but uses a lot less % operations. Potential overflow is governed by uint64 type.
+
+I prefer to be conservative, and to stick to what is described by
+Dillinger & Manolios as much as possible.
+
+> That's all what I've found. I do not know did the patch had all necessary reviewers attention. Please, feel free to change status if you think that patch is ready. From my point of view, the patch is in a good shape.
+
+Michael said he'd do more review. I generally feel this is close, though.
+
+Thanks for the review
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-02-05 20:55:20
+Message-ID: <CAH2-WzmDMgaf-T0adxAHVra2y3w5ubmWPStGL-UPnGx9+TT5CA@mail.gmail.com>
+
+On Mon, Jan 22, 2018 at 6:07 PM, Michael Paquier
+<michael(dot)paquier(at)gmail(dot)com> wrote:
+> Yep. I have provided the feedback I wanted for 0001 (no API change in
+> the bloom facility by the way :( ), but I still wanted to look at 0002
+> in depths.
+
+I don't see a point in adding complexity that no caller will actually
+use. It *might* become useful in the future, in which case it's no
+trouble at all to come up with an alternative initialization routine.
+
+Anyway, parallel CREATE INDEX added a new "scan" argument to
+IndexBuildHeapScan(), which caused this patch to bitrot. At a minimum,
+an additional NULL argument should be passed by amcheck. However, I
+have a better idea.
+
+ISTM that verify_nbtree.c should manage the heap scan itself, it the
+style of parallel CREATE INDEX. It can acquire its own MVCC snapshot
+for bt_index_check() (which pretends to be a CREATE INDEX
+CONCURRENTLY). There can be an MVCC snapshot acquired per index
+verified, a snapshot that is under the direct control of amcheck. The
+snapshot would be acquired at the start of verification on an index
+(when "heapallindex = true"), before the verification of the index
+structure even begins, and released at the very end of verification.
+Advantages of this include:
+
+1. It simplifies the code, and in particular lets us remove the use of
+TransactionXmin. Comments already say that this TransactionXmin
+business is a way of approximating our own MVCC snapshot acquisition
+-- why not *actually do* the MVCC snapshot acquisition, now that
+that's possible?
+
+2. It makes the code for bt_index_check() and bt_index_parent_check()
+essentially identical, except for varying
+IndexBuildHeapScan()/indexInfo parameters to match what CREATE INDEX
+itself does. The more we can outsource to IndexBuildHeapScan(), the
+better.
+
+3. It ensures that transactions that heapallindexed verify many
+indexes in one go are at no real disadvantage to transactions that
+heapallindexed verify a single index, since TransactionXmin going
+stale won't impact verification (we won't have to skip Bloom filter
+probes due to the uncertainty about what should be in the Bloom
+filter).
+
+4. It will make parallel verification easier in the future, which is
+something that we ought to make happen. Parallel verification would
+target a table with multiple indexes, and use a parallel heap scan. It
+actually looks like making this work would be fairly easy. We'd only
+need to copy code from nbtsort.c, and arrange for parallel workers to
+verify an index each ahead of the heap scan. (There would be multiple
+Bloom filters in shared memory, all of which parallel workers end up
+probing.)
+
+Thoughts?
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-02-08 01:56:50
+Message-ID: <CAH2-WznhneJxZdkbGbqaxeb9i0HRMCiaBAL=xvE6wkCiVpHeGw@mail.gmail.com>
+
+On Mon, Feb 5, 2018 at 12:55 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> Anyway, parallel CREATE INDEX added a new "scan" argument to
+> IndexBuildHeapScan(), which caused this patch to bitrot. At a minimum,
+> an additional NULL argument should be passed by amcheck. However, I
+> have a better idea.
+>
+> ISTM that verify_nbtree.c should manage the heap scan itself, it the
+> style of parallel CREATE INDEX. It can acquire its own MVCC snapshot
+> for bt_index_check() (which pretends to be a CREATE INDEX
+> CONCURRENTLY). There can be an MVCC snapshot acquired per index
+> verified, a snapshot that is under the direct control of amcheck. The
+> snapshot would be acquired at the start of verification on an index
+> (when "heapallindex = true"), before the verification of the index
+> structure even begins, and released at the very end of verification.
+
+Attached patch fixes the parallel index build bitrot in this way. This
+is version 6 of the patch.
+
+This approach resulted in a nice reduction in complexity:
+bt_index_check() and bt_index_parent_check() heapallindexed
+verification operations both work in exactly the same way now, except
+that bt_index_check() imitates a CREATE INDEX CONCURRENTLY (to match
+the heavyweight relation locks acquired). This doesn't really need to
+be explained as a special case anymore; bt_index_parent_check() is
+like an ordinary CREATE INDEX, without any additional "TransactionXmin
+heap tuple xmin recheck" complication.
+
+A further benefit is that this makes running bt_index_check() checks
+against many indexes more thorough, and easier to reason about. Users
+won't have to worry about TransactionXmin becoming very stale when
+many indexes are verified within a single command.
+
+I made the following additional, unrelated changes based on various feedback:
+
+* Faster modulo operations.
+
+Andrey Borodin suggested that I make k_hashes() do fewer modulo
+operations. While I don't want to change the algorithm to make this
+happen, the overhead has been reduced. Modulo operations are now
+performed through bitwise AND operations, which is possible only
+because the bitset size is always a power of two. Apparently this is a
+fairly common optimization for Bloom filters that use (enhanced)
+double-hashing; we might as well do it this way.
+
+I've really just transcribed the enhanced double hashing pseudo-code
+from the Georgia Tech/Dillinger & Manolios paper into C code, so no
+real change there; bloomfilter.c's k_hashes() is still closely based
+on "5.2 Enhanced Double Hashing" from that same paper. Experience
+suggests that we ought to be very conservative about developing novel
+hashing techniques. Paranoid, even.
+
+* New reference to the modulo bias effect.
+
+Michael Paquier wondered why the Bloom filter was always a
+power-of-two, which this addresses. (Of course, the "modulo bitwise
+AND" optimization I just mentioned is another reason to limit
+ourselves to power-of-two bitset sizes, albeit a new one.)
+
+* Removed sdbmhash().
+
+Michael also wanted to know more about sdbmhash(), due to some general
+concern about its quality. I realized that it is best to avoid adding
+a new general-purpose hash function, whose sole purpose is to be
+different to hash_any(), when I could instead use
+hash_uint32_extended() to get two 32-bit values all at once. Robert
+suggested this approach at one point, actually, but for some reason I
+didn't follow up until now.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Pavan Deolasee <pavan(dot)deolasee(at)gmail(dot)com>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-03-27 13:48:08
+Message-ID: <CABOikdMDr4r_MWwRSKhSZxNuQKi0JTHX6ANGWtAZMkZEDKBkEw@mail.gmail.com>
+
+On Tue, Mar 27, 2018 at 8:50 AM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+
+> On Fri, Mar 23, 2018 at 7:13 AM, Andrey Borodin <x4mmm(at)yandex-team(dot)ru>
+> wrote:
+> > I've just flipped patch to WoA. But if above issues will be fixed I
+> think that patch is ready for committer.
+>
+> Attached is v7, which has the small tweaks that you suggested.
+>
+> Thank you for the review. I hope that this can be committed shortly.
+>
+>
+Sorry for coming a bit too late on this thread, but I started looking at
+0002 patch.
+
+  *
++ * When index-to-heap verification is requested, a Bloom filter is used to
++ * fingerprint all tuples in the target index, as the index is traversed to
++ * verify its structure.  A heap scan later verifies the presence in the
+heap
++ * of all index tuples fingerprinted within the Bloom filter.
++ *
+
+Is that correct? Aren't we actually verifying the presence in the index of
+all
+heap tuples?
+
+[... 1 diff lines omitted ...]
+invariant_leq_nontarget_offset(BtreeCheckState *state,
+ static Page palloc_btree_page(BtreeCheckState *state, BlockNumber
+blocknum);
+
+ /*
+- * bt_index_check(index regclass)
++ * bt_index_check(index regclass, heapallindexed boolean)
+
+Can we come up with a better name for heapallindexed? May be
+"check_heapindexed"?
+
++
++ /*
++ * Register our own snapshot in !readonly case, rather than asking
++ * IndexBuildHeapScan() to do this for us later.  This needs to happen
++ * before index fingerprinting begins, so we can later be certain that
++ * index fingerprinting should have reached all tuples returned by
++ * IndexBuildHeapScan().
++ */
++ if (!state->readonly)
++ snapshot = RegisterSnapshot(GetTransactionSnapshot());
++ }
++
+
+So this looks safe. In !readonly mode, we take the snapshot *before*
+fingerprinting the index. Since we're using MVCC snapshot, any tuple which
+is
+visible to heapscan must be reachable via indexscan too. So we must find the
+index entry for every heap tuple returned by the scan.
+
+What I am not sure about is whether we can really examine an index which is
+valid but whose indcheckxmin hasn't crossed our xmin horizon? Notice that
+this
+amcheck might be running in a transaction block, probably in a
+repeatable-read
+isolation level and hence GetTransactionSnapshot() might actually return a
+snapshot which can't yet read the index consistently. In practice, this is
+quite unlikely, but I think we should check for that case if we agree that
+it
+could be a problem.
+
+The case with readonly mode is also interesting. Since we're scanning heap
+with
+SnapshotAny, heapscan may return us tuples which are RECENTLY_DEAD. So the
+question is: can this happen?
+
+- some concurrent index scan sees a heaptuple as DEAD and marks the index
+  entry as LP_DEAD
+- our index fingerprinting sees index tuple as LP_DEAD
+- our heap scan still sees the heaptuple as RECENTLY_DEAD
+
+Now that looks improbable given that we compute OldestXmin after our index
+fingerprinting was done i.e between step 2 and 3 and hence if a tuple looked
+DEAD to some OldestXmin/RecentGlobalXmin computed before we computed our
+OldestXmin, then surely our OldestXmin should also see the tuple DEAD. Or is
+there a corner case that we're missing?
+
+Are there any interesting cases around INSERT_IN_PROGRESS/DELETE_IN_PROGRESS
+tuples, especially if those tuples were inserted/deleted by our own
+transaction? It probably worth thinking.
+
+Apart from that, comments in IndexBuildHeapRangeScan() claim that the
+function
+is called only with ShareLock and above, which is no longer true. We should
+check if that has any side-effects. I can't think of any, but better to
+verify
+and update the comments to reflect new reality,
+
+The partial indexes look fine since the non-interesting tuples never get
+called
+back.
+
+One thing that worth documenting/noting is the fact that a !readonly check
+will
+run with a long-duration registered snapshot, thus holding OldestXmin back.
+Is
+there anything we can do to lessen that burden like telling other backends
+to
+ignore our xmin while computing OldestXmin (like vacuum does)?
+
+Thanks,
+Pavan
+
+--
+ Pavan Deolasee                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-03-27 21:18:18
+Message-ID: <CAH2-WznvLi3qbgPUeVWkLQ7wFTDwWq2YonB6dv2PeY63Ywh8Aw@mail.gmail.com>
+
+On Tue, Mar 27, 2018 at 6:48 AM, Pavan Deolasee
+<pavan(dot)deolasee(at)gmail(dot)com> wrote:
+> + * When index-to-heap verification is requested, a Bloom filter is used to
+> + * fingerprint all tuples in the target index, as the index is traversed to
+> + * verify its structure.  A heap scan later verifies the presence in the
+> heap
+> + * of all index tuples fingerprinted within the Bloom filter.
+> + *
+>
+> Is that correct? Aren't we actually verifying the presence in the index of
+> all
+> heap tuples?
+
+I think that you could describe it either way. We're verifying the
+presence of heap tuples in the heap that ought to have been in the
+index (that is, most of those that were fingerprinted).
+
+As I say above the callback routine bt_tuple_present_callback(), we
+blame any corruption on the heap, since that's more likely. It could
+actually be the index which is corrupt, though, in rare cases where it
+manages to pass the index structure tests despite being corrupt. This
+general orientation comes through in the comment that you asked about.
+
+> Can we come up with a better name for heapallindexed? May be
+> "check_heapindexed"?
+
+I don't think that that name is any better, and you're the first to
+mention it in almost a year. I'd rather leave it. The fact that it's a
+check is pretty clear from context.
+
+> What I am not sure about is whether we can really examine an index which is
+> valid but whose indcheckxmin hasn't crossed our xmin horizon? Notice that
+> this
+> amcheck might be running in a transaction block, probably in a
+> repeatable-read
+> isolation level and hence GetTransactionSnapshot() might actually return a
+> snapshot which can't yet read the index consistently. In practice, this is
+> quite unlikely, but I think we should check for that case if we agree that
+> it
+> could be a problem.
+
+You're right - there is a narrow window for REPEATABLE READ and
+SERIALIZABLE transactions. This is a regression in v6, the version
+removed the TransactionXmin test.
+
+I am tempted to fix this by calling GetLatestSnapshot() instead of
+GetTransactionSnapshot(). However, that has a problem of its own -- it
+won't work in parallel mode, and we're dealing with parallel
+restricted functions, not parallel unsafe functions. I don't want to
+change that to fix such a narrow issue. IMV, a better fix is to treat
+this as a serialization failure. Attached patch, which applies on top
+of v7, shows what I mean.
+
+I think that this bug is practically impossible to hit, because we use
+the xmin from the pg_index tuple during "is index safe to use?"
+indcheckxmin/TransactionXmin checks (the patch that I attached adds a
+similar though distinct check), which raises another question for a
+REPEATABLE READ xact. That question is: How is a REPEATABLE READ
+transaction supposed to see the pg_index entry to get the index
+relation's oid to call a verification function in the first place? My
+point is that there is no need for a more complicated solution than
+what I propose.
+
+Note that the attached patch doesn't update the existing comments on
+TransactionXmin, since I see this as a serialization error, which is a
+distinct thing -- I'm not actually doing anything with
+TransactionXmin.
+
+> The case with readonly mode is also interesting. Since we're scanning heap
+> with
+> SnapshotAny, heapscan may return us tuples which are RECENTLY_DEAD. So the
+> question is: can this happen?
+>
+> - some concurrent index scan sees a heaptuple as DEAD and marks the index
+>   entry as LP_DEAD
+> - our index fingerprinting sees index tuple as LP_DEAD
+> - our heap scan still sees the heaptuple as RECENTLY_DEAD
+>
+> Now that looks improbable given that we compute OldestXmin after our index
+> fingerprinting was done i.e between step 2 and 3 and hence if a tuple looked
+> DEAD to some OldestXmin/RecentGlobalXmin computed before we computed our
+> OldestXmin, then surely our OldestXmin should also see the tuple DEAD. Or is
+> there a corner case that we're missing?
+
+I don't think so. The way we compute OldestXmin for
+IndexBuildHeapRangeScan() is rather like a snapshot acquisition --
+GetOldestXmin() locks the proc array in shared mode. As you pointed
+out, the fact that it comes after everything else (fingerprinting)
+means that it must be equal to or later than what index scans saw,
+that allowed them to do the kill_prior_tuple() stuff (set LP_DEAD
+bits).
+
+The one exception is Hot Standby mode, where it's possible for the
+result of GetOldestXmin() (OldestXmin) to go backwards across
+successive calls. However, that's not a problem for us because
+readonly heapallindexed verification does not work in Hot Standby
+mode.
+
+> Are there any interesting cases around INSERT_IN_PROGRESS/DELETE_IN_PROGRESS
+> tuples, especially if those tuples were inserted/deleted by our own
+> transaction? It probably worth thinking.
+>
+> Apart from that, comments in IndexBuildHeapRangeScan() claim that the
+> function
+> is called only with ShareLock and above, which is no longer true. We should
+> check if that has any side-effects. I can't think of any, but better to
+> verify
+> and update the comments to reflect new reality,
+
+Those comments only seem to apply in the SnapshotAny/ShareLock case,
+which is what amcheck calls the readonly case. When amcheck does not
+have a ShareLock, it has an AccessShareLock on the heap relation
+instead, and we imitate CREATE INDEX CONCURRENTLY.
+
+IndexBuildHeapRangeScan() doesn't mention anything about CIC's heap
+ShareUpdateExclusiveLock (it just says SharedLock), because that lock
+strength doesn't have anything to do with IndexBuildHeapRangeScan()
+when it operates with an MVCC snapshot. I think that this means that
+this patch doesn't need to update comments within
+IndexBuildHeapRangeScan(). Perhaps that's a good idea, but it seems
+independent.
+
+> One thing that worth documenting/noting is the fact that a !readonly check
+> will
+> run with a long-duration registered snapshot, thus holding OldestXmin back.
+
+The simple fact that you have a long-running statement already implies
+that that'll happen, since that must have a snapshot that is at least
+as old as the first snapshot that the first call to bt_check_index()
+acquires. It's not a special case; it's exactly as bad as any
+statement that takes the same amount of time to execute.
+
+> Is
+> there anything we can do to lessen that burden like telling other backends
+> to
+> ignore our xmin while computing OldestXmin (like vacuum does)?
+
+I don't think so. The transaction involved is still an ordinary user
+transaction.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-03-29 00:49:10
+Message-ID: <CAH2-Wz=+Arq6subo=sMDsx8zWefzqfMn6CWgpNdyWyoxPJWikw@mail.gmail.com>
+
+On Wed, Mar 28, 2018 at 5:04 AM, Pavan Deolasee
+<pavan(dot)deolasee(at)gmail(dot)com> wrote:
+> Hmm Ok. It still sounds backwards to me, but then English is not my first or
+> even second language. "A heap scan later verifies the presence in the heap
+> of all index tuples fingerprinted" sounds as if we expect to find all
+> fingerprinted index tuples in the heap. But in reality, we check if all heap
+> tuples have a fingerprinted index tuple.
+
+Why don't we leave this to the committer that picks the patch up? I
+don't actually mind very much. I suspect that I am too close to the
+problem to be sure that I've explained it in the clearest possible
+way.
+
+>> You're right - there is a narrow window for REPEATABLE READ and
+>> SERIALIZABLE transactions. This is a regression in v6, the version
+>> removed the TransactionXmin test.
+>>
+>> I am tempted to fix this by calling GetLatestSnapshot() instead of
+>> GetTransactionSnapshot(). However, that has a problem of its own -- it
+>> won't work in parallel mode, and we're dealing with parallel
+>> restricted functions, not parallel unsafe functions. I don't want to
+>> change that to fix such a narrow issue. IMV, a better fix is to treat
+>> this as a serialization failure. Attached patch, which applies on top
+>> of v7, shows what I mean.
+>
+>
+> Ok. I am happy with that.
+
+Cool.
+
+> Well pg_index entry will be visible and should be visible. Otherwise how do
+> you even maintain a newly created index. I am not sure, but I guess we take
+> fresh MVCC snapshots for catalog searches, even in RR transactions.
+
+True, but that isn't what would happen with an SQL query that queries
+the system catalogs. That only applies to how the system catalogs are
+accessed internally, not how they'd almost certainly be accessed when
+using amcheck.
+
+>> > Are there any interesting cases around
+>> > INSERT_IN_PROGRESS/DELETE_IN_PROGRESS
+>> > tuples, especially if those tuples were inserted/deleted by our own
+>> > transaction? It probably worth thinking.
+>
+>
+> Anything here that you would like to check? I understand that you may see
+> such tuples only for catalog tables.
+
+I think that the WARNING ought to be fine. We shouldn't ever see it,
+but if we do it's probably due to a bug in an extension or something.
+It doesn't seem particularly likely that someone could ever insert
+into the table concurrently despite our having a ShareLock on the
+relation. Even with corruption.
+
+>> IndexBuildHeapRangeScan() doesn't mention anything about CIC's heap
+>> ShareUpdateExclusiveLock (it just says SharedLock), because that lock
+>> strength doesn't have anything to do with IndexBuildHeapRangeScan()
+>> when it operates with an MVCC snapshot. I think that this means that
+>> this patch doesn't need to update comments within
+>> IndexBuildHeapRangeScan(). Perhaps that's a good idea, but it seems
+>> independent.
+>
+>
+> Ok, I agree. But note that we are now invoking that code with
+> AccessShareLock() whereas the existing callers either use ShareLock or
+> ShareUpdateExclusiveLock. That's probably does not matter, but it's a change
+> worth noting.
+
+Fair point, even though the ShareUpdateExclusiveLock case isn't
+actually acknowledged by IndexBuildHeapRangeScan(). Can we leave this
+one up to the committer, too? I find it very hard to argue either for
+or against this, and I want to avoid "analysis paralysis" at this
+important time.
+
+> While that's true, I am thinking if there is anything we can do to stop this
+> a consistency-checking utility to create other non-trivial side effects on
+> the state of the database, even if that means we can not check all heap
+> tuples. For example, can there be a way by which we allow concurrent vacuum
+> or HOT prune to continue to prune away dead tuples, even if that means
+> running bt_check_index() is some specialised way (such as not allowing in a
+> transaction block) and the heap scan  might miss out some tuples? I don't
+> know answer to that, but given that sometimes bt_check_index() may take
+> hours if not days to finish, it seems worth thinking or at least documenting
+> the side-effects somewhere.
+
+That seems like a worthwhile goal for a heap checker that only checks
+the structure of the heap, rather than something that checks the
+consistency of an index against its table. Especially one that can run
+without a connection to the database, for things like backup tools,
+where performance is really important. There is certainly room for
+that. For this particular enhancement, the similarity to CREATE INDEX
+seems like an asset.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-03-30 01:18:34
+Message-ID: <20180330011834.4hnr7bhvid26zgpt@alap3.anarazel.de>
+
+Hi,
+
+On 2018-03-26 20:20:57 -0700, Peter Geoghegan wrote:
+> From ede1ba731dc818172a94adbb6331323c1f2b1170 Mon Sep 17 00:00:00 2001
+> From: Peter Geoghegan <pg(at)bowt(dot)ie>
+> Date: Thu, 24 Aug 2017 20:58:21 -0700
+> Subject: [PATCH v7 1/2] Add Bloom filter data structure implementation.
+>
+> A Bloom filter is a space-efficient, probabilistic data structure that
+> can be used to test set membership.  Callers will sometimes incur false
+> positives, but never false negatives.  The rate of false positives is a
+> function of the total number of elements and the amount of memory
+> available for the Bloom filter.
+>
+> Two classic applications of Bloom filters are cache filtering, and data
+> synchronization testing.  Any user of Bloom filters must accept the
+> possibility of false positives as a cost worth paying for the benefit in
+> space efficiency.
+>
+> This commit adds a test harness extension module, test_bloomfilter.  It
+> can be used to get a sense of how the Bloom filter implementation
+> performs under varying conditions.
+
+Maybe add a short paragraph explaining what this'll be used for soon.
+
+> @@ -12,7 +12,7 @@ subdir = src/backend/lib
+>  top_builddir = ../../..
+>  include $(top_builddir)/src/Makefile.global
+>
+> -OBJS = binaryheap.o bipartite_match.o dshash.o hyperloglog.o ilist.o \
+> -	   knapsack.o pairingheap.o rbtree.o stringinfo.o
+> +OBJS = binaryheap.o bipartite_match.o bloomfilter.o dshash.o hyperloglog.o \
+> +       ilist.o knapsack.o pairingheap.o rbtree.o stringinfo.o
+
+*NOT* for this patch: I really wonder whether we should move towards a
+style where there's only ever a single object per-line. Would make
+things like this easier to view and conflicts easier to resolve.
+
+> --- /dev/null
+> +++ b/src/backend/lib/bloomfilter.c
+> @@ -0,0 +1,304 @@
+> +/*-------------------------------------------------------------------------
+> + *
+> + * bloomfilter.c
+> + *		Space-efficient set membership testing
+> + *
+> + * A Bloom filter is a probabilistic data structure that is used to test an
+> + * element's membership of a set.
+
+s/of/in/?
+
+> False positives are possible, but false
+> + * negatives are not; a test of membership of the set returns either "possibly
+> + * in set" or "definitely not in set".  This can be very space efficient when
+> + * individual elements are larger than a few bytes, because elements are hashed
+> + * in order to set bits in the Bloom filter bitset.
+
+The second half of this paragraph isn't easy to understand.
+
+> + * Elements can be added to the set, but not removed.  The more elements that
+> + * are added, the larger the probability of false positives.  Caller must hint
+> + * an estimated total size of the set when its Bloom filter is initialized.
+> + * This is used to balance the use of memory against the final false positive
+> + * rate.
+
+s/its Bloom/the Bloom/?
+
+> + * The implementation is well suited to data synchronization problems between
+> + * unordered sets, especially where predictable performance is important and
+> + * some false positives are acceptable.
+
+I'm not finding "data synchronization" very descriptive. Makes me think
+of multi-threaded races and such.
+
+> +/*
+> + * Create Bloom filter in caller's memory context.  This should get a false
+> + * positive rate of between 1% and 2% when bitset is not constrained by memory.
+
+s/should/aims at/?
+
+> + * total_elems is an estimate of the final size of the set.  It ought to be
+> + * approximately correct, but we can cope well with it being off by perhaps a
+> + * factor of five or more.  See "Bloom Filters in Probabilistic Verification"
+> + * (Dillinger & Manolios, 2004) for details of why this is the case.
+
+I'd simplify the language here. I'd replace ought with should at the
+very least.  Replace we with "the bloom filter" or similar?
+
+> + * bloom_work_mem is sized in KB, in line with the general work_mem convention.
+> + * This determines the size of the underlying bitset (trivial bookkeeping space
+> + * isn't counted).  The bitset is always sized as a power-of-two number of
+> + * bits, and the largest possible bitset is 512MB.  The implementation rounds
+> + * down as needed.
+
+"as needed" should be expanded. Just say ~"Only the required amount of
+memory is allocated"?
+
+> +bloom_filter *
+> +bloom_create(int64 total_elems, int bloom_work_mem, uint32 seed)
+> +{
+> +	bloom_filter *filter;
+> +	int			bloom_power;
+> +	uint64		bitset_bytes;
+> +	uint64		bitset_bits;
+> +
+> +	/*
+> +	 * Aim for two bytes per element; this is sufficient to get a false
+> +	 * positive rate below 1%, independent of the size of the bitset or total
+> +	 * number of elements.  Also, if rounding down the size of the bitset to
+> +	 * the next lowest power of two turns out to be a significant drop, the
+> +	 * false positive rate still won't exceed 2% in almost all cases.
+> +	 */
+> +	bitset_bytes = Min(bloom_work_mem * 1024L, total_elems * 2);
+> +	/* Minimum allowable size is 1MB */
+> +	bitset_bytes = Max(1024L * 1024L, bitset_bytes);
+
+Some upcasting might be advisable, to avoid dangers of overflows?
+
+> +/*
+> + * Generate k hash values for element.
+> + *
+> + * Caller passes array, which is filled-in with k values determined by hashing
+> + * caller's element.
+> + *
+> + * Only 2 real independent hash functions are actually used to support an
+> + * interface of up to MAX_HASH_FUNCS hash functions; enhanced double hashing is
+> + * used to make this work.  The main reason we prefer enhanced double hashing
+> + * to classic double hashing is that the latter has an issue with collisions
+> + * when using power-of-two sized bitsets.  See Dillinger & Manolios for full
+> + * details.
+> + */
+> +static void
+> +k_hashes(bloom_filter *filter, uint32 *hashes, unsigned char *elem, size_t len)
+> +{
+> +	uint64		hash;
+> +	uint32		x, y;
+> +	uint64		m;
+> +	int			i;
+> +
+> +	/* Use 64-bit hashing to get two independent 32-bit hashes */
+> +	hash = DatumGetUInt64(hash_any_extended(elem, len, filter->seed));
+
+Hm. Is that smart given how some hash functions are defined? E.g. for
+int8 the higher bits aren't really that independent for small values:
+
+Datum
+hashint8(PG_FUNCTION_ARGS)
+{
+	/*
+	 * The idea here is to produce a hash value compatible with the values
+	 * produced by hashint4 and hashint2 for logically equal inputs; this is
+	 * necessary to support cross-type hash joins across these input types.
+	 * Since all three types are signed, we can xor the high half of the int8
+	 * value if the sign is positive, or the complement of the high half when
+	 * the sign is negative.
+	 */
+	int64		val = PG_GETARG_INT64(0);
+	uint32		lohalf = (uint32) val;
+	uint32		hihalf = (uint32) (val >> 32);
+
+	lohalf ^= (val >= 0) ? hihalf : ~hihalf;
+
+	return hash_uint32(lohalf);
+}
+
+Datum
+hashint8extended(PG_FUNCTION_ARGS)
+{
+	/* Same approach as hashint8 */
+	int64		val = PG_GETARG_INT64(0);
+	uint32		lohalf = (uint32) val;
+	uint32		hihalf = (uint32) (val >> 32);
+
+	lohalf ^= (val >= 0) ? hihalf : ~hihalf;
+
+	return hash_uint32_extended(lohalf, PG_GETARG_INT64(1));
+}
+
+> +/*
+> + * Calculate "val MOD m" inexpensively.
+> + *
+> + * Assumes that m (which is bitset size) is a power-of-two.
+> + *
+> + * Using a power-of-two number of bits for bitset size allows us to use bitwise
+> + * AND operations to calculate the modulo of a hash value.  It's also a simple
+> + * way of avoiding the modulo bias effect.
+> + */
+> +static inline uint32
+> +mod_m(uint32 val, uint64 m)
+> +{
+> +	Assert(m <= PG_UINT32_MAX + UINT64CONST(1));
+> +	Assert(((m - 1) & m) == 0);
+> +
+> +	return val & (m - 1);
+> +}
+
+What's up with the two different widths here?
+
+> @@ -0,0 +1,27 @@
+> +/*-------------------------------------------------------------------------
+> + *
+> + * bloomfilter.h
+> + *	  Space-efficient set membership testing
+> + *
+> + * Copyright (c) 2018, PostgreSQL Global Development Group
+> + *
+> + * IDENTIFICATION
+> + *    src/include/lib/bloomfilter.h
+> + *
+> + *-------------------------------------------------------------------------
+> + */
+> +#ifndef _BLOOMFILTER_H_
+> +#define _BLOOMFILTER_H_
+
+Names starting with an underscore followed by an uppercase letter are
+reserved. Yes, we have some already. No, we shouldn't introduce further ones.
+
+> From 71878742061500b969faf7a7cff3603d644c90ca Mon Sep 17 00:00:00 2001
+> From: Peter Geoghegan <pg(at)bowt(dot)ie>
+> Date: Tue, 2 May 2017 00:19:24 -0700
+> Subject: [PATCH v7 2/2] Add amcheck verification of indexes against heap.
+>
+> Add a new, optional capability to bt_index_check() and
+> bt_index_parent_check():  callers can check that each heap tuple that
+> ought to have an index entry does in fact have one.  This happens at the
+> end of the existing verification checks.
+
+And here we get back to why I last year though this interface is
+bad. Now this really can't properly described as a pure index check
+anymore, and we need to add the same functionality to multiple
+functions.
+
+> +--
+> +-- bt_index_check()
+> +--
+> +DROP FUNCTION bt_index_check(regclass);
+> +CREATE FUNCTION bt_index_check(index regclass,
+> +    heapallindexed boolean DEFAULT false)
+> +RETURNS VOID
+> +AS 'MODULE_PATHNAME', 'bt_index_check'
+> +LANGUAGE C STRICT PARALLEL RESTRICTED;
+
+This breaks functions et al referencing the existing function. Also, I
+don't quite recall the rules, don't we have to drop the function from
+the extension first?
+
+>  /*
+> - * bt_index_check(index regclass)
+> + * bt_index_check(index regclass, heapallindexed boolean)
+>   *
+>   * Verify integrity of B-Tree index.
+>   *
+>   * Acquires AccessShareLock on heap & index relations.  Does not consider
+> - * invariants that exist between parent/child pages.
+> + * invariants that exist between parent/child pages.  Optionally verifies
+> + * that heap does not contain any unindexed or incorrectly indexed tuples.
+>   */
+>  Datum
+>  bt_index_check(PG_FUNCTION_ARGS)
+>  {
+>  	Oid			indrelid = PG_GETARG_OID(0);
+> +	bool		heapallindexed = false;
+>
+> -	bt_index_check_internal(indrelid, false);
+> +	if (PG_NARGS() == 2)
+> +		heapallindexed = PG_GETARG_BOOL(1);
+> +
+> +	bt_index_check_internal(indrelid, false, heapallindexed);
+>
+>  	PG_RETURN_VOID();
+>  }
+
+Given the PG_NARGS() checks I don't understand why don't just create a
+separate two-argument SQL function above? If you rely on the default
+value you don't need it anyway?
+
+> +	/*
+> +	 * * Heap contains unindexed/malformed tuples check *
+> +	 */
+
+I'd reorder this to "Check whether heap contains ...".
+
+> +	if (state->heapallindexed)
+> +	{
+> +		IndexInfo  *indexinfo = BuildIndexInfo(state->rel);
+> +		HeapScanDesc scan;
+> +
+> +		/*
+> +		 * Create our own scan for IndexBuildHeapScan(), like a parallel index
+> +		 * build.  We do things this way because it lets us use the MVCC
+> +		 * snapshot we acquired before index fingerprinting began in the
+> +		 * !readonly case.
+> +		 */
+
+I'd shorten the middle part out, so it's "IndexBuildHeapScan(), so we
+can register an MVCC snapshot acquired before..."
+
+> +		scan = heap_beginscan_strat(state->heaprel, /* relation */
+> +									snapshot,	/* snapshot */
+> +									0,	/* number of keys */
+> +									NULL,	/* scan key */
+> +									true,	/* buffer access strategy OK */
+> +									true);	/* syncscan OK? */
+> +
+> +		/*
+> +		 * Scan will behave as the first scan of a CREATE INDEX CONCURRENTLY
+> +		 * behaves when only AccessShareLock held.  This is really only needed
+> +		 * to prevent confusion within IndexBuildHeapScan() about how to
+> +		 * interpret the state we pass.
+> +		 */
+> +		indexinfo->ii_Concurrent = !state->readonly;
+
+That's not very descriptive.
+
+> +		/* Fingerprint leaf page tuples (those that point to the heap) */
+> +		if (state->heapallindexed && P_ISLEAF(topaque) && !ItemIdIsDead(itemid))
+> +			bloom_add_element(state->filter, (unsigned char *) itup,
+> +							  IndexTupleSize(itup));
+
+So, if we didn't use IndexBuildHeapScan(), we could also check whether
+dead entries at least have a corresponding item on the page, right? I'm
+not asking to change, mostly curious.
+
+> +/*
+> + * Per-tuple callback from IndexBuildHeapScan, used to determine if index has
+> + * all the entries that definitely should have been observed in leaf pages of
+> + * the target index (that is, all IndexTuples that were fingerprinted by our
+> + * Bloom filter).  All heapallindexed checks occur here.
+
+The last sentence isn't entirely fully true ;), given that we check for
+the bloom insertion above. s/checks/verification/?
+
+We should be able to get this into v11...
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-03-31 01:11:50
+Message-ID: <CAH2-Wzn_SAQLfyKtd7wnHcB5fNvfLGb_Hy==JObAG98PgwhBQg@mail.gmail.com>
+
+On Thu, Mar 29, 2018 at 7:42 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+>> We should be able to get this into v11...
+>
+> That's a relief. Thanks.
+
+I have a new revision lined up. I won't send anything to the list
+until you clear up what you meant in those few cases where it seemed
+unclear.
+
+I also acted on some of the feedback from Pavan, which I'd previously
+put off/deferred. It seemed like there was no reason not to do it his
+way when it came to minor stylistic points that were non-issues to me.
+
+Finally, I added something myself:
+
+ 745         /*
+ 746          * lp_len should match the IndexTuple reported length
+exactly, since
+ 747          * lp_len is completely redundant in indexes, and both
+sources of tuple
+ 748          * length are MAXALIGN()'d.  nbtree does not use lp_len all that
+ 749          * frequently, and is surprisingly tolerant of corrupt
+lp_len fields.
+ 750          */
+ 751         if (tupsize != ItemIdGetLength(itemid))
+ 752             ereport(ERROR,
+ 753                     (errcode(ERRCODE_INDEX_CORRUPTED),
+ 754                      errmsg("index tuple size does not equal
+lp_len in index \"%s\"",
+ 755                             RelationGetRelationName(state->rel)),
+ 756                      errdetail_internal("Index tid=(%u,%u) tuple
+size=%zu lp_len=%u page lsn=%X/%X.",
+ 757                                         state->targetblock, offset,
+ 758                                         tupsize, ItemIdGetLength(itemid),
+ 759                                         (uint32) (state->targetlsn >> 32),
+ 760                                         (uint32) state->targetlsn),
+ 761                      errhint("This could be a torn page problem")));
+
+It seems to me that we should take the opportunity to verify each
+tuple's IndexTupleSize() value, now that we'll be using it directly.
+There happens to be an easy way to do that, so why not just do it?
+
+This is unlikely to find an error that we wouldn't have detected
+anyway, even without using the new heapallindexed option. However, it
+seems likely that this error message is more accurate in the real
+world cases where it will be seen. A torn page can leave us with a
+page image that looks surprisingly not-so-corrupt.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-03-31 21:56:06
+Message-ID: <20180331215606.f2rjezcnzo4fiwgn@alap3.anarazel.de>
+
+On 2018-03-31 11:27:14 -0700, Peter Geoghegan wrote:
+> On Fri, Mar 30, 2018 at 7:04 PM, Andres Freund <andres(at)anarazel(dot)de> wrote:
+> > I'm just saying that there should be two functions here, rather than dropping the old definition, and creating s new one with a default argument.
+>
+> So you're asking for something like bt_index_check_heap() +
+> bt_index_parent_check_heap()? Or, are you talking about function
+> overloading?
+
+The latter. That addresses my concerns about dropping the function and
+causing issues due to dependencies.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-03-31 23:56:30
+Message-ID: <CAH2-Wzk_AOyvefcfPf_8bBoxqJ0+DVaosu+1yD6=F42q3Kwo1w@mail.gmail.com>
+
+On Sat, Mar 31, 2018 at 3:15 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+>> WFM. I have all the information I need to produce the next revision now.
+>
+> I might as well post this one first. I'll have 0002 for you in a short while.
+
+Attached is 0002 -- the amcheck enhancement itself. As requested by
+Andres, this adds a new overloaded set of functions, rather than
+dropping and recreating functions to change their signature.
+
+I'm pretty sure that avoiding issues with dependencies by using this
+approach is unprecedented, so I had to use my own judgement on how to
+deal with a couple of things. I decided not to create a new C symbol
+for the new function versions, preferring to leave it to the existing
+PG_NARGS() tests. I guess this was probably what you intended I should
+do, based on your "Given the PG_NARGS() checks..." remark. I also
+chose to not document the single argument functions in the docs. I
+suppose that we should consider these to be implementation details of
+a work-around for dependency breakage, something that doesn't need to
+be documented. That's a bit like how we don't document functions
+within certain extensions that are designed just to get called within
+a view definition. I don't feel strongly about it, though.
+
+No other changes to report. I did mention that this would have a few
+small changes yesterday; no need to repeat the details now.
+
+Thanks
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-04-01 03:25:24
+Message-ID: <CAH2-Wz=W-Y5h6Qqw_4Zq4kEs3TWUvbzKaQCC85xktzvyqVf0QA@mail.gmail.com>
+
+On Sat, Mar 31, 2018 at 8:09 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> I was thinking of using rint(), which is what you get if you call
+> round(float8) from SQL.
+
+Attached patch does it that way. Note that there are float/int cast
+regression tests that ensure that rint() behaves consistently on
+supported platforms -- see commit 06bf0dd6.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: [HACKERS] A design for amcheck heapam verification
+Date: 2018-04-01 03:32:04
+Message-ID: <20180401033204.gmdut22dwpnfbb4z@alap3.anarazel.de>
+
+On 2018-03-31 20:25:24 -0700, Peter Geoghegan wrote:
+> On Sat, Mar 31, 2018 at 8:09 PM, Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> > I was thinking of using rint(), which is what you get if you call
+> > round(float8) from SQL.
+>
+> Attached patch does it that way. Note that there are float/int cast
+> regression tests that ensure that rint() behaves consistently on
+> supported platforms -- see commit 06bf0dd6.
+
+LGTM, pushed.  Closing CF entry. Yay!   Only 110 to go.
+
+- Andres

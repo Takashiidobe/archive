@@ -1,0 +1,984 @@
+---
+title: WAL-Logging PostgreSQL MultiXact Truncation
+topic: Database systems
+author: 5 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/20150621192409.GA4797@alap3.anarazel.de/
+---
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Rework the way multixact truncations work
+Date: 2015-06-21 19:24:09
+Message-ID: <20150621192409.GA4797@alap3.anarazel.de>
+
+Hi,
+
+As discussed on list, over IM and in person at pgcon I want to make
+multixact truncations be WAL logged to address various bugs.
+
+Since that's a comparatively large and invasive change I thought it'd be
+a good idea to start a new thread instead of burying it in a already
+long thread.
+
+Here's the commit message which hopefully explains what's being changed
+and why:
+
+    Rework the way multixact truncations work.
+
+    The fact that multixact truncations are not WAL logged has caused a fair
+    share of problems. Amongst others it requires to do computations during
+    recovery while the database is not in a consistent state, delaying
+    truncations till checkpoints, and handling members being truncated, but
+    offset not.
+
+    We tried to put bandaids on lots of these issues over the last years,
+    but it seems time to change course. Thus this patch introduces WAL
+    logging for truncation, even in the back branches.
+
+    This allows:
+    1) to perform the truncation directly during VACUUM, instead of delaying it
+       to the checkpoint.
+    2) to avoid looking at the offsets SLRU for truncation during recovery,
+       we can just use the master's values.
+    3) simplify a fair amount of logic to keep in memory limits straight,
+       this has gotten much easier
+
+    During the course of fixing this a bunch of bugs had to be fixed:
+    1) Data was not purged from memory the member's slru before deleting
+       segments. This happend to be hard or impossible to hit due to the
+       interlock between checkpoints and truncation.
+    2) find_multixact_start() relied on SimpleLruDoesPhysicalPageExist - but
+       that doesn't work for offsets that haven't yet been flushed to
+       disk. Flush out before running to fix. Not pretty, but it feels
+       slightly safer to only make decisions based on on-disk state.
+
+    To handle the case of an updated standby replaying WAL from a not-yet
+    upgraded primary we have to recognize that situation and use "old style"
+    truncation (i.e. looking at the SLRUs) during WAL replay. In contrast to
+    before this now happens in the startup process, when replaying a
+    checkpoint record, instead of the checkpointer. Doing this in the
+    restartpoint was incorrect, they can happen much later than the original
+    checkpoint, thereby leading to wraparound. It's also more in line to how
+    the WAL logging now works.
+
+    To avoid "multixact_redo: unknown op code 48" errors standbys should be
+    upgraded before primaries. This needs to be expressed clearly in the
+    release notes.
+
+    Backpatch to 9.3, where the use of multixacts was expanded. Arguably
+    this could be backpatched further, but there doesn't seem to be
+    sufficient benefit to outweigh the risk of applying a significantly
+    different patch there.
+
+I've tested this a bunch, including using a newer standby against a
+older master and such. What I have yet to test is that the concurrency
+protections against multiple backends truncating at the same time are
+correct.
+
+It'd be very welcome to see some wider testing and review on this.
+
+I've attached three commits:
+0001: Add functions to burn through multixacts - that should get its own file.
+0002: Lower the lower bound limits for *_freeze_max_age - I think we should
+      just do that. There really is no reason for the current limits
+      and they make testing hard and force space wastage.
+0003: The actual truncation patch.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-06-29 19:48:40
+Message-ID: <20150629194840.GH20882@alap3.anarazel.de>
+
+Hi,
+
+I'm still working on this patch. I found a bunch of issues. Non of them
+super critical and some pre-existing; but nonetheless I don't feel like
+it's ready to push yet. So we'll have the first alpha without those
+fixes :(
+
+The biggest issues so far are:
+
+* There's, both in the posted patch and as-is in all the branches, a lot
+  of places that aren't actually safe against a concurrent truncation. A
+  bunch of places grab oldestMultiXactId with an lwlock held, release
+  it, and then make decisions based on that.
+
+  A bunch of places (including the find_multixact_start callsites) is
+  actually vulnerable to that, for a bunch of others it's less likely to
+  be a problem.  All callers of GetMultiXactIdMembers() are vulnerable,
+  but with the exception of pg_get_multixact_members() they'll never
+  pass in a value that's older than the new oldest member value.
+
+  That's a problem for the current branches. Afaics that can lead to a
+  useless round of emergency autovacs via
+  SetMultiXactIdLimit()->SetOffsetVacuumLimit().
+
+  SetOffsetVacuumLimit() can protect easily agains that by taking the
+  new MultiXactTruncationLock lock. We could do the same for
+  pg_get_multixact_members() - afaics the only caller that'll look up too
+  old values otherwise - but I don't think it matters, you'll get a
+  slightly obscure error if you access a too old xact that's just being
+  truncated away and that is that.
+
+* There was no update of the in-memory oldest* values when replaying a
+  truncation. That's problematic if a standby is promoted after
+  replaying a truncation record, but before a following checkpoint
+  record. This would be fixed by an emergency autovacuum, but that's
+  obviously not nice. Trivial to fix.
+
+* The in-memory oldest values were updated *after* the truncation
+  happened. It's unlikely to matter in reality, but it's safer to
+  update them before, so a concurrent GetMultiXactIdMembers() of stuff
+  from before the truncation will get the proper error.
+
+* PerformMembersTruncation() probably confused Alvaro because it wasn't
+  actually correct - there's no need to have the segment containing old
+  oldestOffset (in contrast to oldestOffsetAlive) survive. Except
+  leaking a segment that's harmless, but obviously not desirable.
+
+Additionally I'm changing some stuff, some requested by review:
+* xl_multixact_truncate's members are now called
+  (start|end)Trunc(Off|Memb)
+* (start|end)TruncOff have the appropriate type now
+* typo fixes
+* comment improvements
+* pgindent
+
+New version attached.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-07-05 18:20:11
+Message-ID: <CA+TgmoZxE6F1AsgOMi2thbYwEenR9-EjPW3B_Zbb5jVimnjfSA@mail.gmail.com>
+
+On Thu, Jul 2, 2015 at 2:28 PM, Andres Freund <andres(at)anarazel(dot)de> wrote:
+> On 2015-07-02 13:58:45 -0400, Robert Haas wrote:
+>> On Thu, Jul 2, 2015 at 11:52 AM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+>> > Will look at 0003 next.
+>>
+>> +        appendStringInfo(buf, "offsets [%u, %u), members [%u, %u)",
+>>
+>> I don't think we typically use this style for notating intervals.
+>
+> I don't think we really have a very consistent style for xlog messages -
+> this seems to describe the meaning accurately?
+
+Although I realize this is supposed to be interval notation, I'm not
+sure everyone will immediately figure that out.  I believe it has
+created some confusion in the past.  I'm not going to spend a lot of
+time arguing with you about it, but I'd do something else, like
+offsets from %u stop before %u, members %u stop before %u.
+
+>> [several good points]
+>
+>> +                    (errmsg("performing legacy multixact truncation,
+>> upgrade master")));
+>>
+>> This message needs work.  I'm not sure exactly what it should say, but
+>> I'm pretty sure that's not clear enough.
+>>
+>> I seriously, seriously doubt that it is a good idea to perform the
+>> legacy truncation from MultiXactAdvanceOldest() rather than
+>> TruncateMultiXact().
+>
+> But where should TruncateMultiXact() be called from? I mean, we could
+> move the logic from inside MultiXactAdvanceOldest() to some special case
+> in the replay routine, but what'd be the advantage?
+
+I think you should call it from where TruncateMultiXact() is being
+called from today.  Doing legacy truncations from a different place
+than we're currently doing them just gives us more ways to be wrong.
+
+>> The checkpoint hasn't really happened at that point yet; you might
+>> truncate away stuff, then crash before the checkpoint is complete, and
+>> then we you restart recovery, you've got trouble.
+>
+> We're only talking about restartpoints here, right? And I don't see the
+> problem - we don't read the slru anymore until the end of recovery, and
+> the end of recovery can't happen before reaching the minimum revovery
+> location?
+
+You're still going to have to read the SLRU for as long as you are
+doing legacy truncations, at least.
+
+>> If TruncateMultiXact() fails to acquire MultiXactTruncationLock right
+>> away, does it need to wait, or could it ConditionalAcquire and bail
+>> out if the lock isn't obtained?
+>
+> That seems like premature optimization to me. And one that's not that
+> easy to do correctly - what if the current caller actually has a new,
+> lower, minimum mxid?
+
+Doesn't the next truncation just catch up?  But sure, I agree this is
+inessential (and maybe better left alone for now).
+
+>> I'm not convinced that it's a good idea to remove
+>> lastCheckpointedOldest and replace it with nothing.  It seems like a
+>> very good idea to have two separate pieces of state in shared memory:
+>
+>> - The oldest offset that we think anyone might need to access to make
+>> a visibility check for a tuple.
+>> - The oldest offset that we still have on disk.
+>>
+>> The latter would now need to be called something else, not
+>> lastCheckpointedOldest, but I think it's still good to have it.
+>
+>> Otherwise, I don't see how you protect against the on-disk state
+>> wrapping around before you finish truncating, and then maybe
+>> truncation eats something that was busy getting reused.
+>
+> Unless I miss something the stop limits will prevent that from
+> happening? SetMultiXactIdLimit() is called only *after* the truncation
+> has finished?
+
+Hmm, that might be, I'd have to reread the patch.  The reason we
+originally had it this way was because VACUUM was updating the limit
+and then checkpoint was truncating, but now I guess vacuum + truncate
+happen so close together that you might only need one value.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-07-05 18:28:48
+Message-ID: <20150705182848.GH24494@alap3.anarazel.de>
+
+(quick answer, off now)
+
+On 2015-07-05 14:20:11 -0400, Robert Haas wrote:
+> On Thu, Jul 2, 2015 at 2:28 PM, Andres Freund <andres(at)anarazel(dot)de> wrote:
+> > On 2015-07-02 13:58:45 -0400, Robert Haas wrote:
+> >> I seriously, seriously doubt that it is a good idea to perform the
+> >> legacy truncation from MultiXactAdvanceOldest() rather than
+> >> TruncateMultiXact().
+> >
+> > But where should TruncateMultiXact() be called from? I mean, we could
+> > move the logic from inside MultiXactAdvanceOldest() to some special case
+> > in the replay routine, but what'd be the advantage?
+>
+> I think you should call it from where TruncateMultiXact() is being
+> called from today.  Doing legacy truncations from a different place
+> than we're currently doing them just gives us more ways to be wrong.
+
+The problem with that is that the current location is just plain
+wrong. Restartpoints can be skipped (due different checkpoint segments
+settings), may not happen at all (pending incomplete actions), and can
+just be slowed down.
+
+That's a currently existing bug that's easy to reproduce.
+
+> >> The checkpoint hasn't really happened at that point yet; you might
+> >> truncate away stuff, then crash before the checkpoint is complete, and
+> >> then we you restart recovery, you've got trouble.
+> >
+> > We're only talking about restartpoints here, right? And I don't see the
+> > problem - we don't read the slru anymore until the end of recovery, and
+> > the end of recovery can't happen before reaching the minimum revovery
+> > location?
+>
+> You're still going to have to read the SLRU for as long as you are
+> doing legacy truncations, at least.
+
+I'm not following. Sure, we read the SLRUs as we do today. But, in
+contrast to the current positioning in recovery, with the patch they're
+done at pretty much the same point on the standby as on the primary
+today?
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-22 13:20:01
+Message-ID: <20150922132001.GB12446@alap3.anarazel.de>
+
+On 2015-09-21 16:36:03 +0200, Andres Freund wrote:
+> Agreed. I'll update the patch.
+
+Here's updated patches against master. These include the "legacy"
+truncation support. There's no meaningful functional differences in this
+version except addressing the review comments that I agreed with, and a
+fair amount of additional polishing.
+
+I've not:
+* removed legacy truncation support
+* removed SimpleLruFlush() from find_multixact_start() - imo it's easier
+  to reason about the system when the disk state is in sync with the in
+  memory state.
+* removed the interval syntax from debug messages and xlogdump - they're
+  a fair bit more concise and the target audience of those will be able
+  to figure it out.
+* unsplit DetermineSafeOldestOffset & SetOffsetVacuumLimit - imo the
+  separate functions don't make sense anymore now that limits and
+  truncations aren't as separate anymore.
+
+What I've tested is the following:
+* continous burning of multis, both triggered via members and offsets
+* a standby keeping up when the primary is old
+* a standby keeping up when the primary is new
+* basebackups made while a new primary is under load
+* verified that we properly PANIC when a truncation record is replayed
+  in an old standby.
+
+Does anybody have additional tests in mind?
+
+I plan to push 0002 fairly soon, it seemed to be pretty
+uncontroversial. I'll then work tomorrow afternoon on producing branch
+specific versions of 0003 and on producing 0004 removing all the legacy
+stuff for 9.5 & master.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-22 17:38:58
+Message-ID: <CA+TgmoYMOxStg384hPc-r90D1g1b2CPSF8uO4CYQ3SBnpxK5GA@mail.gmail.com>
+
+On Tue, Sep 22, 2015 at 9:20 AM, Andres Freund <andres(at)anarazel(dot)de> wrote:
+> On 2015-09-21 16:36:03 +0200, Andres Freund wrote:
+>> Agreed. I'll update the patch.
+>
+> Here's updated patches against master. These include the "legacy"
+> truncation support. There's no meaningful functional differences in this
+> version except addressing the review comments that I agreed with, and a
+> fair amount of additional polishing.
+
+0002 looks fine.
+
+Regarding 0003, I'm still very much not convinced that it's a good
+idea to apply this to 9.3 and 9.4.  This patch changes the way we do
+truncation in those older releases; instead of happening at a
+restartpoint, it happens when oldestMultiXid advances.  I admit that I
+don't see a specific way that that can go wrong, but there are so many
+different old versions with slightly different multixact truncation
+behaviors that it seems very hard to be sure that we're not going to
+make things worse rather than better by introducing yet another
+approach to the problem.  I realize that you disagree and will
+probably commit this to those branches anyway. But I want it to be
+clear that I don't endorse that.
+
+I wish more people were paying attention to these patches.  These are
+critical data-corrupting bugs, the code in question is very tricky,
+it's been majorly revised multiple times, and we're revising it again.
+And nobody except me and Andres is looking at this, and I'm definitely
+not smart enough to get this all right.
+
+Other issues:
+- If SlruDeleteSegment fails in unlink(), shouldn't we at the very
+least log a message?  If that file is still there when we loop back
+around, it's going to cause a failure, I think.
+
+Assorted minor nitpicking:
+- "happend" is misspelled in the commit message for 0003
+- "in contrast to before" should have a comma after it, also in that
+commit message
+- "how far the next members wraparound is away" -> "how far away the
+next members wraparound is"
+- "seing" -> "seeing"
+- "Upgrade the primary," -> "Upgrade the primary;"
+- "toMultiXact" -> "to MultiXact"
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-22 17:56:51
+Message-ID: <20150922175651.GE295765@alvherre.pgsql>
+
+Robert Haas wrote:
+
+> Regarding 0003, I'm still very much not convinced that it's a good
+> idea to apply this to 9.3 and 9.4.  This patch changes the way we do
+> truncation in those older releases; instead of happening at a
+> restartpoint, it happens when oldestMultiXid advances.  I admit that I
+> don't see a specific way that that can go wrong, but there are so many
+> different old versions with slightly different multixact truncation
+> behaviors that it seems very hard to be sure that we're not going to
+> make things worse rather than better by introducing yet another
+> approach to the problem.  I realize that you disagree and will
+> probably commit this to those branches anyway. But I want it to be
+> clear that I don't endorse that.
+
+Noted.  I am not sure about changing things so invasively either TBH.
+The interactions of this stuff with other parts of the system are very
+complicated and it's easy to make a mistake that goes unnoticed until
+some weird scenario is run elsewhere.  (Who would have thought that
+things would fail when a basebackup takes 12 hours to take and you have
+a custom preemptive tuple freeze script in crontab).
+
+> I wish more people were paying attention to these patches.  These are
+> critical data-corrupting bugs, the code in question is very tricky,
+> it's been majorly revised multiple times, and we're revising it again.
+> And nobody except me and Andres is looking at this, and I'm definitely
+> not smart enough to get this all right.
+
+I'm also looking, and yes it's tricky.
+
+> Other issues:
+
+It would be good to pgindent the code before producing back-branch
+patches.  I think some comments will get changed.
+
+--
+Álvaro Herrera                http://www.2ndQuadrant.com/
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-22 17:57:27
+Message-ID: <20150922175727.GA1573@awork2.anarazel.de>
+
+On 2015-09-22 13:38:58 -0400, Robert Haas wrote:
+> Regarding 0003, I'm still very much not convinced that it's a good
+> idea to apply this to 9.3 and 9.4.  This patch changes the way we do
+> truncation in those older releases; instead of happening at a
+> restartpoint, it happens when oldestMultiXid advances.
+
+The primary reason for doing that is that doing it at restartpoints is
+simply *wrong*. Restartpoints aren't scheduled in sync with replay -
+which means that a restartpoint can (will actually) happen long long
+after the checkpoint from the primary has replayed.  Which means that by
+the time the restartpoint is performed it's actually not unlikely that
+we've already filled all slru segments. Which is bad if we then fail
+over/start up.
+
+Aside from the more fundamental issue that restartpoints have to be
+"asynchronous" with respect to the checkpoint record for performance
+reasons, there's a bunch of additional reasons making this even more
+likely to occur: Differing checkpoint segments on the standby and
+pending actions (which we got rid off in 9.5+, but ...)
+
+> I realize that you disagree and will probably commit this to those
+> branches anyway. But I want it to be clear that I don't endorse that.
+
+I don't plan to commit/backpatch this over your objection.
+
+I do think it'd be the better approach, and I personally think that
+we're much more likely to introduce bugs if we backpatch this in a
+year. Which I think we'll end up having to. The longer people run on
+these branches, the more issues we'll see.
+
+> I wish more people were paying attention to these patches.
+
++many
+
+> Other issues:
+> - If SlruDeleteSegment fails in unlink(), shouldn't we at the very
+> least log a message?  If that file is still there when we loop back
+> around, it's going to cause a failure, I think.
+
+The existing unlink() call doesn't, that's the only reason I didn't add
+a message there. I'm fine with adding a (LOG or WARNING?) message.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-22 23:24:31
+Message-ID: <20150922232431.GC1573@awork2.anarazel.de>
+
+On 2015-09-22 14:52:49 -0400, Robert Haas wrote:
+> 1. It would be possible to write a patch that included ONLY the
+> changes needed to make that happen, and did nothing else.  It would be
+> largely a subset of this.  If we want to change 9.3 and 9.4, I
+> recommend we do that first, and then come back to the rest of this.
+
+I think that patch would be pretty much what I wrote.
+
+To be correct you basically have to:
+1) Never skip a truncation on the standby. Otherwise there might have
+   already have been wraparound and you read the completely wrong
+   offset.
+2) Always perform truncations on the standby exactly the same moment (in
+   the replay stream) as on the primary. Otherwise there also can be a
+   wraparound.
+3) Never read anything from an SLRU from the data directory while
+   inconsistent. In an inconsistent state we can read completely wrong
+   data. A standby can be inconsistent in many situations, including
+   crashes, restarts and fresh base backups.
+
+To me these three together leave only the option to never read an SLRUs
+contents on a standby.  That only leaves minor changes in the patch that
+could be removed afaics. I mean we could leave in
+DetermineSafeOldestOffset() but it'd be doing pretty much the same as
+SetOffsetVacuumLimit().
+
+I think we put at least three layers on bandaid on this issue since
+9.3.2, and each layer made things more complicated. We primarily did so
+because of the compatibility and complexity concerns. I think that was a
+bad mistake. We should have done it mostly right back then, and we'd be
+better of now. If we continue with bandaids on the back branches while
+having a fixed 9.5+ with significantly different behaviour we'll have a
+hellish time fixing things in the back branches. And introduce more bugs
+than this might introduce.
+
+> 2. I agree that what we're doing right now is wrong.  And I agree that
+> this fixes a real problem. But it seems to me to be quite possible,
+> even likely, that it will create other problems.
+
+Possible. But I think those bugs will be just bugs and not more
+fundamental architectural problems.
+
+To be very clear. I'm scared of the idea of backpatching this. I'm more
+scared of doing that myself. But even more I am scared of the current
+state.
+
+> For example, suppose that there are files in the data directory that
+> precede oldestMultiXact. In the current approach, we'll remove those
+> because they're not in the range we expect to be used.
+
+Hm. For offsets/ we continue to use SimpleLruTruncate() for truncation,
+which scans the directory, so I don't see a problem. For members/ we
+won't - but neither do we really today, see
+SlruScanDirCbRemoveMembers(). So I don't think there'll be a significant
+difference?
+
+> a leftover old file that doesn't get removed the first time through -
+> for whatever reason - becomes a time bomb that will explode on the
+> next wraparound.  I don't know that that will happen.
+
+We should be able to deal with that, otherwise recovery is pretty
+borked. It can be a problem for the 'recovery from wrong oldest multi'
+case, but that's the same today.
+
+> I will bet you a beer that there are other possible hazards neither of
+> us is foreseeing right now.
+
+Right. I'm not dismissing that. I just think it's much more likely to be
+handleable problems than the set we have today. It's incredibly hard to
+get an accurate mental model of the combined behaviour & state of
+primary and standby today. Even if we three have that today, I'm pretty
+sure we won't in half a year. And sure as hell nearly nobody else will
+have one.
+
+> >> - If SlruDeleteSegment fails in unlink(), shouldn't we at the very
+> >> least log a message?  If that file is still there when we loop back
+> >> around, it's going to cause a failure, I think.
+> >
+> > The existing unlink() call doesn't, that's the only reason I didn't add
+> > a message there. I'm fine with adding a (LOG or WARNING?) message.
+>
+> Cool.
+
+Hm. When redoing a truncation during [crash] recovery that can cause a
+host of spurious warnings if already done before. DEBUG1 to avoid
+scaring users?
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-22 23:45:00
+Message-ID: <20150922234500.GD1573@awork2.anarazel.de>
+
+On 2015-09-23 01:24:31 +0200, Andres Freund wrote:
+> I think we put at least three layers on bandaid on this issue since
+> 9.3.2, and each layer made things more complicated.
+
+2a9b01928f193f529b885ac577051c4fd00bd427 - Cope with possible failure of the oldest MultiXact to exist.
+5bbac7ec1b5754043e073a45454e4c257512ce30 - Advance the stop point for multixact offset creation only at checkpoint.
+9a28c3752c89ec01fb8b28bb5904c6d547507fda - Have multixact be truncated by checkpoint, not vacuum
+215ac4ad6589e0f6a31cc4cd867aedba3cd42924 - Truncate pg_multixact/'s contents during crash recovery
+
+At least these are closely related to the fact that truncation isn't WAL
+logged. There are more that are tangentially related. We (primarily me,
+writing the timewise first one) should have gone for a new WAL record
+from the start. We've discussed that in at least three of the threads
+around the above commits...
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-23 00:23:27
+Message-ID: <20150923002327.GH1573@awork2.anarazel.de>
+
+On 2015-09-22 20:14:11 -0400, Robert Haas wrote:
+> I'm not disagreeing with any of that.  I'm just disagreeing with you
+> on the likelihood that we're going to make things better vs. making
+> them worse.  But, really, I've said everything I have to say about
+> this.  You have a commit bit.
+
+I'm not going to push backpatch this to 9.3/9.4 without you being on
+board. For that I think you're unfortunately too often right, and this
+is too critical. But I'm also not going to develop an alternative
+stopgap for those versions, since I have no clue how that'd end up being
+better.
+
+The only alternative proposal I have right now is to push this to
+9.5/9.6 (squashed with a followup patch removing legacy truncations) and
+then push the patch including legacy stuff to 9.3/4 after the next set
+of releases.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-23 19:00:30
+Message-ID: <20150923190030.GL1573@awork2.anarazel.de>
+
+On 2015-09-23 15:57:02 -0300, Alvaro Herrera wrote:
+> I think we need to make a decision here.  Is this a terribly serious
+> bug/misdesign that needs addressing?
+
+Imo yes. Not sure about terribly, but definitely serious. It's several
+data loss bugs in one package.
+
+> If so, we need to backpatch.  If not, then by all means lets leave it
+> alone.  I don't think it is a good idea to leave it open if we think
+> it's serious, which is what I think is happening.
+
+Right, but I don't want to backpatch this over an objection, and it
+doesn't seem like I have a chance to convince Robert that it'd be a good
+idea. So it'll be 9.5+master for now.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-09-26 17:43:55
+Message-ID: <20150926174355.GK5702@alap3.anarazel.de>
+
+Hi,
+
+I pushed this to 9.5 and master, committing the xlog page magic bump
+separately. To avoid using a magic value from master in 9.5 I bumped the
+numbers by two in both branches.
+
+Should this get a release note entry given that we're not (at least
+immediately) backpatching this?
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Noah Misch <noah(at)leadboat(dot)com>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-10-25 02:07:00
+Message-ID: <20151025020700.GA449185@tornado.leadboat.com>
+
+I'm several days into a review of this change (commits 4f627f8 and aa29c1c).
+There's one part of the design I want to understand before commenting on
+specific code.  What did you anticipate to be the consequences of failing to
+remove SLRU segment files that MultiXactState->oldestMultiXactId implies we
+should have removed?  I ask because, on the one hand, I see code making
+substantial efforts to ensure that it truncates exactly as planned:
+
+	/*
+	 * Do truncation, and the WAL logging of the truncation, in a critical
+	 * section. That way offsets/members cannot get out of sync anymore, i.e.
+	 * once consistent the newOldestMulti will always exist in members, even
+	 * if we crashed in the wrong moment.
+	 */
+	START_CRIT_SECTION();
+
+	/*
+	 * Prevent checkpoints from being scheduled concurrently. This is critical
+	 * because otherwise a truncation record might not be replayed after a
+	 * crash/basebackup, even though the state of the data directory would
+	 * require it.
+	 */
+	Assert(!MyPgXact->delayChkpt);
+	MyPgXact->delayChkpt = true;
+...
+	/*
+	 * Update in-memory limits before performing the truncation, while inside
+	 * the critical section: Have to do it before truncation, to prevent
+	 * concurrent lookups of those values. Has to be inside the critical
+	 * section as otherwise a future call to this function would error out,
+	 * while looking up the oldest member in offsets, if our caller crashes
+	 * before updating the limits.
+	 */
+
+On the other hand, TruncateMultiXact() callees ignore unlink() return values:
+
+On Tue, Sep 22, 2015 at 07:57:27PM +0200, Andres Freund wrote:
+> On 2015-09-22 13:38:58 -0400, Robert Haas wrote:
+> > - If SlruDeleteSegment fails in unlink(), shouldn't we at the very
+> > least log a message?  If that file is still there when we loop back
+> > around, it's going to cause a failure, I think.
+>
+> The existing unlink() call doesn't, that's the only reason I didn't add
+> a message there. I'm fine with adding a (LOG or WARNING?) message.
+
+Unlinking old pg_clog files is strictly an optimization.  If you were to
+comment out every unlink() call in slru.c, the only ill effect on CLOG is the
+waste of disk space.  Is the same true of MultiXact?
+
+If there's anyplace where failure to unlink would cause a malfunction, I think
+it would be around the use of SlruScanDirCbFindEarliest().  That function's
+result becomes undefined if the range of pg_multixact/offsets segment files
+present on disk spans more than about INT_MAX/2 MultiXactId.
+
+Thanks,
+nm
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-10-27 14:44:10
+Message-ID: <20151027144410.GA11897@awork2.anarazel.de>
+
+Hi,
+
+On 2015-10-24 22:07:00 -0400, Noah Misch wrote:
+> I'm several days into a review of this change (commits 4f627f8 and
+> aa29c1c).
+
+Cool!
+
+> There's one part of the design I want to understand before commenting on
+> specific code.  What did you anticipate to be the consequences of failing to
+> remove SLRU segment files that MultiXactState->oldestMultiXactId implies we
+> should have removed?  I ask because, on the one hand, I see code making
+> substantial efforts to ensure that it truncates exactly as planned:
+
+> [portion of TruncateMultiXact]
+
+The reason we can't have checkpoints there, is that checkpoints records
+multixact values in the checkpoint record. If we crash-restart before
+the truncation has finished we can end up in the situation that
+->oldestMultiXactId doesn't exist. Which will trigger a round of
+emergency vacuum at the next startup, not something that should happen
+due to a concurrency problem.
+
+We could instead update the in-memory values first, but that could lead
+to other problems.
+
+So the critical section/delaying of checkpoints is more about having the
+on-disk agreeing with the status data in the checkpoint/control file.
+
+> On Tue, Sep 22, 2015 at 07:57:27PM +0200, Andres Freund wrote:
+> > On 2015-09-22 13:38:58 -0400, Robert Haas wrote:
+> > > - If SlruDeleteSegment fails in unlink(), shouldn't we at the very
+> > > least log a message?  If that file is still there when we loop back
+> > > around, it's going to cause a failure, I think.
+> >
+> > The existing unlink() call doesn't, that's the only reason I didn't add
+> > a message there. I'm fine with adding a (LOG or WARNING?) message.
+
+Note that I didn't add the warning after all, as it'd be too noisy
+during repeated replay, as all the files would already be gone. We could
+only emit it when the error is not ENOFILE, if people prefer that.
+
+> Unlinking old pg_clog files is strictly an optimization.  If you were to
+> comment out every unlink() call in slru.c, the only ill effect on CLOG is the
+> waste of disk space.  Is the same true of MultiXact?
+
+Well, multixacts are a lot larger than the other SLRUs, I think that
+makes some sort of difference.
+
+Thanks,
+
+Andres
+<!-- horizontal-rule -->
+
+From: Josh Berkus <josh(at)agliodbs(dot)com>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-10-27 20:51:45
+Message-ID: <562FE3E1.5070303@agliodbs.com>
+
+On 10/27/2015 07:44 AM, Andres Freund wrote:
+>> Unlinking old pg_clog files is strictly an optimization.  If you were to
+>> > comment out every unlink() call in slru.c, the only ill effect on CLOG is the
+>> > waste of disk space.  Is the same true of MultiXact?
+> Well, multixacts are a lot larger than the other SLRUs, I think that
+> makes some sort of difference.
+
+And by "a lot larger" we're talking like 50X to 100X.  I regularly see
+pg_multixact directories larger than 1GB.
+
+--
+Josh Berkus
+PostgreSQL Experts Inc.
+http://pgexperts.com
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-12-09 16:18:39
+Message-ID: <CA+TgmoYxhk3GVeb39H=c04UxyJCBcEQYOh7uhH6LZUhpJoo--A@mail.gmail.com>
+
+On Wed, Dec 9, 2015 at 10:41 AM, Andres Freund <andres(at)anarazel(dot)de> wrote:
+>> (I am glad you talked the author out of back-patching; otherwise,
+>> 9.4.5 and 9.3.10 would have introduced a data loss bug.)
+>
+> Isn't that a bug in a, as far as we know, impossible scenario? Unless I
+> miss something there's no known case where it's "expected" that
+> find_multixact_start() fails after initially succeeding? Sure, it sucks
+> that the bug survived review and that it was written in the first
+> place. But it not showing up during testing isn't meaningful, given it's
+> a should-never-happen scenario.
+
+If I correctly understand the scenario that you are describing, that
+does happen - not for the same MXID, but for different ones.  At least
+the last time I checked, and I'm not sure if we've fixed this, it
+could happen because the SLRU page that contains the multixact wasn't
+flushed out of the SLRU buffers yet.  But apart from that, it could
+happen any time there's a gap in the sequence of files, and that sure
+doesn't seem like a can't-happen situation.  We know that, on 9.3,
+there's definitely a sequence of events that leads to a 0000 file
+followed by a gap followed by the series of files that are still live.
+Given the number of other bugs we've fixed in this area, I would not
+like to bet on that being the only scenario where this crops up.  It
+*shouldn't* happen, and as far as we know, if you start and end on a
+version newer than 4f627f8 and aa29c1c, it won't.  Older branches,
+though, I wouldn't like to bet on.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-12-09 16:20:51
+Message-ID: <20151209162051.GK28762@awork2.anarazel.de>
+
+On 2015-12-09 11:18:39 -0500, Robert Haas wrote:
+> If I correctly understand the scenario that you are describing, that
+> does happen - not for the same MXID, but for different ones.  At least
+> the last time I checked, and I'm not sure if we've fixed this, it
+> could happen because the SLRU page that contains the multixact wasn't
+> flushed out of the SLRU buffers yet.
+
+That should be fixed, with the brute force solution of flushing buffers
+before searching for files on disk.
+
+> But apart from that, it could
+> happen any time there's a gap in the sequence of files, and that sure
+> doesn't seem like a can't-happen situation.  We know that, on 9.3,
+> there's definitely a sequence of events that leads to a 0000 file
+> followed by a gap followed by the series of files that are still live.
+> Given the number of other bugs we've fixed in this area, I would not
+> like to bet on that being the only scenario where this crops up.  It
+> *shouldn't* happen, and as far as we know, if you start and end on a
+> version newer than 4f627f8 and aa29c1c, it won't.  Older branches,
+> though, I wouldn't like to bet on.
+
+Ok, fair enough.
+
+andres
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-12-10 14:04:50
+Message-ID: <20151210140450.GA22278@alap3.anarazel.de>
+
+On 2015-12-10 08:55:54 -0500, Robert Haas wrote:
+> Maybe.  But I think we could use a little more vigorous discussion of
+> that issue, since Andres doesn't seem to be very convinced by your
+> analysis, and I don't currently understand what you've fixed because I
+> can't, as mentioned several times, follow your patch stack.
+
+The issue at hand is that the following block
+		oldestOffsetKnown =
+			find_multixact_start(oldestMultiXactId, &oldestOffset);
+
+...
+	else if (prevOldestOffsetKnown)
+	{
+		/*
+		 * If we failed to get the oldest offset this time, but we have a
+		 * value from a previous pass through this function, use the old value
+		 * rather than automatically forcing it.
+		 */
+		oldestOffset = prevOldestOffset;
+		oldestOffsetKnown = true;
+	}
+in SetOffsetVacuumLimit() fails to restore offsetStopLimit, which then
+is set in shared memory:
+	/* Install the computed values */
+	LWLockAcquire(MultiXactGenLock, LW_EXCLUSIVE);
+	MultiXactState->oldestOffset = oldestOffset;
+	MultiXactState->oldestOffsetKnown = oldestOffsetKnown;
+	MultiXactState->offsetStopLimit = offsetStopLimit;
+	LWLockRelease(MultiXactGenLock);
+
+so, if find_multixact_start() failed - a "should never happen" occurance
+- we install a wrong stop limit. It does get 'repaired' upon the next
+suceeding find_multixact_start() in SetOffsetVacuumLimit() or a restart
+though.
+
+Adding a 'prevOffsetStopLimit' and using it seems like a ~5 line patch.
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: Rework the way multixact truncations work
+Date: 2015-12-12 17:02:13
+Message-ID: <20151212170213.GG17938@alap3.anarazel.de>
+
+Noah, Robert, All
+
+On 2015-12-11 11:20:21 -0500, Robert Haas wrote:
+> On Thu, Dec 10, 2015 at 9:32 AM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+> >> Adding a 'prevOffsetStopLimit' and using it seems like a ~5 line patch.
+> >
+> > So let's do that, then.
+>
+> Who is going to take care of this?
+
+Here's two patches:
+
+1) The fix to SetOffsetVacuumLimit().
+
+   I've tested this by introducing a probabilistic "return false;" to
+   find_multixact_start(), and torturing postgres by burning through
+   billions of multixactids of various sizes.  Behaves about as
+   bad^Wgood as without the induced failures; before the patch there
+   were moments of spurious warnings/errors when ->offsetStopLimit was
+   out of whack.
+
+2) A subset of the comment changes from Noah's repository. Some of the
+   comment changes didn't make sense without the removal
+   SlruScanDirCbFindEarliest(), a small number of other changes I couldn't
+   fully agree with.
+
+   Noah, are you ok with pushing that subset of your changes? Is
+   "Slightly edited subset of a larger patchset by Noah Misch" an OK
+   attribution?
+
+Noah, on a first glance I think e50cca0ae ("Remove the
+SlruScanDirCbFindEarliest() test from TruncateMultiXact().") is a good
+idea. So I do encourage you to submit that as a separate patch.
+
+Regards,
+
+Andres

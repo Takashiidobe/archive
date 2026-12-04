@@ -1,0 +1,2352 @@
+---
+title: Scaling PostgreSQL updates across large partition trees
+topic: Database systems
+author: 6 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/CA+HiwqHpHdqdDn48yCEhynnniahH78rwcrv1rEX65-fsZGBOLQ@mail.gmail.com/
+---
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: making update/delete of inheritance trees scale better
+Date: 2020-05-08 13:32:50
+Message-ID: <CA+HiwqHpHdqdDn48yCEhynnniahH78rwcrv1rEX65-fsZGBOLQ@mail.gmail.com>
+
+Here is a sketch for implementing the design that Tom described here:
+https://www.postgresql.org/message-id/flat/357.1550612935%40sss.pgh.pa.us
+
+In short, we would like to have only one plan for ModifyTable to get
+tuples out of to update/delete, not N for N child result relations as
+is done currently.
+
+I suppose things are the way they are because creating a separate plan
+for each result relation makes the job of ModifyTable node very
+simple, which is currently this:
+
+1. Take the plan's output tuple, extract the tupleid of the tuple to
+update/delete in the currently active result relation,
+2. If delete, go to 3, else if update, filter out the junk columns
+from the above tuple
+3. Call ExecUpdate()/ExecDelete() on the result relation with the new
+tuple, if any
+
+If we make ModifyTable do a little more work for the inheritance case,
+we can create only one plan but without "expanding" the targetlist.
+That is, it will contain entries only for attributes that are assigned
+values in the SET clause.  This makes the plan reusable across result
+relations, because all child relations must have those attributes,
+even though the attribute numbers might be different.  Anyway, the
+work that ModifyTable will now have to do is this:
+
+1. Take the plan's output tuple, extract tupleid of the tuple to
+update/delete and "tableoid"
+2. Select the result relation to operate on using the tableoid
+3. If delete, go to 4, else if update, fetch the tuple identified by
+tupleid from the result relation and fill in the unassigned columns
+using that "old" tuple, also filtering out the junk columns
+4. Call ExecUpdate()/ExecDelete() on the result relation with the new
+tuple, if any
+
+I do think that doing this would be worthwhile even if we may be
+increasing ModifyTable's per-row overhead slightly, because planning
+overhead of the current approach is very significant, especially for
+partition trees with beyond a couple of thousand partitions.  As to
+how bad the problem is, trying to create a generic plan for `update
+foo set ... where key = $1`, where foo has over 2000 partitions,
+causes OOM even on a machine with 6GB of memory.
+
+The one plan shared by all result relations will be same as the one we
+would get if the query were SELECT, except it will contain junk
+attributes such as ctid needed to identify tuples and a new "tableoid"
+junk attribute if multiple result relations will be present due to
+inheritance.  One major way in which this targetlist differs from the
+current per-result-relation plans is that it won't be passed through
+expand_targetlist(), because the set of unassigned attributes may not
+be unique among children.  As mentioned above, those missing
+attributes will be filled by ModifyTable doing some extra work,
+whereas previously they would have come with the plan's output tuple.
+
+For child result relations that are foreign tables, their FDW adds
+junk attribute(s) to the query’s targetlist by updating it in-place
+(AddForeignUpdateTargets).  However, as the child tables will no
+longer get their own parsetree, we must use some hack around this
+interface to obtain the foreign table specific junk attributes and add
+them to the original/parent query’s targetlist.  Assuming that all or
+most of the children will belong to the same FDW, we will end up with
+only a handful such junk columns in the final targetlist.  I am not
+sure if it's worthwhile to change the API of AddForeignUpdateTargets
+to require FDWs to not scribble on the passed-in parsetree as part of
+this patch.
+
+As for how ModifyTable will create the new tuple for updates, I have
+decided to use a ProjectionInfo for each result relation, which
+projects a full, *clean* tuple ready to be put back into the relation.
+When projecting, plan’s output tuple serves as OUTER tuple and the old
+tuple fetched to fill unassigned attributes serves as SCAN tuple.  By
+having this ProjectionInfo also serve as the “junk filter”, we don't
+need JunkFilters.  The targetlist that this projection computes is
+same as that of the result-relation-specific plan.  Initially, I
+thought to generate this "expanded" targetlist in
+ExecInitModifyTable().  But as it can be somewhat expensive, doing it
+only once in the planner seemed like a good idea.  These
+per-result-relations targetlists are carried in the ModifyTable node.
+
+To identify the result relation from the tuple produced by the plan,
+“tableoid” junk column will be used.  As the tuples for different
+result relations won’t necessarily come out in the order in which
+result relations are laid out in the ModifyTable node, we need a way
+to map the tableoid value to result relation indexes.  I have decided
+to use a hash table here.
+
+A couple of things that I didn't think very hard what to do about now,
+but may revisit later.
+
+* We will no longer be able use DirectModify APIs to push updates to
+remote servers for foreign child result relations
+
+* Over in [1], I have said that we get run-time pruning for free for
+ModifyTable because the plan we are using is same as that for SELECT,
+although now I think that I hadn't thought that through.  With the PoC
+patch that I have:
+
+prepare q as update foo set a = 250001 where a = $1;
+set plan_cache_mode to 'force_generic_plan';
+explain execute q(1);
+                             QUERY PLAN
+--------------------------------------------------------------------
+ Update on foo  (cost=0.00..142.20 rows=40 width=14)
+   Update on foo_1
+   Update on foo_2 foo
+   Update on foo_3 foo
+   Update on foo_4 foo
+   ->  Append  (cost=0.00..142.20 rows=40 width=14)
+         Subplans Removed: 3
+         ->  Seq Scan on foo_1  (cost=0.00..35.50 rows=10 width=14)
+               Filter: (a = $1)
+(9 rows)
+
+While it's true that we will never have to actually update foo_2,
+foo_3, and foo_4, ModifyTable still sets up its ResultRelInfos, which
+ideally it shouldn't.  Maybe we'll need to do something about that
+after all.
+
+I will post the patch shortly.
+
+--
+Amit Langote
+EnterpriseDB: http://www.enterprisedb.com
+
+[1] https://www.postgresql.org/message-id/CA%2BHiwqGXmP3-S9y%3DOQHyJyeWnZSOmcxBGdgAMWcLUOsnPTL88w%40mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-05-11 18:34:51
+Message-ID: <CA+TgmoZMtzGpSoFBa9S62F1t2_Jpe0VTmwfrr_7z+awQvgo_DQ@mail.gmail.com>
+
+On Mon, May 11, 2020 at 8:58 AM Ashutosh Bapat
+<ashutosh(dot)bapat(dot)oss(at)gmail(dot)com> wrote:
+> What happens if there's a mixture of foreign and local partitions or
+> mixture of FDWs? Injecting junk columns from all FDWs in the top level
+> target list will cause error because those attributes won't be
+> available everywhere.
+
+I think that we're talking about a plan like this:
+
+Update
+-> Append
+  -> a bunch of children
+
+I believe that you'd want to have happen here is for each child to
+emit the row identity columns that it knows about, and emit NULL for
+the others. Then when you do the Append you end up with a row format
+that includes all the individual identity columns, but for any
+particular tuple, only one set of such columns is populated and the
+others are all NULL. There doesn't seem to be any execution-time
+problem with such a representation, but there might be a planning-time
+problem with building it, because when you're writing a tlist for the
+Append node, what varattno are you going to use for the columns that
+exist only in one particular child and not the others? The fact that
+setrefs processing happens so late seems like an annoyance in this
+case.
+
+Maybe it would be easier to have one Update note per kind of row
+identity, i.e. if there's more than one such notion then...
+
+Placeholder
+-> Update
+ -> Append
+  -> all children with one notion of row identity
+-> Update
+ -> Append
+  -> all children with another notion of row identity
+
+...and so forth.
+
+But I'm not sure.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-05-11 19:10:52
+Message-ID: <CA+TgmoYr9P1poMrVEseWhW1j6wx_tFxQ3v--8b8CUFOcCWo5CA@mail.gmail.com>
+
+On Mon, May 11, 2020 at 2:48 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> > There doesn't seem to be any execution-time
+> > problem with such a representation, but there might be a planning-time
+> > problem with building it,
+>
+> Possibly.  We manage to cope with not-all-alike children now, of course,
+> but I think it might be true that no one plan node has Vars from
+> dissimilar children.  Even so, the Vars are self-identifying, so it
+> seems like this ought to be soluble.
+
+If the parent is RTI 1, and the children are RTIs 2..6, what
+varno/varattno will we use in RTI 1's tlist to represent a column that
+exists in both RTI 2 and RTI 3 but not in RTI 1, 4, 5, or 6?
+
+I suppose the answer is 2 - or 3, but I guess we'd pick the first
+child as the representative of the class. We surely can't use varno 1,
+because then there's no varattno that makes any sense. But if we use
+2, now we have the tlist for RTI 1 containing expressions with a
+child's RTI as the varno. I could be wrong, but I think that's going
+to make setrefs.c throw up and die, and I wouldn't be very surprised
+if there were a bunch of other things that crashed and burned, too. I
+think we have quite a bit of code that expects to be able to translate
+between parent-rel expressions and child-rel expressions, and that's
+going to be pretty problematic here.
+
+Maybe your answer is - let's just fix all that stuff. That could well
+be right, but my first reaction is to think that it sounds hard.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-05-11 20:22:40
+Message-ID: <30250.1589228560@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> If the parent is RTI 1, and the children are RTIs 2..6, what
+> varno/varattno will we use in RTI 1's tlist to represent a column that
+> exists in both RTI 2 and RTI 3 but not in RTI 1, 4, 5, or 6?
+
+Fair question.  We don't have any problem representing the column
+as it exists in any one of those children, but we lack a notation
+for the "union" or whatever you want to call it, except in the case
+where the parent relation has a corresponding column.  Still, this
+doesn't seem that hard to fix.  My inclination would be to invent
+dummy parent-rel columns (possibly with negative attnums? not sure if
+that'd be easier or harder than adding them in the positive direction)
+to represent such "union" columns.  This concept would only need to
+exist within the planner I think, since after setrefs.c there'd be no
+trace of those dummy columns.
+
+> I think we have quite a bit of code that expects to be able to translate
+> between parent-rel expressions and child-rel expressions, and that's
+> going to be pretty problematic here.
+
+... shrug.  Sure, we'll need to be able to do that mapping.  Why will
+it be any harder than any other parent <-> child mapping?  The planner
+would know darn well what the mapping is while it's inventing the
+dummy columns, so it just has to keep that info around for use later.
+
+> Maybe your answer is - let's just fix all that stuff. That could well
+> be right, but my first reaction is to think that it sounds hard.
+
+I have to think that it'll net out as less code, and certainly less
+complicated code, than trying to extend inheritance_planner in its
+current form to do what we wish it'd do.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Ashutosh Bapat <ashutosh(dot)bapat(dot)oss(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-05-12 12:54:17
+Message-ID: <CAExHW5sR73nUAOr7ZAmEJWSpHVoCV5mpYERNO7Qy46ZpRH00PQ@mail.gmail.com>
+
+On Mon, May 11, 2020 at 8:11 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> > Per row overhead would be incurred for every row whereas the plan time
+> > overhead is one-time or in case of a prepared statement almost free.
+> > So we need to compare it esp. when there are 2000 partitions and all
+> > of them are being updated.
+>
+> I assume that such UPDATEs would be uncommon.
+
+Yes, 2000 partitions being updated would be rare. But many rows from
+the same partition being updated may not be that common. We have to
+know how much is that per row overhead and updating how many rows it
+takes to beat the planning time overhead. If the number of rows is
+very large, we are good.
+
+>
+> > But generally I agree that this would be a
+> > better approach. It might help using PWJ when the result relation
+> > joins with other partitioned table.
+>
+> It does, because the plan below ModifyTable is same as if the query
+> were SELECT instead of UPDATE; with my PoC:
+>
+> explain (costs off) update foo set a = foo2.a + 1 from foo foo2 where
+> foo.a = foo2.a;
+>                     QUERY PLAN
+> --------------------------------------------------
+>  Update on foo
+>    Update on foo_1
+>    Update on foo_2
+>    ->  Append
+>          ->  Merge Join
+>                Merge Cond: (foo_1.a = foo2_1.a)
+>                ->  Sort
+>                      Sort Key: foo_1.a
+>                      ->  Seq Scan on foo_1
+>                ->  Sort
+>                      Sort Key: foo2_1.a
+>                      ->  Seq Scan on foo_1 foo2_1
+>          ->  Merge Join
+>                Merge Cond: (foo_2.a = foo2_2.a)
+>                ->  Sort
+>                      Sort Key: foo_2.a
+>                      ->  Seq Scan on foo_2
+>                ->  Sort
+>                      Sort Key: foo2_2.a
+>                      ->  Seq Scan on foo_2 foo2_2
+> (20 rows)
+
+Wonderful. That looks good.
+
+> > Can we plan the scan query to add a sort node to order the rows by tableoid?
+>
+> Hmm, I am afraid that some piece of partitioning code that assumes a
+> certain order of result relations, and that order is not based on
+> sorting tableoids.
+
+I am suggesting that we override that order (if any) in
+create_modifytable_path() or create_modifytable_plan() by explicitly
+ordering the incoming paths on tableoid. May be using MergeAppend.
+
+>
+> > * Tuple re-routing during UPDATE. For now it's disabled so your design
+> > should work. But we shouldn't design this feature in such a way that
+> > it comes in the way to enable tuple re-routing in future :).
+>
+> Sorry, what is tuple re-routing and why does this new approach get in its way?
+
+An UPDATE causing a tuple to move to a different partition. It would
+get in its way since the tuple will be located based on tableoid,
+which will be the oid of the old partition. But I think this approach
+has higher chance of being able to solve that problem eventually
+rather than the current approach.
+--
+Best Wishes,
+Ashutosh Bapat
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-05-12 13:57:44
+Message-ID: <17606.1589291864@sss.pgh.pa.us>
+
+Amit Langote <amitlangote09(at)gmail(dot)com> writes:
+> On Tue, May 12, 2020 at 5:25 AM Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+>> Ah, that makes sense. If we can invent dummy columns on the parent
+>> rel, then most of what I was worrying about no longer seems very
+>> worrying.
+
+> IIUC, the idea is to have "dummy" columns in the top parent's
+> reltarget for every junk TLE added to the top-level targetlist by
+> child tables' FDWs that the top parent itself can't emit. But we allow
+> these FDW junk TLEs to contain any arbitrary expression, not just
+> plain Vars [1], so what node type are these dummy parent columns?
+
+We'd have to group the children into groups that share the same
+row-identity column type.  This is why I noted way-back-when that
+it'd be a good idea to discourage FDWs from being too wild about
+what they use for row identity.
+
+(Also, just to be totally clear: I am *not* envisioning this as a
+mechanism for FDWs to inject whatever computations they darn please
+into query trees.  It's for the row identity needed by UPDATE/DELETE,
+and nothing else.  That being the case, it's hard to understand why
+the bottom-level Vars wouldn't be just plain Vars --- maybe "system
+column" Vars or something like that, but still just Vars, not
+expressions.)
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-05-12 23:51:54
+Message-ID: <CAApHDvr5AX-rdZAx5yFr1nUF6-ZABCgKe2wy0Gn36Exik1nBHw@mail.gmail.com>
+
+On Wed, 13 May 2020 at 00:54, Ashutosh Bapat
+<ashutosh(dot)bapat(dot)oss(at)gmail(dot)com> wrote:
+>
+> On Mon, May 11, 2020 at 8:11 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> > > Per row overhead would be incurred for every row whereas the plan time
+> > > overhead is one-time or in case of a prepared statement almost free.
+> > > So we need to compare it esp. when there are 2000 partitions and all
+> > > of them are being updated.
+> >
+> > I assume that such UPDATEs would be uncommon.
+>
+> Yes, 2000 partitions being updated would be rare. But many rows from
+> the same partition being updated may not be that common. We have to
+> know how much is that per row overhead and updating how many rows it
+> takes to beat the planning time overhead. If the number of rows is
+> very large, we are good.
+
+Rows from a non-parallel Append should arrive in order. If you were
+worried about the performance of finding the correct ResultRelInfo for
+the tuple that we just got, then we could just cache the tableOid and
+ResultRelInfo for the last row, and if that tableoid matches on this
+row, just use the same ResultRelInfo as last time.   That'll save
+doing the hash table lookup in all cases, apart from when the Append
+changes to the next child subplan.  Not sure exactly how that'll fit
+in with the foreign table discussion that's going on here though.
+Another option would be to not use tableoid and instead inject an INT4
+Const (0 to nsubplans) into each subplan's targetlist that serves as
+the index into an array of ResultRelInfos.
+
+As for which ResultRelInfos to initialize, couldn't we just have the
+planner generate an OidList of all the ones that we could need.
+Basically, all the non-pruned partitions. Perhaps we could even be
+pretty lazy about building those ResultRelInfos during execution too.
+We'd need to grab the locks first, but, without staring at the code, I
+doubt there's a reason we'd need to build them all upfront.  That
+would help in cases where pruning didn't prune much, but due to
+something else in the WHERE clause, the results only come from some
+small subset of partitions.
+
+David
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-06-02 04:15:24
+Message-ID: <CA+HiwqH-2sq-3Zq-CtuWjfRSyrGPXJBf1nCKKvTHuGVyfQ1OYA@mail.gmail.com>
+
+So, I think I have a patch that seems to work, but not all the way,
+more on which below.
+
+Here is the commit message in the attached patch.
+
+===
+Subject: [PATCH] Overhaul UPDATE's targetlist processing
+
+Instead of emitting the full tuple matching the target table's tuple
+descriptor, make the plan emit only the attributes that are assigned
+values in the SET clause, plus row-identity junk attributes as before.
+This allows us to avoid making a separate plan for each target
+relation in the inheritance case, because the only reason it is so
+currently is to account for the fact that each target relations may
+have a set of attributes that is different from others.  Having only
+one plan suffices, because the set of assigned attributes must be same
+in all the result relations.
+
+While the plan will now produce only the assigned attributes and
+row-identity junk attributes, other columns' values are filled by
+refetching the old tuple. To that end, there will be a targetlist for
+each target relation to compute the full tuple, that is, by combining
+the values from the plan tuple and the old tuple, but they are passed
+separately in the ModifyTable node.
+
+Implementation notes:
+
+* In the inheritance case, as the same plan produces tuples to be
+updated from multiple result relations, the tuples now need to also
+identity which table they come from, so an additional junk attribute
+"tableoid" is present in that case.
+
+* Considering that the inheritance set may contain foreign tables that
+require a different (set of) row-identity junk attribute(s), the plan
+needs to emit multiple distinct junk attributes.  When transposed to a
+child scan node, this targetlist emits a non-NULL value for the junk
+attribute that's valid for the child relation and NULL for others.
+
+* Executor and FDW execution APIs can no longer assume any specific
+order in which the result relations will be processed. For each
+tuple to be updated/deleted, result relation is selected by looking it
+up in a hash table using the "tableoid" value as the key.
+
+* Since the plan does not emit values for all the attributes, FDW APIs
+may not assume that the individual column values in the TupleTableSlot
+containing the plan tuple are accessible by their attribute numbers.
+
+TODO:
+
+* Reconsider having only one plan!
+* Update FDW handler docs to reflect the API changes
+===
+
+Regarding the first TODO, it is to address the limitation that FDWs
+will no longer be able push the *whole* child UPDATE/DELETE query down
+to the remote server, including any joins, which is allowed at the
+moment via PlanDirectModify API.  The API seems to have been designed
+with an assumption that the child scan/join node is the top-level
+plan, but that's no longer the case.  If we consider bypassing the
+Append and allow ModifyTable to access the child scan/join nodes
+directly, maybe we can allow that.  I haven't updated the expected
+output of postgres_fdw regression tests for now pending this.
+
+A couple of things in the patch that I feel slightly uneasy about:
+
+* Result relations are now appendrel children in the planner.
+Normally, any wholerow Vars in the child relation's reltarget->exprs
+get a ConvertRowType added on top to convert it back to the parent's
+reltype, because that's what the client expects in the SELECT case.
+In the result relation case, the executor expects to see child
+wholerow Vars themselves, not their parent versions.
+
+* FDW's ExecFoeignUpdate() API expects that the NEW tuple passed to it
+match the target foreign table reltype, so that it can access the
+target attributes in the tuple by attribute numbers.  Considering that
+the plan no longer builds the full tuple itself, I made the executor
+satisfy that expectation by filling the missing attributes' values
+using the target table's wholerow attribute.  That is, we now *always*
+fetch the wholerow attributes for UPDATE, not just when there are
+row-level triggers that need it.  I think that's unfortunate.  Maybe,
+the correct way is asking the FDWs to translate (setrefs.c style) the
+target attribute numbers appropriately to access the plan's output
+tuple.
+
+I will add the patch to the next CF.  I haven't yet fully checked the
+performance considerations of the new approach, but will do so in the
+coming days.
+
+--
+Amit Langote
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-09-11 10:20:56
+Message-ID: <CA+HiwqFMw9G8SQMzjnPge2X3tdZF0uvkFTjrV--7_yQb6eEDSQ@mail.gmail.com>
+
+Hello,
+
+I have been working away at this and have updated the patches for many
+cosmetic and some functional improvements.
+
+On Fri, Jun 12, 2020 at 3:46 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> I divided that into two patches:
+>
+> 1. Make the plan producing tuples to be updated emit only the columns
+> that are actually updated.  postgres_fdw test fails unless you also
+> apply the patch I posted at [1], because there is an unrelated bug in
+> UPDATE tuple routing code that manifests due to some changes of this
+> patch.
+>
+> 2. Due to 1, inheritance_planner() is no longer needed, that is,
+> inherited update/delete can be handled by pulling the rows to
+> update/delete from only one plan, not one per child result relation.
+> This one makes that so.
+>
+> There are some unsolved problems having to do with foreign tables in
+> both 1 and 2:
+>
+> In 1, FDW update APIs still assume that the plan produces "full" tuple
+> for update.  That needs to be fixed so that FDWs deal with getting
+> only the updated columns in the plan's output targetlist.
+>
+> In 2, still haven't figured out a way to call PlanDirectModify() on
+> child foreign tables.  Lacking that, inherited updates on foreign
+> tables are now slower, because they are not pushed down.  I'd like to
+> figure something out to fix that situation.
+
+In the updated patch, I have implemented a partial solution to this,
+but I think it should be enough in most practically useful situations.
+With the updated patch, PlanDirectModify is now called for child
+result relations, but the FDWs will need to be revised to do useful
+work in that call (as the patch does for postgres_fdw), because a
+potentially pushable ForeignScan involving a given child result
+relation will now be at the bottom of the source plan tree, whereas
+before it would be the top-level plan.  Another disadvantage of this
+new situation is that inherited update/delete involving joins that
+were previously pushable cannot be pushed anymore.  If update/delete
+would have been able to use partition-wise join, a child join
+involving a given child result relation could in principle be pushed,
+but some semi-related issues prevent the use of partition-wise joins
+for update/delete, especially when there are foreign table partitions.
+
+Another major change is that instead of "tableoid"  junk attribute to
+identify the target result relation for a given tuple to be
+updated/deleted, the patch now makes the tuples to be updated/deleted
+contain a junk attribute that gives the index of the result relation
+in the query's list of result relations which can be used to look up
+the target result relation directly.  With "tableoid", we would need
+to build a hash table to map the result relation OIDs to result
+relation indexes, a step that could be seen to become a bottleneck
+with large partition counts (I am talking about executing generic
+plans here and have mentioned this problem on the thread to make
+generic plan execution for update/delete faster [1]).
+
+Here are the commit messages of the attached patches:
+
+[PATCH v3 1/3] Overhaul how updates compute a new tuple
+
+Currently, the planner rewrites the top-level targetlist of an update
+statement's parsetree so that it contains entries for all attributes
+of the target relation, including for those columns that have not
+been changed.  This arrangement means that the executor can take a
+tuple that the plan produces, remove any junk attributes in it and
+pass it down to the table AM or FDW update API as the new tuple.
+It also means that in an inherited update, where there are multiple
+target relations, the planner must produce that many plans, because
+the targetlists for different target relations may not all look the
+same considering that child relations may have different sets of
+columns with varying attribute numbers.
+
+This commit revises things so that the planner no longer expands
+the parsetree targetlist to include unchanged columns so that the
+plan only produces values of the changed columns.  To make the new
+tuple to pass to table AM and FDW update API, executor now evaluates
+another targetlist matching the target table's TupleDesc which refers
+to the plan's output tuple to gets values of the changed columns and
+to the old tuple that is refetched for values of unchanged columns.
+
+To get values for unchanged columns to use when forming the new tuple
+to pass to ExecForeignUpdate(), we now require foreign scans to
+always include the wholerow Var corresponding to the old tuple being
+updated, because the unchanged columns are not present in the
+plan's targetlist.
+
+As a note to FDW authors, any FDW update planning APIs that look at
+the plan's targetlist for checking if it is pushable to remote side
+(e.g. PlanDirectModify) should now instead look at "update targetlist"
+that is set by the planner in PlannerInfo.update_tlist, because resnos
+in the plan's targetlist is no longer indexable by target column's
+attribute numbers.
+
+Note that even though the main goal of doing this is to avoid having
+to make multiple plans in the inherited update case, this commit does
+not touch that subject.  A subsequent commit will change things that
+are necessary to make inherited updates work with a single plan.
+
+[PATCH v3 2/3] Include result relation index if any in ForeignScan
+
+FDWs that can perform an UPDATE/DELETE remotely using the "direct
+modify" set of APIs need in some cases to access the result relation
+properties for which they can currently look at
+EState.es_result_relation_info.  However that means the executor must
+ensure that es_result_relation_info points to the correct result
+relation at all times, especially during inherited updates.  This
+requirement gets in the way of number of projects related to changing
+how ModifyTable operates.  For example, an upcoming patch will change
+things such that there will be one source plan for all result
+relations whereas currently there is one per result relation, an
+arrangement which makes it convenient to switch the result relation
+when the source plan changes.
+
+This commit installs a new field 'resultRelIndex' in ForeignScan node
+which must be set by an FDW if the node will be used to carry out an
+UPDATE/DELETE operation on a given foreign table, which is the case
+if the FDW manages to push that operations to the remote side.  This
+commit also modifies postgres_fdw to implement that.
+
+[PATCH v3 3/3] Revise how inherited update/delete are handled
+
+Now that we have the ability to maintain and evaluate the targetlist
+needed to generate an update's new tuples independently of the plan
+which fetches the tuples to be updated, there is no need to make
+separate plans for child result relations as inheritance_planner()
+currently does.  We generated separate plans before such capability
+was present, because that was the only way to generate new tuples of
+child relations where each may have its own unique set of columns
+(albeit all sharing the set columns present in the root parent).
+
+With this commit, an inherited update/delete query will now be planned
+just as a non-inherited one, generating a single plan that goes under
+ModifyTable.  The plan for the inherited case is essentially the one
+that we get for a select query, although the targetlist additionally
+contains junk attributes needed by update/delete.
+
+By going from one plan per result relation to only one shared across
+all result relations, the executor now needs a new way to identify the
+result relation to direct a given tuple's update/delete to, whereas
+before, it could tell that from the plan it is executing.  To that
+end, the planner now adds a new junk attribute to the query's
+targetlist that for each tuple gives the index of the result relation
+in the query's list of result relations.  That is in addition to the
+junk attribute that the planner already adds to identify the tuple's
+position in a given relation (such as "ctid").
+
+Given the way query planning with inherited tables work where child
+relations are not part of the query's jointree and only the root
+parent is, there are some challenges that arise in the update/delete
+case:
+
+* The junk attributes needed by child result relations need to be
+represented as root parent Vars, which is a non-issue for a given
+child if what the child needs and what is added for the root parent
+are one and the same column.  But considering that that may not
+always be the case, more parent Vars might get added to the top-level
+targetlist as children are added to the query as result relations.
+In some cases, a child relation may use a column that is not present
+in the parent (allowed by traditional inheritance) or a non-column
+expression, which must be represented using what this patch calls
+"fake" parent vars.  These fake parent vars are really only
+placeholders for the underlying child relation's column or expression
+and don't reach the executor's expression evluation machinery.
+
+* FDWs that are able to push update/delete fully to the remote side
+using DirectModify set of APIs now have to go through hoops to
+identify the subplan and the UPDATE targetlist to push for child
+result relations, because the subplans for individual result
+relations are no loger top-level plans.  In fact, if the result
+relation is joined to another relation, update/delete cannot be
+pushed down at all anymore, whereas before since the child relations
+would be present in the main jointree, they could be in the case
+where the relation being joined to was present on the same server as
+the child result relation.
+
+--
+Amit Langote
+EnterpriseDB: http://www.enterprisedb.com
+
+[1] https://www.postgresql.org/message-id/CA%2BHiwqG7ZruBmmih3wPsBZ4s0H2EhywrnXEduckY5Hr3fWzPWA%40mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-10-04 02:44:03
+Message-ID: <CA+HiwqHUkwcy84uFfUA3qVsyU2pgTwxVkJx1uwPQFSHfPz4rsA@mail.gmail.com>
+
+On Fri, Sep 11, 2020 at 7:20 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> Here are the commit messages of the attached patches:
+>
+> [PATCH v3 1/3] Overhaul how updates compute a new tuple
+>
+> Currently, the planner rewrites the top-level targetlist of an update
+> statement's parsetree so that it contains entries for all attributes
+> of the target relation, including for those columns that have not
+> been changed.  This arrangement means that the executor can take a
+> tuple that the plan produces, remove any junk attributes in it and
+> pass it down to the table AM or FDW update API as the new tuple.
+> It also means that in an inherited update, where there are multiple
+> target relations, the planner must produce that many plans, because
+> the targetlists for different target relations may not all look the
+> same considering that child relations may have different sets of
+> columns with varying attribute numbers.
+>
+> This commit revises things so that the planner no longer expands
+> the parsetree targetlist to include unchanged columns so that the
+> plan only produces values of the changed columns.  To make the new
+> tuple to pass to table AM and FDW update API, executor now evaluates
+> another targetlist matching the target table's TupleDesc which refers
+> to the plan's output tuple to gets values of the changed columns and
+> to the old tuple that is refetched for values of unchanged columns.
+>
+> To get values for unchanged columns to use when forming the new tuple
+> to pass to ExecForeignUpdate(), we now require foreign scans to
+> always include the wholerow Var corresponding to the old tuple being
+> updated, because the unchanged columns are not present in the
+> plan's targetlist.
+>
+> As a note to FDW authors, any FDW update planning APIs that look at
+> the plan's targetlist for checking if it is pushable to remote side
+> (e.g. PlanDirectModify) should now instead look at "update targetlist"
+> that is set by the planner in PlannerInfo.update_tlist, because resnos
+> in the plan's targetlist is no longer indexable by target column's
+> attribute numbers.
+>
+> Note that even though the main goal of doing this is to avoid having
+> to make multiple plans in the inherited update case, this commit does
+> not touch that subject.  A subsequent commit will change things that
+> are necessary to make inherited updates work with a single plan.
+
+I tried to assess the performance impact of this rejiggering of how
+updates are performed.  As to why one may think there may be a
+negative impact, consider that ExecModifyTable() now has to perform an
+extra fetch of the tuple being updated for filling in the unchanged
+values of the update's NEW tuple, because the plan itself will only
+produce the values of changed columns.
+
+* Setup: a 10 column target table with a millions rows
+
+create table test_update_10 (
+        a       int,
+        b       int             default NULL,
+        c       int             default 0,
+        d       text    default 'ddd',
+        e       text    default 'eee',
+        f       text    default 'fff',
+        g       text    default 'ggg',
+        h       text    default 'hhh',
+        i       text    default 'iii',
+        j       text    default 'jjj'
+);
+insert into test_update_1o (a) select generate_series(1, 1000000);
+
+* pgbench test script (test_update_10.sql):
+
+\set a random(1, 1000000)
+update test_update_10 set b = :a where a = :a;
+
+* TPS of `pgbench -n -T 120 -f test_update_10.sql`
+
+HEAD:
+
+tps = 10964.391120 (excluding connections establishing)
+tps = 12142.456638 (excluding connections establishing)
+tps = 11746.345270 (excluding connections establishing)
+tps = 11959.602001 (excluding connections establishing)
+tps = 12267.249378 (excluding connections establishing)
+
+median: 11959.60
+
+Patched:
+
+tps = 11565.916170 (excluding connections establishing)
+tps = 11952.491663 (excluding connections establishing)
+tps = 11959.789308 (excluding connections establishing)
+tps = 11699.611281 (excluding connections establishing)
+tps = 11799.220930 (excluding connections establishing)
+
+median: 11799.22
+
+There is a slight impact but the difference seems within margin of error.
+
+On the more optimistic side, I imagined that the trimming down of the
+plan's targetlist to include only changed columns would boost
+performance, especially with tables containing more columns, which is
+not uncommon.  With 20 columns (additional columns are all filler ones
+as shown in the 10-column example), the same benchmarks gives the
+following numbers:
+
+HEAD:
+
+tps = 11401.691219 (excluding connections establishing)
+tps = 11620.855088 (excluding connections establishing)
+tps = 11285.469430 (excluding connections establishing)
+tps = 10991.890904 (excluding connections establishing)
+tps = 10847.433093 (excluding connections establishing)
+
+median: 11285.46
+
+Patched:
+
+tps = 10958.443325 (excluding connections establishing)
+tps = 11613.783817 (excluding connections establishing)
+tps = 10940.129336 (excluding connections establishing)
+tps = 10717.405272 (excluding connections establishing)
+tps = 11691.330537 (excluding connections establishing)
+
+median: 10958.44
+
+Hmm, not so much.
+
+With 40 columns:
+
+HEAD:
+
+tps = 9778.362149 (excluding connections establishing)
+tps = 10004.792176 (excluding connections establishing)
+tps = 9473.849373 (excluding connections establishing)
+tps = 9776.931393 (excluding connections establishing)
+tps = 9737.891870 (excluding connections establishing)
+
+median: 9776.93
+
+Patched:
+
+tps = 10709.949043 (excluding connections establishing)
+tps = 10754.160718 (excluding connections establishing)
+tps = 10175.841480 (excluding connections establishing)
+tps = 9973.729774 (excluding connections establishing)
+tps = 10467.109679 (excluding connections establishing)
+
+median: 10467.10
+
+There you go.
+
+Perhaps, the plan's bigger target list with HEAD does not cause a
+significant overhead in the *simple* update like above, because most
+of the work during execution is of fetching the tuple to update and of
+actually updating it.  So, I also checked with a slightly more
+complicated query containing a join:
+
+\set a random(1, 1000000)
+update test_update_10 t set b = foo.b from foo where t.a = foo.a and foo.b = :a;
+
+where `foo` is defined as:
+
+create table foo (a int, b int);
+insert into foo select generate_series(1, 1000000);
+create index on foo (b);
+
+Looking at the EXPLAIN output of the query, one can see that the
+target list is smaller after patching which can save some work:
+
+HEAD:
+
+explain (costs off, verbose) update test_update_10 t set b = foo.b
+from foo where t.a = foo.a and foo.b = 1;
+                                      QUERY PLAN
+--------------------------------------------------------------------------------------
+ Update on public.test_update_10 t
+   ->  Nested Loop
+         Output: t.a, foo.b, t.c, t.d, t.e, t.f, t.g, t.h, t.i, t.j,
+t.ctid, foo.ctid
+         ->  Index Scan using foo_b_idx on public.foo
+               Output: foo.b, foo.ctid, foo.a
+               Index Cond: (foo.b = 1)
+         ->  Index Scan using test_update_10_a_idx on public.test_update_10 t
+               Output: t.a, t.c, t.d, t.e, t.f, t.g, t.h, t.i, t.j, t.ctid
+               Index Cond: (t.a = foo.a)
+(9 rows)
+
+Patched:
+
+explain (costs off, verbose) update test_update_10 t set b = foo.b
+from foo where t.a = foo.a and foo.b = 1;
+                                  QUERY PLAN
+------------------------------------------------------------------------------
+ Update on public.test_update_10 t
+   ->  Nested Loop
+         Output: foo.b, t.ctid, foo.ctid
+         ->  Index Scan using foo_b_idx on public.foo
+               Output: foo.b, foo.ctid, foo.a
+               Index Cond: (foo.b = 1)
+         ->  Index Scan using test_update_10_a_idx on public.test_update_10 t
+               Output: t.ctid, t.a
+               Index Cond: (t.a = foo.a)
+(9 rows)
+
+And here are the TPS numbers for that query with 10, 20, 40 columns
+table cases.  Note that the more columns the target table has, the
+bigger the target list to compute is with HEAD.
+
+10 columns:
+
+HEAD:
+
+tps = 7594.881268 (excluding connections establishing)
+tps = 7660.451217 (excluding connections establishing)
+tps = 7598.899951 (excluding connections establishing)
+tps = 7413.397046 (excluding connections establishing)
+tps = 7484.978635 (excluding connections establishing)
+
+median: 7594.88
+
+Patched:
+
+tps = 7402.409104 (excluding connections establishing)
+tps = 7532.776214 (excluding connections establishing)
+tps = 7549.397016 (excluding connections establishing)
+tps = 7512.321466 (excluding connections establishing)
+tps = 7448.255418 (excluding connections establishing)
+
+median: 7512.32
+
+20 columns:
+
+HEAD:
+
+tps = 6842.674366 (excluding connections establishing)
+tps = 7151.724481 (excluding connections establishing)
+tps = 7093.727976 (excluding connections establishing)
+tps = 7072.273547 (excluding connections establishing)
+tps = 7040.350004 (excluding connections establishing)
+
+median: 7093.72
+
+Patched:
+
+tps = 7362.941398 (excluding connections establishing)
+tps = 7106.826433 (excluding connections establishing)
+tps = 7353.507317 (excluding connections establishing)
+tps = 7361.944770 (excluding connections establishing)
+tps = 7072.027684 (excluding connections establishing)
+
+median: 7353.50
+
+40 columns:
+
+HEAD:
+
+tps = 6396.845818 (excluding connections establishing)
+tps = 6383.105593 (excluding connections establishing)
+tps = 6370.143763 (excluding connections establishing)
+tps = 6370.455213 (excluding connections establishing)
+tps = 6380.993666 (excluding connections establishing)
+
+median: 6380.99
+
+Patched:
+
+tps = 7091.581813 (excluding connections establishing)
+tps = 7036.805326 (excluding connections establishing)
+tps = 7019.120007 (excluding connections establishing)
+tps = 7025.704379 (excluding connections establishing)
+tps = 6848.846667 (excluding connections establishing)
+
+median: 7025.70
+
+It seems clear that the saving on the target list computation overhead
+that we get from the patch is hard to ignore in this case.
+
+I've attached updated patches, because as Michael pointed out, the
+previous version no longer applies.
+
+--
+Amit Langote
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-10-29 13:03:33
+Message-ID: <CA+HiwqH8MrBQ-Jm+h3YpYL6U4SuMxNE7oqe00iYRvVddYs-bLw@mail.gmail.com>
+
+On Sun, Oct 4, 2020 at 11:44 AM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> On Fri, Sep 11, 2020 at 7:20 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> > Here are the commit messages of the attached patches:
+> >
+> > [PATCH v3 1/3] Overhaul how updates compute a new tuple
+>
+> I tried to assess the performance impact of this rejiggering of how
+> updates are performed.  As to why one may think there may be a
+> negative impact, consider that ExecModifyTable() now has to perform an
+> extra fetch of the tuple being updated for filling in the unchanged
+> values of the update's NEW tuple, because the plan itself will only
+> produce the values of changed columns.
+>
+...
+> It seems clear that the saving on the target list computation overhead
+> that we get from the patch is hard to ignore in this case.
+>
+> I've attached updated patches, because as Michael pointed out, the
+> previous version no longer applies.
+
+Rebased over the recent executor result relation related commits.
+
+--
+Amit Langote
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Heikki Linnakangas <hlinnaka(at)iki(dot)fi>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-10-30 21:55:53
+Message-ID: <e725580f-92e3-4ad3-ea07-137e26fbce63@iki.fi>
+
+On 30/10/2020 23:10, Tom Lane wrote:
+> Heikki Linnakangas <hlinnaka(at)iki(dot)fi> writes:
+>> I also did some quick performance testing with a simple update designed
+>> as a worst-case scenario:
+>
+>> vacuum tab; update tab set b = b, a = a;
+>
+>> In this case, the patch fetches the old tuple, but it wouldn't really
+>> need to, because all the columns are updated. Could we optimize that
+>> special case?
+>
+> I'm not following.  We need to read the old values of a and b for
+> the update source expressions, no?
+>
+> (One could imagine realizing that this is a no-op update, but that
+> seems quite distinct from the problem at hand, and probably not
+> worth the cycles.)
+
+Ah, no, that's not what I meant. You do need to read the old values to
+calculate the new ones, but if you update all the columns or if you
+happened to read all the old values as part of the scan, then you don't
+need to fetch the old tuple in the ModifyTable node.
+
+Let's try better example. Currently with the patch:
+
+postgres=# explain verbose update tab set a = 1;
+                                    QUERY PLAN
+
+---------------------------------------------------------------------------------
+  Update on public.tab  (cost=0.00..269603.27 rows=0 width=0)
+    ->  Seq Scan on public.tab  (cost=0.00..269603.27 rows=10028327
+width=10)
+          Output: 1, ctid
+
+The Modify Table node will fetch the old tuple to get the value for 'b',
+which is unchanged. But if you do:
+
+postgres=# explain verbose update tab set a = 1, b = 2;
+                                    QUERY PLAN
+
+---------------------------------------------------------------------------------
+  Update on public.tab  (cost=0.00..269603.27 rows=0 width=0)
+    ->  Seq Scan on public.tab  (cost=0.00..269603.27 rows=10028327
+width=14)
+          Output: 1, 2, ctid
+
+The Modify Table will still fetch the old tuple, but in this case, it's
+not really necessary, because both columns are overwritten.
+
+- Heikki
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2020-10-30 22:12:19
+Message-ID: <141158.1604095939@sss.pgh.pa.us>
+
+Heikki Linnakangas <hlinnaka(at)iki(dot)fi> writes:
+> .... But if you do:
+
+> postgres=# explain verbose update tab set a = 1, b = 2;
+>                                     QUERY PLAN
+> ---------------------------------------------------------------------------------
+>   Update on public.tab  (cost=0.00..269603.27 rows=0 width=0)
+>     ->  Seq Scan on public.tab  (cost=0.00..269603.27 rows=10028327
+> width=14)
+>           Output: 1, 2, ctid
+
+> The Modify Table will still fetch the old tuple, but in this case, it's
+> not really necessary, because both columns are overwritten.
+
+Ah, that I believe.  Not sure it's a common enough case to spend cycles
+looking for, though.
+
+In any case, we still have to access the old tuple, don't we?
+To lock it and update its t_ctid, whether or not we have use for
+its user columns.  Maybe there's some gain from not having to
+deconstruct the tuple, but it doesn't seem like it'd be much.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-01-26 19:41:58
+Message-ID: <CA+TgmoZnYAT8FUPghEnbLsqK+EnOkvddaq-1HvboAF-JHhMDzw@mail.gmail.com>
+
+On Fri, Oct 30, 2020 at 6:26 PM Heikki Linnakangas <hlinnaka(at)iki(dot)fi> wrote:
+> Yeah, you need to access the old tuple to update its t_ctid, but
+> accessing it twice is still more expensive than accessing it once. Maybe
+> you could optimize it somewhat by keeping the buffer pinned or
+> something. Or push the responsibility down to the table AM, passing the
+> AM only the modified columns, and let the AM figure out how to deal with
+> the columns that were not modified, hoping that it can do something smart.
+
+Just as a point of possible interest, back when I was working on
+zheap, I sort of wanted to take this in the opposite direction. In
+effect, a zheap tuple has system columns that don't exist for a heap
+tuple, and you can't do an update or delete without knowing what the
+values for those columns are, so zheap had to just refetch the tuple,
+but that sucked in comparisons with the existing heap, which didn't
+have to do the refetch. At the time, I thought maybe the right idea
+would be to extend things so that a table AM could specify an
+arbitrary set of system columns that needed to be bubbled up to the
+point where the update or delete happens, but that seemed really
+complicated to implement and I never tried. Here it seems like we're
+thinking of going the other way, and just always doing the refetch.
+That is of course fine for zheap comparative benchmarks: instead of
+making zheap faster, we just make the heap slower!
+
+Well, sort of. I didn't think about the benefits of the refetch
+approach when the tuples are wide. That does cast a somewhat different
+light on things. I suppose we could have both methods and choose the
+one that seems likely to be faster in particular cases, but that seems
+like way too much machinery. Maybe there's some way to further
+optimize accessing the same tuple multiple times in rapid succession
+to claw back some of the lost performance in the slow cases, but I
+don't have a specific idea.
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-02-04 13:40:52
+Message-ID: <CA+TgmoZ3C7PxiSkTzH6CCJh9coHmx++GEiXdX_yf+0MZnUf_sQ@mail.gmail.com>
+
+On Thu, Feb 4, 2021 at 4:33 AM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> So would zheap refetch a tuple using the "ctid" column in the plan's
+> output tuple and then use some other columns from the fetched tuple to
+> actually do the update?
+
+Yes.
+
+> To be clear, the new refetch in ExecModifyTable() is to fill in the
+> unchanged columns in the new tuple.  If we rejigger the
+> table_tuple_update() API to receive a partial tuple (essentially
+> what's in 'planSlot' passed to ExecUpdate) as opposed to the full
+> tuple, we wouldn't need the refetch.
+
+I don't think we should assume that every AM needs the unmodified
+columns. Imagine a table AM that's a columnar store. Imagine that each
+column is stored completely separately, so you have to look up the TID
+once per column and then stick in the new values. Well, clearly you
+want to skip this completely for columns that don't need to be
+modified. If someone gives you all the columns it actually sucks,
+because now you have to look them all up again just to figure out
+which ones you need to change, whereas if they gave you only the
+unmodified columns you could just do nothing for those and save a
+bunch of work.
+
+zheap, though, is always going to need to take another look at the
+tuple to do the update, unless you can pass up some values through
+hidden columns. I'm not exactly sure how expensive that really is,
+though.
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-02-05 16:35:36
+Message-ID: <CA+TgmoaySrmreStt6KiwOs2oPRH196nu0NkNJp0E1YUcFQ0w3A@mail.gmail.com>
+
+On Thu, Feb 4, 2021 at 10:14 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> I guess it would depend on how many of those hidden columns there need
+> to be (in addition to the existing "ctid" hidden column) and how many
+> levels of the plan tree they would need to climb through when bubbling
+> up.
+
+My memory is a bit fuzzy because I haven't looked at this in a while,
+but I feel like there were basically two: a 64-bit UndoRecPtr and an
+integer slot number. I could be misremembering, though.
+
+It's a bit annoying that we percolate things up the tree the way we do
+at all. I realize this is far afield from the topic of this thread.
+But suppose that I join 5 tables and select a subset of the table
+columns in the output. Suppose WLOG the join order is A-B-C-D-E. Well,
+we're going to pull the columns that are needed from A and B and put
+them into the slot representing the result of the A-B join. Then we're
+going to take some columns from that slot and some columns from C and
+put them into the slot representing the result of the A-B-C join. And
+so on until we get to the top. But the slots for the A-B, A-B-C, and
+A-B-C-D joins don't seem to really be needed. At any point in time,
+the value for some column A.x should be the same in all of those
+intermediate slots as it is in the current tuple for the baserel scan
+of A. I *think* the only time it's different is when we've advanced
+the scan for A but haven't gotten around to advancing the joins yet.
+But that just underscores the point: if we didn't have all of these
+intermediate slots around we wouldn't have to keep advancing them all
+separately. Instead we could have the slot at the top, representing
+the final join, pull directly from the baserel slots and skip all the
+junk in the middle.
+
+Maybe there's a real reason that won't work, but the only reason I
+know about why it wouldn't work is that we don't have the bookkeeping
+to make it work.
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-02-05 21:05:43
+Message-ID: <CA+TgmobYSpQKo3wJOZM3LUGtOp_OZr4+sB2ehUxMwHp67BDi1Q@mail.gmail.com>
+
+On Fri, Feb 5, 2021 at 12:06 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> You do realize that we're just copying Datums from one level to the
+> next?  For pass-by-ref data, the Datums generally all point at the
+> same physical data in some disk buffer ... or if they don't, it's
+> because the join method had a good reason to want to copy data.
+
+I am older and dumber than I used to be, but I'm amused at the idea
+that I might be old enough and dumb enough not to understand this. To
+be honest, given that we are just copying the datums, I find it kind
+of surprising that it causes us pain, but it clearly does. If you
+think it's not an issue, then what of the email from Amit Langote to
+which I was responding, or his earlier message at
+http://postgr.es/m/CA+HiwqHUkwcy84uFfUA3qVsyU2pgTwxVkJx1uwPQFSHfPz4rsA@mail.gmail.com
+which contains benchmark results?
+
+As to why it causes us pain, I don't have a full picture of that.
+Target list construction is one problem: we build all these target
+lists for intermediate notes during planning and they're long enough
+-- if the user has a bunch of columns -- and planning is cheap enough
+for some queries that the sheer time to construct the list shows up
+noticeably in profiles. I've seen that be a problem even for query
+planning problems that involve just one table: a test that takes the
+"physical tlist" path can be slower just because the time to construct
+the longer tlist is significant and the savings from postponing tuple
+deforming isn't. It seems impossible to believe that it can't also
+hurt us on join queries that actually make use of a lot of columns, so
+that they've all got to be included in tlists at every level of the
+join tree. I believe that the execution-time overhead isn't entirely
+trivial either. Sure, copying an 8-byte quantity is pretty cheap, but
+if you have a lot of columns and you copy them a lot of times for each
+of a lot of tuples, it adds up. Queries that do enough "real work"
+e.g. calling expensive functions, forcing disk I/O, etc. will make the
+effect of a bunch of x[i] = y[j] stuff unnoticeable, but there are
+plenty of queries that don't really do anything expensive -- they're
+doing simple joins of data that's already in memory. Even there,
+accessing buffers figures to be more expensive because it's shared
+memory with locking and cache line contention; but I don't think that
+means we can completely ignore the performance impact of backend-local
+computation. b8d7f053c5c2bf2a7e8734fe3327f6a8bc711755 is a good
+example of getting a significant gain by refactoring to reduce
+seemingly trivial overheads -- in that case, AIUI, the benefits are
+around fewer function calls and better CPU branch prediction.
+
+> If we didn't have the intermediate tuple slots, we'd have to have
+> some other scheme for identifying which data to examine in intermediate
+> join levels' quals.  Maybe you can devise a scheme that has less overhead,
+> but it's not immediately obvious that any huge win would be available.
+
+I agree. I'm inclined to suspect that some benefit is possible, but
+that might be wrong and it sure doesn't look easy.
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-02-05 21:53:44
+Message-ID: <137701.1612562024@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> As to why it causes us pain, I don't have a full picture of that.
+> Target list construction is one problem: we build all these target
+> lists for intermediate notes during planning and they're long enough
+> -- if the user has a bunch of columns -- and planning is cheap enough
+> for some queries that the sheer time to construct the list shows up
+> noticeably in profiles.
+
+Well, the tlist data structure is just about completely separate from
+the TupleTableSlot mechanisms.  I'm more prepared to believe that
+we could improve on the former, though I don't have any immediate
+ideas about how.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-23 16:46:40
+Message-ID: <CA+TgmoZ98JHuMPvT7NNOz9-CZP9VMY_sR-fk1MGJGE_rM7yuWg@mail.gmail.com>
+
+On Wed, Mar 3, 2021 at 9:39 AM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> Just noticed that a test added by the recent 927f453a941 fails due to
+> 0002.  We no longer allow moving a row into a postgres_fdw partition
+> if it is among the UPDATE's result relations, whereas previously we
+> would if the UPDATE on that partition is already finished.
+>
+> To fix, I've adjusted the test case.  Attached updated version.
+
+I spent some time studying this patch this morning. As far as I can
+see, 0001 is a relatively faithful implementation of the design Tom
+proposed back in early 2019. I think it would be nice to either get
+this committed or else decide that we don't want it and what we're
+going to try to do instead, because we can't make UPDATEs and DELETEs
+stop sucking with partitioned tables until we settle on some solution
+to the problem that is inheritance_planner(), and that strikes me as
+an *extremely* important problem. Lots of people are trying to use
+partitioning in PostgreSQL, and they don't like finding out that, in
+many cases, it makes things slower rather than faster. Neither this
+nor any other patch is going to solve that problem in general, because
+there are *lots* of things that haven't been well-optimized for
+partitioning yet. But, this is a pretty important case that we should
+really try to do something about.
+
+So, that said, here are some random comments:
+
+- I think it would be interesting to repeat your earlier benchmarks
+using -Mprepared. One question I have is whether we're saving overhead
+here during planning at the price of execution-time overhead, or
+whether we're saving during both planning and execution.
+
+- Until I went back and found your earlier remarks on this thread, I
+was confused as to why you were replacing a JunkFilter with a
+ProjectionInfo. I think it would be good to try to add some more
+explicit comments about that design choice, perhaps as header comments
+for ExecGetUpdateNewTuple, or maybe there's a better place. I'm still
+not sure why we need to do the same thing for the insert case, which
+seems to just be about removing junk columns. At least in the non-JIT
+case, it seems to me that ExecJunkFilter() should be cheaper than
+ExecProject(). Is it different enough to matter? Does the fact that we
+can JIT the ExecProject() work make it actually faster? These are
+things I don't know.
+
+- There's a comment which you didn't write but just moved which I find
+to be quite confusing. It says "For UPDATE/DELETE, find the
+appropriate junk attr now. Typically, this will be a 'ctid' or
+'wholerow' attribute, but in the case of a foreign data wrapper it
+might be a set of junk attributes sufficient to identify the remote
+row." But, the block of code which follows caters only to the 'ctid'
+and 'wholerow' cases, not anything else. Perhaps that's explained by
+the comment a bit further down which says "When there is a row-level
+trigger, there should be a wholerow attribute," but if the point is
+that this code is only reached when there's a row-level trigger,
+that's far from obvious. It *looks* like something we'd reach for ANY
+insert or UPDATE case. Maybe it's not your job to do anything about
+this confusion, but I thought it was worth highlighting.
+
+- The comment for filter_junk_tlist_entries(), needless to say, is of
+the highest quality, but would it make any sense to think about having
+an option for expand_tlist() to omit the junk entries itself, to avoid
+extra work? I'm unclear whether we want that behavior in all UPDATE
+cases or only some of them, because preproces_targetlist() has a call
+to expand_tlist() to set parse->onConflict->onConflictSet that does
+not call filter_junk_tlist_entries() on the result. Does this patch
+need to make any changes to the handling of ON CONFLICT .. UPDATE? It
+looks to me like right now it doesn't, but I don't know whether that's
+an oversight or intentional.
+
+- The output changes in the main regression test suite are pretty easy
+to understand: we're just seeing columns that no longer need to get
+fed through the execution get dropped. The changes in the postgres_fdw
+results are harder to understand. In general, it appears that what's
+happening is that we're no longer outputting the non-updated columns
+individually -- which makes sense -- but now we're outputting a
+whole-row var that wasn't there before, e.g.:
+
+-         Output: foreign_tbl.a, (foreign_tbl.b + 15), foreign_tbl.ctid
++         Output: (foreign_tbl.b + 15), foreign_tbl.ctid, foreign_tbl.*
+
+Since this is postgres_fdw, we can re-fetch the row using CTID, so
+it's not clear to me why we need foreign_tbl.* when we didn't before.
+Maybe the comments need improvement.
+
+- Specifically, I think the comments in preptlist.c need some work.
+You've edited the top-of-file comment, but I don't think it's really
+accurate. The first sentence says "For INSERT and UPDATE, the
+targetlist must contain an entry for each attribute of the target
+relation in the correct order," but I don't think that's really true
+any more. It's certainly not what you see in the EXPLAIN output. The
+paragraph goes on to explain that UPDATE has a second target list, but
+(a) that seems to contradict the first sentence and (b) that second
+target list isn't what you see when you run EXPLAIN. Also, there's no
+mention of what happens for FDWs here, but it's evidently different,
+as per the previous review comment.
+
+- The comments atop fix_join_expr() should be updated. Maybe you can
+just adjust the wording for case #2.
+
+OK, that's all I've got based on a first read-through. Thanks for your
+work on this.
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-24 19:22:37
+Message-ID: <1147284.1616613757@sss.pgh.pa.us>
+
+I wrote:
+> Yeah, it's on my to-do list for this CF, but I expect it's going to
+> take some concentrated study and other things keep intruding :-(.
+
+I've started to look at this seriously, and I wanted to make a note
+about something that I think we should try to do, but there seems
+little hope of shoehorning it in for v14.
+
+That "something" is that ideally, the ModifyTable node should pass
+only the updated column values to the table AM or FDW, and let that
+lower-level code worry about reconstructing a full tuple by
+re-fetching the unmodified columns.  When I first proposed this
+concept, I'd imagined that maybe we could avoid the additional tuple
+read that this implementation requires by combining it with the
+tuple access that a heap UPDATE must do anyway to lock and outdate
+the target tuple.  Another example of a possible win is Andres'
+comment upthread that a columnar-storage AM would really rather
+deal only with the modified columns.  Also, the patch as it stands
+asks FDWs to supply all columns in a whole-row junk var, which is
+something that might become unnecessary.
+
+However, there are big stumbling blocks in the way.  ModifyTable
+is responsible for applying CHECK constraints, which may require
+looking at the values of not-modified columns.  An even bigger
+problem is that per-row triggers currently expect to be given
+the whole proposed row (and to be able to change columns not
+already marked for update).  We could imagine redefining the
+trigger APIs to reduce the overhead here, but that's certainly
+not going to happen in time for v14.
+
+So for now I think we have to stick with Amit's design of
+reconstructing the full updated tuple at the outset in
+ModifyTable, and then proceeding pretty much as updates
+have done in the past.  But there's more we can do later.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-27 16:30:07
+Message-ID: <2009402.1616862607@sss.pgh.pa.us>
+
+Amit Langote <amitlangote09(at)gmail(dot)com> writes:
+> Attached updated version of the patch.  I have forgotten to mention in
+> my recent posts on this thread one thing about 0001 that I had
+> mentioned upthread back in June.  That it currently fails a test in
+> postgres_fdw's suite due to a bug of cross-partition updates that I
+> decided at the time to pursue in another thread:
+> https://www.postgresql.org/message-id/CA%2BHiwqE_UK1jTSNrjb8mpTdivzd3dum6mK--xqKq0Y9VmfwWQA%40mail.gmail.com
+
+Yeah, I ran into that too.  I think we need not try to fix it in HEAD;
+we aren't likely to commit 0001 and 0002 separately.  We need some fix
+for the back branches, but that would better be discussed in the other
+thread.  (Note that the version of 0001 I attach below shows the actual
+output of the postgres_fdw test, including a failure from said bug.)
+
+I wanted to give a data dump of where I am.  I've reviewed and
+nontrivially modified 0001 and the executor parts of 0002, and
+I'm fairly happy with the state of that much of the code now.
+(Note that 0002 below contains some cosmetic fixes, such as comments,
+that logically belong in 0001, but I didn't bother to tidy that up
+since I'm not seeing these as separate commits anyway.)
+
+The planner, however, still needs a lot of work.  There's a serious
+functional problem, in that UPDATEs across partition trees having
+more than one foreign table fail with
+
+ERROR:  junk column "wholerow" of child relation 5 conflicts with parent junk column with same name
+
+(cf. multiupdate.sql test case attached).  I think we could get around
+that by requiring "wholerow" junk attrs to have vartype RECORDOID instead
+of the particular table's rowtype, which might also remove the need for
+some of the vartype translation hacking in 0002.  But I haven't tried yet.
+
+More abstractly, I really dislike the "fake variable" design, primarily
+the aspect that you made the fake variables look like real columns of
+the parent table with attnums just beyond the last real one.  I think
+this is just a recipe for obscuring bugs, since it means you have to
+lobotomize a lot of bad-attnum error checks.  The alternative I'm
+considering is to invent a separate RTE that holds all the junk columns.
+Haven't tried that yet either.
+
+The situation in postgres_fdw is not great either, specifically this
+change:
+
+[... 1 diff lines omitted ...]
+ 	 */
+ 	if (plan && plan->operation == CMD_UPDATE &&
+ 		(resultRelInfo->ri_usesFdwDirectModify ||
+-		 resultRelInfo->ri_FdwState) &&
+-		resultRelInfo > mtstate->resultRelInfo + mtstate->mt_whichplan)
++		 resultRelInfo->ri_FdwState))
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+ 				 errmsg("cannot route tuples into foreign table to be updated \"%s\"",
+
+which is what forced you to remove or lobotomize several regression
+test cases.  Now admittedly, that just moves the state of play for
+cross-partition updates into postgres_fdw partitions from "works
+sometimes" to "works never".  But I don't like the idea that we'll
+be taking away actual functionality.
+
+I have a blue-sky idea for fixing that properly, which is to disable FDW
+direct updates when there is a possibility of a cross-partition update,
+instead doing it the old way with a remote cursor reading the source rows
+for later UPDATEs.  (If anyone complains that this is too slow, my answer
+is "it can be arbitrarily fast when it doesn't have to give the right
+answer".  Failing on cross-partition updates isn't acceptable.)  The point
+is that once we have issued DECLARE CURSOR, the cursor's view of the
+source data is static so it doesn't matter if we insert new rows into the
+remote table.  The hard part of that is to make sure that the DECLARE
+CURSOR gets issued before any updates from other partitions can arrive,
+which I think means we'd need to issue it during plan tree startup not at
+first fetch from the ForeignScan node.  Maybe that happens already, or
+maybe we'd need a new/repurposed FDW API call.  I've not researched it.
+
+Anyway, I'd really like to get this done for v14, so I'm going to buckle
+down and try to fix the core-planner issues I mentioned.  It'd be nice
+if somebody could look at fixing the postgres_fdw problem in parallel
+with that.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-27 18:11:13
+Message-ID: <2016234.1616868673@sss.pgh.pa.us>
+
+I wrote:
+> ... which is what forced you to remove or lobotomize several regression
+> test cases.  Now admittedly, that just moves the state of play for
+> cross-partition updates into postgres_fdw partitions from "works
+> sometimes" to "works never".  But I don't like the idea that we'll
+> be taking away actual functionality.
+> I have a blue-sky idea for fixing that properly, which is to disable FDW
+> direct updates when there is a possibility of a cross-partition update,
+> instead doing it the old way with a remote cursor reading the source rows
+> for later UPDATEs.
+
+After further poking at this, I realize that there is an independent reason
+why a direct FDW update is unsuitable in a partitioned UPDATE: it fails to
+cope with cases where a row needs to be moved *out* of a remote table.
+(If you were smart and put a CHECK constraint equivalent to the partition
+constraint on the remote table, you'll get a CHECK failure.  If you did
+not do that, you just silently get the wrong behavior, with the row
+updated where it is and thus no longer accessible via the partitioned
+table.)  Again, backing off trying to use a direct update seems like
+the right route to a fix.
+
+So the short answer here is that postgres_fdw is about 75% broken for
+cross-partition updates anyway, so making it 100% broken isn't giving
+up as much as I thought.  Accordingly, I'm not going to consider that
+issue to be a blocker for this patch.  Still, if anybody wants to
+work on un-breaking it, that'd be great.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-29 14:41:48
+Message-ID: <2244131.1617028908@sss.pgh.pa.us>
+
+Amit Langote <amitlangote09(at)gmail(dot)com> writes:
+> On Sun, Mar 28, 2021 at 1:30 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> I wanted to give a data dump of where I am.  I've reviewed and
+>> nontrivially modified 0001 and the executor parts of 0002, and
+>> I'm fairly happy with the state of that much of the code now.
+
+> Thanks a lot for that work.  I have looked at the changes and I agree
+> that updateColnosLists + ExecBuildUpdateProjection() looks much better
+> than updateTargetLists in the original patch.  Looking at
+> ExecBuildUpdateProjection(), I take back my comment upthread regarding
+> the performance characteristics of your approach, that the prepared
+> statements would suffer from having to build the update-new-tuple
+> projection(s) from scratch on every execution.
+
+Yeah, I don't see any reason why the custom projection-build code
+would be any slower than the regular path.  Related to this, though,
+I was wondering whether we could get a useful win by having
+nodeModifyTable.c be lazier about doing the per-target-table
+initialization steps.  I think we have to open and lock all the
+tables at start for semantic reasons, so maybe that swamps everything
+else.  But we could avoid purely-internal setup steps, such as
+building the slots and projection expressions, until the first time
+a particular target is actually updated into.  This'd help if we've
+failed to prune a lot of partitions that the update/delete won't
+actually affect.
+
+>> More abstractly, I really dislike the "fake variable" design, primarily
+>> the aspect that you made the fake variables look like real columns of
+>> the parent table with attnums just beyond the last real one.  I think
+>> this is just a recipe for obscuring bugs, since it means you have to
+>> lobotomize a lot of bad-attnum error checks.  The alternative I'm
+>> considering is to invent a separate RTE that holds all the junk columns.
+>> Haven't tried that yet either.
+
+> Hmm, I did expect to hear a strong critique of that piece of code.  I
+> look forward to reviewing your alternative implementation.
+
+I got one version working over the weekend, but I didn't like the amount
+of churn it forced in postgres_fdw (and, presumably, other FDWs).  Gimme
+a day or so to try something else.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-30 04:51:15
+Message-ID: <2766905.1617079875@sss.pgh.pa.us>
+
+Here's a v13 patchset that I feel pretty good about.
+
+My original thought for replacing the "fake variable" design was to
+add another RTE holding the extra variables, and then have setrefs.c
+translate the placeholder variables to the real thing at the last
+possible moment.  I soon realized that instead of an actual RTE,
+it'd be better to invent a special varno value akin to INDEX_VAR
+(I called it ROWID_VAR, though I'm not wedded to that name).  Info
+about the associated variables is kept in a list of RowIdentityVarInfo
+structs, which are more suitable than a regular RTE would be.
+
+I got that and the translate-in-setrefs approach more or less working,
+but it was fairly messy, because the need to know about these special
+variables spilled into FDWs and a lot of other places; for example
+indxpath.c needed a special check for them when deciding if an
+index-only scan is possible.  What turns out to be a lot cleaner is
+to handle the translation in adjust_appendrel_attrs_mutator(), so that
+we have converted to real variables by the time we reach any
+relation-scan-level logic.
+
+I did end up having to break the API for FDW AddForeignUpdateTargets
+functions: they need to do things differently when adding junk columns,
+and they need different parameters.  This seems all to the good though,
+because the old API has been a backwards-compatibility hack for some
+time (e.g., in not passing the "root" pointer).
+
+Some other random notes:
+
+* I was unimpressed with the idea of distinguishing different target
+relations by embedding integer constants in the plan.  In the first
+place, the implementation was extremely fragile --- there was
+absolutely NOTHING tying the counter you used to the subplans' eventual
+indexes in the ModifyTable lists.  Plus I don't have a lot of faith
+that setrefs.c will reliably do what you want in terms of bubbling the
+things up.  Maybe that could be made more robust, but the other problem
+is that the EXPLAIN output is just about unreadable; nobody will
+understand what "(0)" means.  So I went back to the idea of emitting
+tableoid, and installed a hashtable plus a one-entry lookup cache
+to make the run-time mapping as fast as I could.  I'm not necessarily
+saying that this is how it has to be indefinitely, but I think we
+need more work on planner and EXPLAIN infrastructure before we can
+get the idea of directly providing a list index to work nicely.
+
+* I didn't agree with your decision to remove the now-failing test
+cases from postgres_fdw.sql.  I think it's better to leave them there,
+especially in the cases where we were checking the plan as well as
+the execution.  Hopefully we'll be able to un-break those soon.
+
+* I updated a lot of hereby-obsoleted comments, which makes the patch
+a bit longer than v12; but actually the code is a good bit smaller.
+There's a noticeable net code savings in src/backend/optimizer/,
+which there was not before.
+
+I've not made any attempt to do performance testing on this,
+but I think that's about the only thing standing between us
+and committing this thing.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-30 18:39:18
+Message-ID: <2919360.1617129558@sss.pgh.pa.us>
+
+I wrote:
+> I've not made any attempt to do performance testing on this,
+> but I think that's about the only thing standing between us
+> and committing this thing.
+
+I think the main gating condition for committing this is "does it
+make things worse for simple non-partitioned updates?".  The need
+for an extra tuple fetch per row certainly makes it seem like there
+could be a slowdown there.  However, in some tests here with current
+HEAD (54bb91c30), I concur with Amit's findings that there's barely
+any slowdown in that case.  I re-did Heikki's worst-case example [1]
+of updating both columns of a 2-column table.  I also tried variants
+of that involving updating two columns of a 6-column table and of a
+10-column table, figuring that those cases might be a bit more
+representative of typical usage (see attached scripts).  What I got
+was
+
+Times in ms, for the median of 3 runs:
+
+Table width	HEAD	patch	HEAD	patch
+		-- jit on ---	-- jit off --
+
+2 columns	12528	13329	12574	12922
+6 columns	15861	15862	14775	15249
+10 columns	18399	16985	16994	16907
+
+So even with the worst case, it's not too bad, just a few percent
+worse, and once you get to a reasonable number of columns the v13
+patch is starting to win.
+
+However, I then tried a partitioned equivalent of the 6-column case
+(script also attached), and it looks like
+
+6 columns	16551	19097	15637	18201
+
+which is really noticeably worse, 16% or so.  I poked at it with
+"perf" to see if there were any clear bottlenecks, and didn't find
+a smoking gun.  As best I can tell, the extra overhead must come
+from the fact that all the tuples are now passing through an Append
+node that's not there in the old-style plan tree.  I find this
+surprising, because a (non-parallelized) Append doesn't really *do*
+much; it certainly doesn't add any data copying or the like.
+Maybe it's not so much the Append as that the rules for what kind of
+tuple slot can be used have changed somehow?  Andres would have a
+clearer idea about that than I do.
+
+Anyway, I'm satisfied that this patch isn't likely to seriously
+hurt non-partitioned cases.  There may be some micro-optimization
+that could help simple partitioned cases, though.
+
+This leaves us with a question whether to commit this patch now or
+delay it till we have a better grip on why cases like this one are
+slower.  I'm inclined to think that since there are a lot of clear
+wins for users of partitioning, we shouldn't let the fact that there
+are also some losses block committing.  But it's a judgment call.
+
+			regards, tom lane
+
+[1] https://www.postgresql.org/message-id/2e50d782-36f9-e723-0c4b-d133e63c6127%40iki.fi
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-30 22:13:45
+Message-ID: <2993604.1617142425@sss.pgh.pa.us>
+
+I wrote:
+> However, I then tried a partitioned equivalent of the 6-column case
+> (script also attached), and it looks like
+> 6 columns	16551	19097	15637	18201
+> which is really noticeably worse, 16% or so.
+
+... and on the third hand, that might just be some weird compiler-
+and platform-specific artifact.
+
+Using the exact same compiler (RHEL8's gcc 8.3.1) on a different
+x86_64 machine, I measure the same case as about 7% slowdown not
+16%.  That's still not great, but it calls the original measurement
+into question, for sure.
+
+Using Apple's clang 12.0.0 on an M1 mini, the patch actually clocks
+in a couple percent *faster* than HEAD, for both the partitioned and
+unpartitioned 6-column test cases.
+
+So I'm not sure what to make of these results, but my level of concern
+is less than it was earlier today.  I might've just gotten trapped by
+the usual bugaboo of micro-benchmarking, ie putting too much stock in
+only one test case.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-31 02:56:08
+Message-ID: <3116227.1617159368@sss.pgh.pa.us>
+
+I noticed something else interesting.  If you try an actually-useful
+UPDATE, ie one that has to do some computation in the target list,
+you can get a plan like this if it's a partitioned table:
+
+EXPLAIN (verbose, costs off) UPDATE parent SET f2 = f2 + 1;
+                                QUERY PLAN
+---------------------------------------------------------------------------
+ Update on public.parent
+   Update on public.child1 parent_1
+   Update on public.child2 parent_2
+   Update on public.child3 parent_3
+   ->  Append
+         ->  Seq Scan on public.child1 parent_1
+               Output: (parent_1.f2 + 1), parent_1.tableoid, parent_1.ctid
+         ->  Seq Scan on public.child2 parent_2
+               Output: (parent_2.f2 + 1), parent_2.tableoid, parent_2.ctid
+         ->  Seq Scan on public.child3 parent_3
+               Output: (parent_3.f2 + 1), parent_3.tableoid, parent_3.ctid
+
+But when using traditional inheritance, it looks more like:
+
+EXPLAIN (verbose, costs off) UPDATE parent SET f2 = f2 + 1;
+                                QUERY PLAN
+---------------------------------------------------------------------------
+ Update on public.parent
+   Update on public.parent parent_1
+   Update on public.child1 parent_2
+   Update on public.child2 parent_3
+   Update on public.child3 parent_4
+   ->  Result
+         Output: (parent.f2 + 1), parent.tableoid, parent.ctid
+         ->  Append
+               ->  Seq Scan on public.parent parent_1
+                     Output: parent_1.f2, parent_1.tableoid, parent_1.ctid
+               ->  Seq Scan on public.child1 parent_2
+                     Output: parent_2.f2, parent_2.tableoid, parent_2.ctid
+               ->  Seq Scan on public.child2 parent_3
+                     Output: parent_3.f2, parent_3.tableoid, parent_3.ctid
+               ->  Seq Scan on public.child3 parent_4
+                     Output: parent_4.f2, parent_4.tableoid, parent_4.ctid
+
+That is, instead of shoving the "f2 + 1" computation down to the table
+scans, it gets done in a separate Result node, implying yet another
+extra node in the plan with resultant slowdown.  The reason for this
+seems to be that apply_scanjoin_target_to_paths has special logic
+to push the target down to members of a partitioned table, but it
+doesn't do that for other sorts of appendrels.  That isn't new
+with this patch, you can see the same behavior in SELECT.
+
+Given the distinct whiff of second-class citizenship that traditional
+inheritance has today, I'm not sure how excited people will be about
+fixing this.  I've complained before that apply_scanjoin_target_to_paths
+is brute-force and needs to be rewritten, but I don't really want to
+undertake that task right now.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-31 06:14:06
+Message-ID: <3126956.1617171246@sss.pgh.pa.us>
+
+Amit Langote <amitlangote09(at)gmail(dot)com> writes:
+> On Wed, Mar 31, 2021 at 11:56 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> ... I've complained before that apply_scanjoin_target_to_paths
+>> is brute-force and needs to be rewritten, but I don't really want to
+>> undertake that task right now.
+
+> I remember having *unsuccessfully* tried to make
+> apply_scanjoin_target_to_paths() do the targetlist pushdown for the
+> traditional inheritance cases as well.  I agree that rethinking the
+> whole apply_scanjoin_target_to_paths() approach might be a better use
+> of our time.  It has a looping-over-the-whole-partition-array
+> bottleneck for simple lookup queries that I have long wanted to
+> propose doing something about.
+
+I was wondering if we could get anywhere by pushing more smarts
+down to the level of create_projection_path itself, ie if we see
+we're trying to apply a projection to an AppendPath then push it
+underneath that automatically.  Then maybe some of the hackery
+in apply_scanjoin_target_to_paths could go away.
+
+There's already an attempt at that in apply_projection_to_path,
+but it's not completely clean so there are callers that can't
+use it.  Maybe a little more thought about how to do that
+in a way that violates no invariants would yield dividends.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-31 12:54:04
+Message-ID: <CA+HiwqFaTia5D6sBQzNQhu9Vt-09Ad+TkUveX-oC-uu_sVSXFw@mail.gmail.com>
+
+On Tue, Mar 30, 2021 at 1:51 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Here's a v13 patchset that I feel pretty good about.
+
+Thanks.  After staring at this for a day now, I do too.
+
+> My original thought for replacing the "fake variable" design was to
+> add another RTE holding the extra variables, and then have setrefs.c
+> translate the placeholder variables to the real thing at the last
+> possible moment.  I soon realized that instead of an actual RTE,
+> it'd be better to invent a special varno value akin to INDEX_VAR
+> (I called it ROWID_VAR, though I'm not wedded to that name).  Info
+> about the associated variables is kept in a list of RowIdentityVarInfo
+> structs, which are more suitable than a regular RTE would be.
+>
+> I got that and the translate-in-setrefs approach more or less working,
+> but it was fairly messy, because the need to know about these special
+> variables spilled into FDWs and a lot of other places; for example
+> indxpath.c needed a special check for them when deciding if an
+> index-only scan is possible.  What turns out to be a lot cleaner is
+> to handle the translation in adjust_appendrel_attrs_mutator(), so that
+> we have converted to real variables by the time we reach any
+> relation-scan-level logic.
+>
+> I did end up having to break the API for FDW AddForeignUpdateTargets
+> functions: they need to do things differently when adding junk columns,
+> and they need different parameters.  This seems all to the good though,
+> because the old API has been a backwards-compatibility hack for some
+> time (e.g., in not passing the "root" pointer).
+
+This all looks really neat.
+
+I couldn't help but think that the RowIdentityVarInfo management code
+looks a bit like SpecialJunkVarInfo stuff in my earliest patches, but
+of course without all the fragility of assigning "fake" attribute
+numbers to a "real" base relation(s).
+
+> Some other random notes:
+>
+> * I was unimpressed with the idea of distinguishing different target
+> relations by embedding integer constants in the plan.  In the first
+> place, the implementation was extremely fragile --- there was
+> absolutely NOTHING tying the counter you used to the subplans' eventual
+> indexes in the ModifyTable lists.  Plus I don't have a lot of faith
+> that setrefs.c will reliably do what you want in terms of bubbling the
+> things up.  Maybe that could be made more robust, but the other problem
+> is that the EXPLAIN output is just about unreadable; nobody will
+> understand what "(0)" means.  So I went back to the idea of emitting
+> tableoid, and installed a hashtable plus a one-entry lookup cache
+> to make the run-time mapping as fast as I could.  I'm not necessarily
+> saying that this is how it has to be indefinitely, but I think we
+> need more work on planner and EXPLAIN infrastructure before we can
+> get the idea of directly providing a list index to work nicely.
+
+Okay.
+
+> * I didn't agree with your decision to remove the now-failing test
+> cases from postgres_fdw.sql.  I think it's better to leave them there,
+> especially in the cases where we were checking the plan as well as
+> the execution.  Hopefully we'll be able to un-break those soon.
+
+Okay.
+
+> * I updated a lot of hereby-obsoleted comments, which makes the patch
+> a bit longer than v12; but actually the code is a good bit smaller.
+> There's a noticeable net code savings in src/backend/optimizer/,
+> which there was not before.
+
+Agreed.  (I had evidently missed a bunch of comments referring to the
+old ways of how inherited updates are performed.)
+
+> I've not made any attempt to do performance testing on this,
+> but I think that's about the only thing standing between us
+> and committing this thing.
+
+I reran some of the performance tests I did earlier (I've attached the
+modified test running script for reference):
+
+pgbench -n -T60 -M{simple|prepared} -f nojoin.sql
+
+nojoin.sql:
+
+\set a random(1, 1000000)
+update test_table t set b = :a where a = :a;
+
+...and here are the tps figures:
+
+-Msimple
+
+nparts  10cols      20cols      40cols
+
+master:
+64      10112       9878        10920
+128     9662        10691       10604
+256     9642        9691        10626
+1024    8589        9675        9521
+
+patched:
+64      13493       13463       13313
+128     13305       13447       12705
+256     13190       13161       12954
+1024    11791       11408       11786
+
+No variation across various column counts, but the patched improves
+the tps for each case by quite a bit.
+
+-Mprepared (plan_cache_mode=force_generic_plan)
+
+master:
+64      2286        2285        2266
+128     1163        1127        1091
+256     531         519         544
+1024    77          71          69
+
+patched:
+64      6522        6612        6275
+128     3568        3625        3372
+256     1847        1710        1823
+1024    433         427         386
+
+Again, no variation across columns counts.  tps drops as partition
+count increases both before and after applying the patches, although
+patched performs way better, which is mainly attributable to the
+ability of UPDATE to now utilize runtime pruning (actually of the
+Append under ModifyTable).  The drop as partition count increases can
+be attributed to the fact that with a generic plan, there are a bunch
+of steps that must be done across all partitions, such as
+AcauireExecutorLocks(), ExecCheckRTPerms(), per-result-rel
+initializations in ExecInitModifyTable(), etc., even with the patched.
+As mentioned upthread, [1] can help with the last bit.
+
+--
+Amit Langote
+EDB: http://www.enterprisedb.com
+
+[1] https://commitfest.postgresql.org/32/2621/
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-31 15:58:38
+Message-ID: <3225921.1617206318@sss.pgh.pa.us>
+
+Amit Langote <amitlangote09(at)gmail(dot)com> writes:
+> On Tue, Mar 30, 2021 at 1:51 PM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> Here's a v13 patchset that I feel pretty good about.
+
+> Thanks.  After staring at this for a day now, I do too.
+
+Thanks for looking!  Pushed after some more docs-fiddling and a final
+read-through.  I think the only code change from v13 is that I decided
+to convert ExecGetJunkAttribute into a "static inline", since it's
+just a thin wrapper around slot_getattr().  Doesn't really help
+performance much, but it shouldn't hurt.
+
+> ... The drop as partition count increases can
+> be attributed to the fact that with a generic plan, there are a bunch
+> of steps that must be done across all partitions, such as
+> AcauireExecutorLocks(), ExecCheckRTPerms(), per-result-rel
+> initializations in ExecInitModifyTable(), etc., even with the patched.
+> As mentioned upthread, [1] can help with the last bit.
+
+I'll try to find some time to look at that one.
+
+I'd previously been thinking that we couldn't be lazy about applying
+most of those steps at executor startup, but on second thought,
+ExecCheckRTPerms should be a no-op anyway for child tables.  So
+maybe it would be okay to not take a lock, much less do the other
+stuff, until the particular child table is stored into.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-31 17:01:38
+Message-ID: <CA+TgmoZ7NaGZBuSny-pp_o-B4kiWw9ZbUbWkTZz7+0ZBdZYfEg@mail.gmail.com>
+
+On Tue, Mar 30, 2021 at 12:51 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Maybe that could be made more robust, but the other problem
+> is that the EXPLAIN output is just about unreadable; nobody will
+> understand what "(0)" means.
+
+I think this was an idea that originally came from me, prompted by
+what we already do for:
+
+rhaas=# explain verbose select 1 except select 2;
+                                 QUERY PLAN
+-----------------------------------------------------------------------------
+ HashSetOp Except  (cost=0.00..0.06 rows=1 width=8)
+   Output: (1), (0)
+   ->  Append  (cost=0.00..0.05 rows=2 width=8)
+         ->  Subquery Scan on "*SELECT* 1"  (cost=0.00..0.02 rows=1 width=8)
+               Output: 1, 0
+               ->  Result  (cost=0.00..0.01 rows=1 width=4)
+                     Output: 1
+         ->  Subquery Scan on "*SELECT* 2"  (cost=0.00..0.02 rows=1 width=8)
+               Output: 2, 1
+               ->  Result  (cost=0.00..0.01 rows=1 width=4)
+                     Output: 2
+(11 rows)
+
+That is admittedly pretty magical, but it's a precedent. If you think
+the relation OID to subplan index lookup is fast enough that it
+doesn't matter, then I guess it's OK, but I guess my opinion is that
+the subplan index feels like the thing we really want, and if we're
+passing anything else up the plan tree, that seems to be a decision
+made out of embarrassment rather than conviction. I think the real
+problem here is that the deparsing code isn't in on the secret. If in
+the above example, or in this patch, it deparsed as (Subplan Index) at
+the parent level, and 0, 1, 2, ... in the children, it wouldn't
+confuse anyone, or at least not much more than EXPLAIN output does in
+general.
+
+Or even if we just output (Constant-Value) it wouldn't be that bad.
+The whole convention of deparsing target lists by recursing into the
+children, or one of them, in some ways obscures what's really going
+on. I did a talk a few years ago in which I made those target lists
+deparse as $OUTER.0, $OUTER.1, $INNER.0, etc. and I think people found
+that pretty enlightening, because it's sort of non-obvious in what way
+table foo is present when a target list 8 levels up in the join tree
+claims to have a value for foo.x. Now, such notation can't really be
+recommended in general, because it'd be too hard to understand what
+was happening in a lot of cases, but the recursive stuff is clearly
+not without its own attendant confusions.
+
+Thanks to both of you for working on this! As I said before, this
+seems like really important work.
+
+--
+Robert Haas
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-03-31 17:24:01
+Message-ID: <3230221.1617211441@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> On Tue, Mar 30, 2021 at 12:51 AM Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> Maybe that could be made more robust, but the other problem
+>> is that the EXPLAIN output is just about unreadable; nobody will
+>> understand what "(0)" means.
+
+> I think this was an idea that originally came from me, prompted by
+> what we already do for:
+
+I agree that we have some existing behavior that's related to this, but
+it's still messy, and I couldn't find any evidence that suggested that the
+runtime lookup costs anything.  Typical subplans are going to deliver
+long runs of tuples from the same target relation, so as long as we
+maintain a one-element cache of the last lookup result, it's only about
+one comparison per tuple most of the time.
+
+> I think the real
+> problem here is that the deparsing code isn't in on the secret.
+
+Agreed; if we spent some more effort on that end of it, maybe we
+could do something different here.  I'm not very sure what good
+output would look like though.  A key advantage of tableoid is
+that that's already a thing people know about.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-04-01 03:06:29
+Message-ID: <CAApHDvpM0pK8HLFv5UODsTBS6c8AKF3Vev0C24Qx47k_j35RXA@mail.gmail.com>
+
+On Thu, 1 Apr 2021 at 15:09, Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> Note that the patch over there doesn't do anything about
+> AcquireExecutorLocks() bottleneck, as there are some yet-unsolved race
+> conditions that were previously discussed here:
+>
+> https://www.postgresql.org/message-id/flat/CAKJS1f_kfRQ3ZpjQyHC7=PK9vrhxiHBQFZ+hc0JCwwnRKkF3hg(at)mail(dot)gmail(dot)com
+
+The only way I can think of so far to get around having to lock all
+child partitions is pretty drastic and likely it's too late to change
+anyway.  The idea is that when you attach an existing table as a
+partition that you can no longer access it directly. We'd likely have
+to invent a new relkind for partitions for that to work.  This would
+mean that we shouldn't ever need to lock individual partitions as all
+things which access them must do so via the parent. I imagined that we
+might still be able to truncate partitions with an ALTER TABLE ...
+TRUNCATE PARTITION ...; or something.   It feels a bit late for all
+that now though, especially so with all the CONCURRENTLY work Alvaro
+has done to make ATTACH/DETACH not take an AEL.
+
+Additionally, I imagine doing this would upset a lot of people who do
+direct accesses to partitions.
+
+Robert also mentioned some ideas in [1]. However, it seems that might
+have a performance impact on locking in general.
+
+I think some other DBMSes might not allow direct access to partitions.
+Perhaps the locking issue is the reason why.
+
+David
+
+[1] https://www.postgresql.org/message-id/CA%2BTgmoYbtm1uuDne3rRp_uNA2RFiBwXX1ngj3RSLxOfc3oS7cQ%40mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: making update/delete of inheritance trees scale better
+Date: 2021-04-02 07:41:13
+Message-ID: <CA+HiwqHLUNhMxy46Mrb04VJpN=HUdm9bD7xdZ6f5h2o4imX79g@mail.gmail.com>
+
+On Wed, Mar 31, 2021 at 9:54 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> I reran some of the performance tests I did earlier (I've attached the
+> modified test running script for reference):
+
+For archives' sake, noticing a mistake in my benchmarking script, I
+repeated the tests. Apparently, all pgbench runs were performed with
+40 column tables, not 10, 20, and 40 as shown in the results.
+
+> pgbench -n -T60 -M{simple|prepared} -f nojoin.sql
+>
+> nojoin.sql:
+>
+> \set a random(1, 1000000)
+> update test_table t set b = :a where a = :a;
+>
+> ...and here are the tps figures:
+>
+> -Msimple
+>
+> nparts  10cols      20cols      40cols
+>
+> master:
+> 64      10112       9878        10920
+> 128     9662        10691       10604
+> 256     9642        9691        10626
+> 1024    8589        9675        9521
+>
+> patched:
+> 64      13493       13463       13313
+> 128     13305       13447       12705
+> 256     13190       13161       12954
+> 1024    11791       11408       11786
+>
+> No variation across various column counts, but the patched improves
+> the tps for each case by quite a bit.
+
+-Msimple
+
+pre-86dc90056:
+nparts  10cols      20cols      40cols
+
+64      11345       10650       10327
+128     11014       11005       10069
+256     10759       10827       10133
+1024    9518        10314       8418
+
+post-86dc90056:
+        10cols      20cols      40cols
+
+64      13829       13677       13207
+128     13521       12843       12418
+256     13071       13006       12926
+1024    12351       12036       11739
+
+My previous assertion that the tps does vary across different column
+counts seems to hold in this case, that is, -Msimple mode.
+
+> -Mprepared (plan_cache_mode=force_generic_plan)
+>
+> master:
+> 64      2286        2285        2266
+> 128     1163        1127        1091
+> 256     531         519         544
+> 1024    77          71          69
+>
+> patched:
+> 64      6522        6612        6275
+> 128     3568        3625        3372
+> 256     1847        1710        1823
+> 1024    433         427         386
+>
+> Again, no variation across columns counts.
+
+-Mprepared
+
+pre-86dc90056:
+        10cols      20cols      40cols
+
+64      3059        2851        2154
+128     1675        1366        1100
+256     685         658         544
+1024    126         85          76
+
+post-86dc90056:
+        10cols      20cols      40cols
+
+64      7665        6966        6444
+128     4211        3968        3389
+256     2205        2020        1783
+1024    545         499         389
+
+In the -Mprepared case however, it does vary, both before and after
+86dc90056.  For the post-86dc90056 case, I suspect it's because
+ExecBuildUpdateProjection(), whose complexity is O(number-of-columns),
+being performed for *all* partitions in ExecInitModifyTable().  In the
+-Msimple case, it would always be for only one partition, so it
+doesn't make that much of a difference to ExecInitModifyTable() time.
+
+>  tps drops as partition
+> count increases both before and after applying the patches, although
+> patched performs way better, which is mainly attributable to the
+> ability of UPDATE to now utilize runtime pruning (actually of the
+> Append under ModifyTable).  The drop as partition count increases can
+> be attributed to the fact that with a generic plan, there are a bunch
+> of steps that must be done across all partitions, such as
+> AcauireExecutorLocks(), ExecCheckRTPerms(), per-result-rel
+> initializations in ExecInitModifyTable(), etc., even with the patched.
+> As mentioned upthread, [1] can help with the last bit.
+
+Here are the numbers after applying that patch:
+
+        10cols      20cols      40cols
+
+64      17185       17064       16625
+128     12261       11648       11968
+256     7662        7564        7439
+1024    2252        2185        2101
+
+With the patch, ExecBuildUpdateProjection() will be called only once
+irrespective of the number of partitions, almost like the -Msimple
+case, so the tps across column counts does not vary by much.
+
+--
+Amit Langote
+EDB: http://www.enterprisedb.com

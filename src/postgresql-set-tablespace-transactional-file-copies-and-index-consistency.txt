@@ -1,0 +1,883 @@
+---
+title: 'PostgreSQL SET TABLESPACE: Transactional File Copies and Index Consistency'
+topic: Database systems
+author: 5 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/CAE8JnxP+Ubdj-kaxfgNt=3_FzD3GgOc3gEvPAvrXKfgTgH2q5w@mail.gmail.com/
+---
+From: Alexandre Felipe <o(dot)alexandre(dot)felipe(at)gmail(dot)com>
+Subject: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-09-16 22:06:34
+Message-ID: <CAE8JnxP+Ubdj-kaxfgNt=3_FzD3GgOc3gEvPAvrXKfgTgH2q5w@mail.gmail.com>
+
+This patchset addresses the issue reported on the pgsql-bugs [1]
+
+The root cause is that after the relation files are copied to a new
+tablespace queries
+update the index in place but the heap is updated only in the tablespace
+copy. If
+the transaction is rolled back, the index and the heap becomes inconsistent.
+
+First I tried to fix the crash, easy for btree, manageable for hash, but
+for GiST that
+would not be feasible, AFAIK would have to perform array searches possibly
+over
+multiple pages. Later thinking about this I noticed something I didn't
+realise on my
+first read.
+
+Even without inserting duplicates, and no crashes, it can produce incorrect
+results.
+
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SET allow_in_place_tablespaces = true;
+CREATE TABLESPACE ts LOCATION '';
+CREATE TABLE t(a int);
+CREATE INDEX ON t(a);
+BEGIN;
+ALTER TABLE t SET TABLESPACE ts;
+INSERT INTO t VALUES (0); -- this adds (0, 1) | 0 to the index in the ts
+copy
+ROLLBACK;
+INSERT INTO t VALUES (41); -- this adds (0, 1) | 41 in the default
+tablespace
+SELECT ctid, a FROM t WHERE a = 0;
+ ctid  | a
+-------+----
+ (0,1) | 41
+(1 row)
+
+So, I decided to fix the root cause: modifying a non-durable copy of the
+file.
+I thought it would be way harder, but the code was architected well enough
+that I could save a list of deferred copies, and keep modifying the the
+table
+in place. If the transaction is rolled back all the tuples in the index
+will have
+its (possibly dead) in the heap, effectively reserving those TID, this
+prevents
+both the insertion of duplicates, and the resuscitation of dead tuples by
+later changes.
+
+[1]
+https://www.postgresql.org/message-id/19686-30f4da834585129f%40postgresql.org
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-09-27 19:09:53
+Message-ID: <179053619396.834181.4343350041923422703@gmail.com>
+
+I wrote a patch for the same bug before I saw this thread -- thanks to
+Shihao for pointing me here. Having read #7312, I think your deferred
+copy is the right approach, and better than what I had: it fixes the
+root cause without touching the indexes.
+
+> What do you think of this approach?
+
+On performance it looks very good. On a 1M-row table with three indexes
+I measured SET TABLESPACE at about 104 ms with #7312 versus about 108 ms
+on master -- no measurable overhead, since the indexes are left alone.
+(My own patch copies each index to a new relfilenode, which came out
+around 1.7x, so #7312 is the better direction and I'm happy to drop mine.)
+
+One thing I ran into while testing: a second SET TABLESPACE in the same
+transaction, on a table with indexes, ends up in the wrong tablespace.
+
+  SET allow_in_place_tablespaces = true;
+  CREATE TABLESPACE ts LOCATION '';
+  CREATE TABLE t (a int);
+  CREATE INDEX ON t (a);
+  BEGIN;
+    ALTER TABLE t SET TABLESPACE ts;
+    ALTER TABLE t SET TABLESPACE pg_default;
+  COMMIT;
+  -- master: t ends up in pg_default; with #7312: t ends up in ts
+
+The second ALTER calls CheckRelationTableSpaceMove() while pg_class still
+shows the original tablespace (the first move is deferred), so moving
+back to pg_default looks like a no-op and is dropped. The deferred move
+probably needs to be visible to a later SET TABLESPACE in the same
+transaction.
+
+> 2. Failure to copy the files at the end of transaction [...]
+
+Agreed this one deserves care -- moving the copy into PreCommit means a
+full tablespace now fails at commit time rather than during the command.
+
+On 0001: with 0003 in place I couldn't get the new "skip existing tuple"
+path to fire in any of my tests, and turning the assertion into a silent
+skip also drops a useful corruption check. Could it be removed now?
+
+Happy to help test further.
+
+Manu
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-09-29 21:44:57
+Message-ID: <lqlli2yiai6dimhlzm47qiwuiz3qczt7snhzkx6qvrmmbltw6w@i7pvrw556qwg>
+
+Hi,
+
+On 2026-09-16 23:06:34 +0100, Alexandre Felipe wrote:
+> This patchset addresses the issue reported on the pgsql-bugs [1]
+>
+> The root cause is that after the relation files are copied to a new
+> tablespace queries
+> update the index in place but the heap is updated only in the tablespace
+> copy. If
+> the transaction is rolled back, the index and the heap becomes inconsistent.
+>
+> First I tried to fix the crash, easy for btree, manageable for hash, but
+> for GiST that
+> would not be feasible, AFAIK would have to perform array searches possibly
+> over
+> multiple pages. Later thinking about this I noticed something I didn't
+> realise on my
+> first read.
+
+I think it'd also just hide corruption. That's definitely not the way to go.
+
+> So, I decided to fix the root cause: modifying a non-durable copy of the
+> file.
+> I thought it would be way harder, but the code was architected well enough
+> that I could save a list of deferred copies, and keep modifying the the
+> table
+> in place. If the transaction is rolled back all the tuples in the index
+> will have
+> its (possibly dead) in the heap, effectively reserving those TID, this
+> prevents
+> both the insertion of duplicates, and the resuscitation of dead tuples by
+> later changes.
+
+I don't think copying the file at commit is a good path, we shouldn't make
+commits take arbitrarily long without pretty darn good reason. I don't think
+this is that.
+
+What about forcing indexes to be copied to a new relfilenode when copying the
+underlying table?
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-09-29 23:39:40
+Message-ID: <714053.1790725180@sss.pgh.pa.us>
+
+Andres Freund <andres(at)anarazel(dot)de> writes:
+> I don't think copying the file at commit is a good path, we shouldn't make
+> commits take arbitrarily long without pretty darn good reason. I don't think
+> this is that.
+
++1.  Moving operations with a significant probability of failure into
+COMMIT is also an anti-pattern.
+
+> What about forcing indexes to be copied to a new relfilenode when copying the
+> underlying table?
+
+That seems like the logical solution to me.  Nobody will be surprised
+if ALTER SET TABLESPACE takes a long time for a big table; at least
+not if they understand that it requires copying the data somewhere
+else.  Imposing costs at COMMIT time might well surprise people.
+
+The one disadvantage I see is that (I imagine) a common use-case is
+to move both a table and its indexes to a new tablespace, and this
+solution will imply that that sequence double-copies the indexes.
+Maybe it'd be worth providing a command variant that copies the
+table and its indexes to a new tablespace in one step.  But that
+is a future optimization, not part of the bug fix; and I could be
+wrong about whether anyone even cares.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Alexandre Felipe <o(dot)alexandre(dot)felipe(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-09-30 07:23:25
+Message-ID: <CAE8JnxPp+FN38=qTSFdnh67-u7wE6NqG2-Cc-ECUwO+BUG0XrQ@mail.gmail.com>
+
+Thank you all.
+
+Was good to see so many reviews in such a short time.
+
+Given that the expected behaviour is to copy only the heap.
+Indexes get corrupted on modifications.
+We shouldn't push the cost to commit.
+
+What if we simply block modifications to the table in a transaction
+after it moved to a new tablespace?
+
+Regards,
+Alexandre
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-09-30 13:40:21
+Message-ID: <769661.1790775621@sss.pgh.pa.us>
+
+Alexandre Felipe <o(dot)alexandre(dot)felipe(at)gmail(dot)com> writes:
+> What if we simply block modifications to the table in a transaction
+> after it moved to a new tablespace?
+
+If we were looking for a quick-n-dirty functionality-losing patch,
+we'd just reject ALTER SET TABLESPACE within transaction blocks.
+Perhaps that's the right answer for the back branches, but
+I'd prefer not to go that way.
+
+It seems to me that there is consensus among the senior hackers
+who have looked at this about what to do.  I'm not sure why you
+are pushing for a more complex and more risky answer.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Alexandre Felipe <o(dot)alexandre(dot)felipe(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-01 08:20:48
+Message-ID: <CAE8JnxNDuZzkQ7T9T+qZQU5Z7Ptfmwet7rkDggbRAT3hBio4UA@mail.gmail.com>
+
+*Indexes on the table, if any, are not moved; but they can be moved*
+*separately with additional SET TABLESPACE commands.* [1]
+
+On Tue, Sep 29, 2026 at 10:44 PM Andres Freund <andres(at)anarazel(dot)de> wrote:
+
+> What about forcing indexes to be copied to a new relfilenode when copying
+> the
+> underlying table?
+
+That would be slower ...
+
+On Wed, Sep 30, 2026 at 1:09 AM Michael Paquier <michael(at)paquier(dot)xyz> wrote:
+
+> Yes, putting the cost within the ALTER TABLE would feel less
+> surprising.
+
+If I am moving to a different tablespace, chances are  that the current
+tablespace
+is too full, and adding files there would possibly make it worse. It would
+make
+sense to take up space in the target tablespace not the source.
+
+Manu,
+
+This comment only exist after the patch, and talk about how things work
+before the patch.
++ /*
++ * Moving a table's heap assigns it a new relfilenode, but its indexes are
++ * deliberately left in place with their existing relfilenodes.  That mix
++ * is unsafe across a rollback: if the transaction inserts into the table
++ * after this and then aborts, the heap's new relfilenode is discarded and
++ * its file reverts to the pre-move contents, freeing the TIDs used by the
++ * aborted rows; but the matching index entries were written to the
++ * unchanged index files and survive the abort.  A later insert can reuse a
++ * freed heap TID, leaving two index entries pointing at the same live heap
++ * tuple -- index corruption (bug #19686).  Give each index a fresh
++ * relfilenumber, copied within its own tablespace, so it shares the heap's
++ * new-relfilenode fate: on abort the new heap and index files are all
++ * discarded together, and on commit they are all kept.
++ */
+
+And you need test cases.
+
+In that case it seems that it is better to go forward with your approach,
+and I am stepping down as an author.
+
+[1]
+https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-SET-TABLESPACE
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-02 00:57:28
+Message-ID: <179090264869.85105.1086434870759405279@gmail.com>
+
+Hi Alexandre,
+
+Thanks -- and for going with this approach.  You raised two things: the
+comment still described the pre-patch behavior, and it needed test
+cases.  Both are addressed in the attached v2:
+
+  - The comment no longer narrates the pre-patch behavior.  It now says,
+    in the present tense, that the heap has just been rewritten and the
+    indexes must share that fate, and leaves the detail to
+    ATExecSetTableSpaceNewIndexRelfilenumber.
+
+  - There is a regression test now, in the tablespace suite.  It runs
+    the rollback-then-reinsert sequence and checks, with seqscans off,
+    that the index agrees with the single live heap row -- it returns
+    two against the bug, where the aborted transaction's index entry
+    survives and aliases the reused TID.  check-world is green with the
+    patch.
+
+The approach is the one we settled on: after the heap move, each of the
+table's indexes gets a fresh relfilenumber copied within its own
+tablespace, so an abort discards the new heap and index files together.
+It does not change the indexes' tablespace, matching the documented
+behavior that SET TABLESPACE leaves indexes in place.
+
+Regards,
+Manu
+<!-- horizontal-rule -->
+
+From: shihao zhong <zhong950419(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-02 03:27:22
+Message-ID: <CAGRkXqSFUpNaYXt_EOiG9wNzXK6GCGaHZviGryfGRczJ-GqNfA@mail.gmail.com>
+
+Hi Manu,
+
+I reviewed v2 and it looks correct. I asked Fable to test rollback,
+savepoints, 2PC, crash recovery and a standby, and they all pass. The
+test fails without the fix.
+
+v2 also fixes SET TABLESPACE, TRUNCATE, ROLLBACK, which empties the
+index on master.
+
+Alexandre's full tablespace case does fail with v2. Moving the
+indexes first works.
+
+It applies to 16 and up. 14 and 15 need the old RelFileNode names.
+
+Thanks,
+Shihao
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-02 14:36:18
+Message-ID: <179095177842.156837.17298270671598051723@gmail.com>
+
+Hi Alexandre, Shihao,
+
+Thanks to both. v4 attached; it changes the approach because of
+Alexandre's last point, so let me take that one first.
+
+> moving to a different tablespace should not take up more space in the
+> original tablespace.
+
+Agreed, and v4 does not. The indexes only need to follow the heap's
+rewrite if the table is modified again in the same transaction, which
+is also the only way the corruption can happen. So v4 leaves SET
+TABLESPACE itself alone and gives an index a new relfilenumber (copied
+within its own tablespace, so the indexes stay where the documentation
+says) when the executor opens it to modify a table whose storage was
+replaced in the current transaction, and before an in-place TRUNCATE of
+such a table -- the case Shihao found. The ALTER alone in its
+transaction copies nothing.
+
+Measured with a 162 MB table and 188 MB of indexes in a nearly full
+source tablespace: the move succeeds, the source needs no extra space
+(v3 needed the size of the indexes there), the target receives the
+162 MB heap, and the ALTER takes 0.13 s instead of 0.20 s. Modifying
+the table in the same transaction after the move still needs room for
+the index copies; with the source full that fails with ENOSPC at the
+INSERT, cleanly (relfilenodes unchanged, nothing left behind beyond the
+usual zero-length files until the next checkpoint, amcheck passes, same
+after a restart).
+
+The hook is one call in ExecOpenIndices and one in the in-place branch
+of TRUNCATE. It keys on rd_firstRelfilelocatorSubid, which says whether
+a relation's storage differs from what it was at the start of the top
+transaction and is kept accurate for RelationNeedsWAL().
+
+> I don't see the codebase talking about past bugs,
+> the test just describes the correct behaviour.
+
+Agreed. The comments and the test describe the behavior only; the bug
+number is in the commit message.
+
+> If we are recreating the indices, a better way to observe the effect
+> is by inserting enough data to grow one page inside the transaction
+> and checking pg_relation_size before and after the rollback.
+
+Done, and it is a better test: on master the index goes from 16384 to
+65536 bytes and stays there after the rollback; with the fix it is back
+to 16384. The test also checks that the move alone leaves the index
+file untouched, the same across a subtransaction, and the TRUNCATE
+case.
+
+> Do we need to keep that ticket number here?
+
+Renamed to tbspace_rollback.
+
+Shihao: thanks for the broader tests. Patches for REL_15 and REL_14
+(old RelFileNode names; in 14 the test lives in tablespace.source) are
+attached; each passes the regression suite on its branch.
+
+Regards,
+Manu
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-02 18:30:33
+Message-ID: <apatdp3ikxzpotmbsd5dfgocimljrtenuyjgmvnuk3njoworw7@xatncdnxgpwy>
+
+Hi,
+
+On 2026-09-29 19:39:40 -0400, Tom Lane wrote:
+> > What about forcing indexes to be copied to a new relfilenode when copying the
+> > underlying table?
+>
+> That seems like the logical solution to me.  Nobody will be surprised
+> if ALTER SET TABLESPACE takes a long time for a big table; at least
+> not if they understand that it requires copying the data somewhere
+> else.  Imposing costs at COMMIT time might well surprise people.
+
+I wonder if we should try to apply two optimizations, even in the back
+branches:
+
+1) don't copy indexes if the SET TABLESPACE is executed at the top-level
+
+  I think most of the time that is what one should do anyway (to avoid holding
+  too many locks at once etc), and it'd give folks that are negatively
+  affected a way out.
+
+  I guess it could theoretically be possible to write to an index from an
+  event trigger and then trigger an abort? But event triggers are a superuser
+  only facility, and at some point a superuser gets to keep the pieces if they
+  are intent on breaking stuff.
+
+2) Avoid the index copy if the index has been created in the current
+   subtransaction.
+
+  I don't think there's a danger of corruption in that case, since the
+  relfilenode of the index would be thrown away anyway, if the SET TABLESPACE
+  rolls back.
+
+> The one disadvantage I see is that (I imagine) a common use-case is
+> to move both a table and its indexes to a new tablespace, and this
+> solution will imply that that sequence double-copies the indexes.
+> Maybe it'd be worth providing a command variant that copies the
+> table and its indexes to a new tablespace in one step.  But that
+> is a future optimization, not part of the bug fix; and I could be
+> wrong about whether anyone even cares.
+
+With the 2) from above, that could then be achieved by having a transaction
+first move the indexes and then the table itself.  Probably not as good as a
+command doing both, but it can be done without a new syntax...q
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)anarazel(dot)de>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-02 18:52:14
+Message-ID: <ylvsxvklxnjwdnbzgn3cnvcq7poxy3i7nal2sbcynq2yokqhmw@qf6muptzdoia>
+
+Hi,
+
+On 2026-10-02 14:18:00 -0300, Manu wrote:
+> The indexes only need to share the heap's rewrite when the table is
+> modified again in the same transaction, which is also the only time the
+> corruption can arise.  So leave SET TABLESPACE itself alone, and give an
+> index a new relfilenumber -- copying it within its own tablespace, as
+> documented, the indexes stay where they are -- when the executor opens
+> it to modify a table whose storage was replaced in the current
+> transaction
+
+I'm pretty doubtful that is a good idea. For one it'll make the performance
+effects very hard to understand.  Having a single insert suddenly taking an
+hour will confuse folks rather profoundly.
+
+I also suspect there might be some correctness issues, because you could have
+nested queries where the outer query has an in-progress index scan or such and
+then a query within e.g. a plpgsql function does an insert. The outer query
+might have some buffers of the "old" index pinned etc, which certainly would
+not make it safe to just move the relfilenode underneath.
+
+Greetings,
+
+Andres Freund
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-02 18:55:27
+Message-ID: <1383373.1790967327@sss.pgh.pa.us>
+
+Andres Freund <andres(at)anarazel(dot)de> writes:
+> I wonder if we should try to apply two optimizations, even in the back
+> branches:
+
+> 1) don't copy indexes if the SET TABLESPACE is executed at the top-level
+
+> 2) Avoid the index copy if the index has been created in the current
+>    subtransaction.
+
++1 to both things, doesn't seem too difficult.  (1) probably covers
+the majority of existing usage --- else, we'd have noticed this
+problem a long time ago.
+
+>> The one disadvantage I see is that (I imagine) a common use-case is
+>> to move both a table and its indexes to a new tablespace, and this
+>> solution will imply that that sequence double-copies the indexes.
+>> Maybe it'd be worth providing a command variant that copies the
+>> table and its indexes to a new tablespace in one step.  But that
+>> is a future optimization, not part of the bug fix; and I could be
+>> wrong about whether anyone even cares.
+
+> With the 2) from above, that could then be achieved by having a transaction
+> first move the indexes and then the table itself.  Probably not as good as a
+> command doing both, but it can be done without a new syntax...q
+
+Agreed, that at least provides a workaround.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-02 19:34:18
+Message-ID: <179096965838.633820.14465709390909927649@gmail.com>
+
+Hi,
+
+> I'm pretty doubtful that is a good idea. For one it'll make the performance
+> effects very hard to understand.
+
+> The outer query might have some buffers of the "old" index pinned etc
+
+Agreed on both, so I've dropped the deferred copy.  v5, attached, goes
+back to copying the indexes in the ALTER, as v3 did, with the two
+optimizations from your other mail, which Tom +1'd:
+
+1) No copy when the ALTER is a top-level statement outside a transaction
+block.  AlterTableUtilityContext gets an isTopLevel field for that.  Two
+things can still write to the table in that transaction after the
+ALTER, and v5 guards against both.  A ddl_command_end event trigger: the
+shortcut is off when one exists, which is cheap to check.  A later
+statement of an extended-protocol pipeline, which shares the transaction
+until Sync: v5 sets XACT_FLAGS_NEEDIMMEDIATECOMMIT, as
+PreventInTransactionBlock does, so a pipelined ALTER ... SET TABLESPACE
+now commits on its own.  With the guards removed, each case leaves 50
+stale index entries; with v5, none.
+
+2) No copy for an index whose current file was created in the current
+subtransaction.  It has to be the file's subtransaction, not the
+transaction: an index created, reindexed or already copied before a
+savepoint survives a rollback to it, and needs the copy.  This also
+covers your workaround for Tom's case: moving the indexes first and then
+the table copies each index once.  The regression test checks both.
+
+For the back branches, isTopLevel goes at the end of
+AlterTableUtilityContext; core is the only place I found that fills it.
+
+make check passes on master, REL_15 and REL_14 (243, 217 and 216
+tests).  I also ran randomized transactions (nested savepoints, table
+and index moves, REINDEX, DML, TRUNCATE, ROLLBACK TO, top-level moves),
+comparing an index scan with a seq scan after each one: 40,000 with v5
+and no mismatch, while the same test finds the bug on master.  Results
+are the same on a streaming standby, after an immediate-mode crash, and
+with wal_level=minimal.  The nested-query case can't come up now: the
+ALTER refuses a table with an open scan ("being used by active
+queries").
+
+Regards,
+Manu
+<!-- horizontal-rule -->
+
+From: shihao zhong <zhong950419(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-03 04:26:03
+Message-ID: <CAGRkXqRNC2X1RR3Bt1gA3NwG5k0WQQSRxS71hVnCekFwPx_cYw@mail.gmail.com>
+
+Hi Manu,
+
+v5 looks good. One small thing.
+
+A sql_drop event trigger also runs after the ALTER, and v5 only
+checks ddl_command_end. Andres said a superuser can keep the pieces
+here, so maybe neither needs a check. But if you check one, the
+other should be checked too.
+
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX ON t (a);
+    CREATE FUNCTION f() RETURNS event_trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      INSERT INTO t VALUES (5);
+      RAISE EXCEPTION 'fail';
+    END $$;
+    CREATE EVENT TRIGGER e ON sql_drop EXECUTE FUNCTION f();
+    ALTER TABLE t SET TABLESPACE ts, DROP COLUMN b;
+    DROP EVENT TRIGGER e;
+    INSERT INTO t VALUES (7);
+    SET enable_seqscan = off;
+    SELECT count(*) FROM t WHERE a = 5;
+
+This returns 1 with v5, and 0 with the attached diff on top of v5.
+
+Also, ALTER TABLE ALL IN TABLESPACE always copies the indexes. Is that on
+purpose?
+
+Thanks,
+Shihao
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-03 14:39:17
+Message-ID: <179103835723.49042.1921055480892788753@gmail.com>
+
+Hi Shihao,
+
+Thanks for catching this.
+
+> A sql_drop event trigger also runs after the ALTER, and v5 only
+> checks ddl_command_end.
+
+Right, and it is not the only one.  An ALTER that also adds a CHECK
+constraint validates it on the table's inheritance children after the
+table itself was moved, so a volatile check function can write to the
+table and then fail.  That needs no event trigger, so no superuser: an
+ordinary role that owns the table leaves 50 stale index entries with
+v5, and your diff does not cover it.
+
+Rather than list every such place, v6 keeps the shortcut only for a
+plain ALTER TABLE ... SET TABLESPACE of a single table, with no other
+subcommand.  Then nothing else is in the work queue, nothing is dropped
+and nothing is validated, so a ddl_command_end trigger and a pipeline
+are all that remain, as in v5.  Any combined ALTER copies the indexes.
+
+Stale entries after the abort, for v5, v5 with your diff, and v6:
+
+  sql_drop trigger: 50, 0, 0
+  CHECK on an inheritance child: 50, 50, 0
+  ddl_command_end trigger, pipeline: 0, 0, 0
+
+A plain SET TABLESPACE still leaves the index files alone.  The
+regression test gains the child CHECK case.  It passes on master,
+REL_15 and REL_14 (243, 217 and 216 tests), and the standby, crash
+and wal_level=minimal checks stay clean.
+
+> Also, ALTER TABLE ALL IN TABLESPACE always copies the indexes. Is
+> that on purpose?
+
+Yes.  It moves each table through AlterTableInternal(), which has no
+utility context, and moves them all in one transaction, which can
+also be a transaction block, so the shortcut's condition cannot hold
+there.
+
+Attached are v6 for master, REL_15 and REL_14, and the change from v5.
+
+Regards,
+Manu
+<!-- horizontal-rule -->
+
+From: shihao zhong <zhong950419(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-04 04:22:21
+Message-ID: <CAGRkXqTwGvh6Ce8RafmJ1nXvxfMe7DBOMQVcML=tzoT-BcEPCw@mail.gmail.com>
+
+Hi Manu,
+
+v6 looks good to me. The child CHECK case, VALIDATE CONSTRAINT and
+sql_drop all leave 0 stale entries now. One small thing.
+
+ATSetTableSpaceCopyIndexes() also runs for ALTER INDEX, so a plain
+ALTER INDEX SET TABLESPACE in a pipeline now commits on its own.
+Maybe only call it for tables and matviews.
+
+I recently got interested in replication lag with physical
+replication, so I also looked at the replay side on a standby.
+
+A plain top-level ALTER costs the same as master. In a transaction
+block it costs more.
+
+WAL size. The index copy is logged page by page, so the extra WAL
+is the size of the indexes. Given they are mostly FPI, I think it is okay
+for
+replicas to quickly catch up.
+
+AccessExclusiveLock. Each index now gets one too, so one more lock
+record per index goes to the standby. I think that is okay. The
+table already has that lock, and queries lock the table before its
+indexes, so nobody new is blocked.
+
+Thanks,
+Shihao
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-04 08:25:06
+Message-ID: <179110230672.1690838.3721224931432361508@gmail.com>
+
+Hi Shihao,
+
+> ATSetTableSpaceCopyIndexes() also runs for ALTER INDEX, so a plain
+> ALTER INDEX SET TABLESPACE in a pipeline now commits on its own.
+> Maybe only call it for tables and matviews.
+
+Thanks.  It is not only ALTER INDEX: as the first statement of a
+pipeline, ALTER TABLE and ALTER MATERIALIZED VIEW also commit on their
+own with v6, so a later failure no longer rolls the move back.  The
+forced commit itself is the problem.
+
+v7 drops it.  The shortcut is taken only when the ALTER is the only
+statement of a simple Query message, outside a transaction block.
+Through the extended protocol it always copies the indexes, since the
+backend cannot tell whether more statements will come before Sync.
+postgres.c gets a small accessor for that, IsExtendedQueryMessage().
+In a pipeline whose next statement fails, the table, index and
+matview now stay where they were, as on master.
+
+> A plain top-level ALTER costs the same as master. In a transaction
+> block it costs more.
+
+With v7 that holds for the simple protocol only; through the extended
+protocol, as most drivers send it, the ALTER copies the indexes.  For
+1M rows with 29 MB of indexes, master and v7:
+
+  WAL, plain ALTER: 35.6 MB, 35.6 MB
+  WAL, in a block or extended: 35.6 MB, 64.9 MB
+  AccessExclusiveLocks, in a block: 1, 3
+
+The copy also needs free space where the indexes are.  With them on a
+nearly full tablespace, moving the table in a block fails on v7 with
+"could not extend file"; running the ALTER on its own still works.
+
+In the back branches the patch adds a field at the end of
+AlterTableUtilityContext, which TimescaleDB and Apache AGE build to
+call AlterTable().  The field is read only for SET TABLESPACE.  Built
+against the unpatched headers, both run unchanged on the patched
+branches, and a garbage value can at worst skip the copy, as today.
+If that is unwelcome, the back branches could always copy instead.
+
+Attached are v7 for master (it applies to REL_19 and REL_18 as is),
+REL_17, REL_16, REL_15 and REL_14, and the change from v6.  Earlier
+versions missed REL_17 and REL_16, where the master patch does not
+apply.  On every branch v7 passes check-world, the random savepoint
+test and the standby and crash checks.
+
+Regards,
+Manu
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-04 20:04:18
+Message-ID: <179114425825.497956.17396695057926688547@gmail.com>
+
+Hi Shihao,
+
+> v6 keeps the shortcut for both protocols. Its cost is that a
+> pipelined ALTER commits on its own, but I think few people send
+> SET TABLESPACE in a pipeline with other statements.
+
+It does not take an explicit pipeline.  I ran an ALTER TABLE SET
+TABLESPACE followed by a failing statement, in autocommit mode,
+through the batch API of some common drivers.  Where the table ends
+up, on master, v6 and v7:
+
+  pgJDBC 42.7.13, executeBatch(): pg_default, ts, pg_default
+  pgx 5.11.0, SendBatch(): pg_default, ts, pg_default
+  psycopg 3.3.6, pipeline(): pg_default, ts, pg_default
+
+On master each batch is one transaction and the failure rolls the
+move back.  With v6 the move stays, and the application only sees the
+error of the later statement.  postgres.js, node-postgres and
+tokio-postgres send each statement in its own transaction, so they
+see no difference.
+
+> v7 changes no behavior, but the shortcut only helps simple protocol
+> clients. For me that means mostly psql.
+
+Agreed, the shortcut is narrower.  But v7's cost is time only: the
+indexes are copied, which made the ALTER at most about 1.7 times
+slower in my tests.  And the fix is meant for every branch from
+REL_14 on, where a minor release should not change what a failed
+batch leaves behind.
+
+> I personally prefer v6, but that should be a committer decision.
+
+Agreed.  To sum it up for whoever decides: v6 is faster through the
+extended protocol and commits the ALTER of a batch on its own; v7
+keeps the current behavior and copies the indexes there.
+
+Regards,
+Manu
+<!-- horizontal-rule -->
+
+From: shihao zhong <zhong950419(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-18 04:39:40
+Message-ID: <CAGRkXqRKCNG1LKBV7d98QSdZKf1iT8Qb7LM9jTDKofn33hdsyw@mail.gmail.com>
+
+Hi Manu,
+
+One correction. v7 copies the indexes in their own tablespace, so the
+room is needed on the old volume, not the destination.
+
+That means a driver sending a single ALTER fails when the old volume
+is nearly full, while master works:
+
+  master: ALTER TABLE
+  v7:     ERROR:  could not extend file "pg_tblspc/...": No space
+          left on device
+
+Thanks,
+Shihao
+<!-- horizontal-rule -->
+
+From: Manu <manuelreyesbravo(at)gmail(dot)com>
+Subject: Re: BUG #19686: Rolling back SET TABLESPACE
+Date: 2026-10-18 16:45:31
+Message-ID: <179234193175.237803.1636724777877426621@gmail.com>
+
+Hi Shihao,
+
+> One correction. v7 copies the indexes in their own tablespace, so the
+> room is needed on the old volume, not the destination.
+
+You're right -- thanks for catching it. My earlier "destination tablespace"
+was wrong, and I measured it. v7 copies each index into the index's own tablespace, so that is where the
+extra room is needed; the destination only has to fit the heap, the same as
+master. The extra is the size of the indexes, within about 32 kB: 6.45 MB for
+one index, 12.89 MB for two, 25.78 MB for four in my test. A single ALTER
+through the extended protocol then fails with ENOSPC on a nearly-full index
+volume where master succeeds; inside a transaction block v6 copies too, so
+that cost is v7's only for the single extended-protocol statement.
+
+This is the cost the deferred copy (my v4) avoided -- it copied nothing for an
+ALTER with no later write, 0 copies across the 15 cases I re-ran. Since the
+cost is back, I went back to the two objections that led me to drop it.
+
+Andres, on the old index being pinned: I measured it in 13 scenarios where the
+deferred copy runs with a buffer of the old index file still pinned, verified
+each time with pg_buffercache before the write. (A plain MVCC btree scan drops
+the leaf pin, so the outer scans are index-only or hash, which keep it, plus a
+nested loop, a BEFORE trigger, a scrollable cursor, a generic prepared plan, a
+partial index and writes under savepoints.) All 13 are correct after COMMIT
+and ROLLBACK; master fails every one on ROLLBACK. The oracle is index-vs-seq,
+by row md5 over 8 query shapes and index-only scans after VACUUM to surface
+stale entries, since amcheck's heapallindexed only checks heap->index. One v4
+case does fail -- a REINDEX before a savepoint whose move is then rolled back
+-- but that is the savepoint gap v5 already closed, not a pin issue, so a
+deferred v8 would keep v5's per-subtransaction rule. This was btree and hash,
+one backend.
+
+On the other objection, the performance being harder to reason about, I have
+no number that settles it: the copy happens only when a later write makes it
+necessary, and the first such write pays for all the indexes, which is a
+trade-off to weigh rather than something I can measure away.
+
+For the back branches the deferred copy is a behavior change and, as Michael
+noted, not backpatchable, so there the eager copy (v7) is the fix regardless;
+the question is only 19 and master.
+
+So, given the space cost: is the deferred copy worth another look for 19, or
+should we take the eager copy everywhere? I'm happy to prepare a proper v8 of
+it if you'd like to see one, and otherwise v7 stands.
+
+regards,
+Manu

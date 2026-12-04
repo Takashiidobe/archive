@@ -1,0 +1,580 @@
+---
+title: 'PostgreSQL on 64 Cores: Lock Contention, lseek, and Scalability Limits'
+topic: Database systems
+author: 4 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/CA+TgmoZWdo9XrH=TN59GX8rJM9FgiezpAA-B57ZEVOGof49FVA@mail.gmail.com/
+---
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: mosbench revisited
+Date: 2011-08-03 18:21:25
+Message-ID: <CA+TgmoZWdo9XrH=TN59GX8rJM9FgiezpAA-B57ZEVOGof49FVA@mail.gmail.com>
+
+About nine months ago, we had a discussion of some benchmarking that
+was done by the mosbench folks at MIT:
+
+http://archives.postgresql.org/pgsql-hackers/2010-10/msg00160.php
+
+Although the authors used PostgreSQL as a test harness for driving
+load, it's pretty clear from reading the paper that their primary goal
+was to stress the Linux kernel, so the applicability of the paper to
+real-world PostgreSQL performance improvement is less than it might
+be.  Still, having now actually investigated in some detail many of
+the same performance issues that they were struggling with, I have a
+much clearer understanding of what's really going on here.  In
+PostgreSQL terms, here are the bottlenecks they ran into:
+
+1. "We configure PostgreSQL to use a 2 Gbyte application-level cache
+because PostgreSQL protects its free-list with a single lock and thus
+scales poorly with smaller caches."  This is a complaint about
+BufFreeList lock which, in fact, I've seen as a huge point of
+contention on some workloads.  In fact, on read-only workloads, with
+my lazy vxid lock patch applied, this is, I believe, the only
+remaining unpartitioned LWLock that is ever taken in exclusive mode;
+or at least the only one that's taken anywhere near often enough to
+matter.  I think we're going to do something about this, although I
+don't have a specific idea in mind at the moment.
+
+2. "PostgreSQL implements row- and table-level locks atop user-level
+mutexes; as a result, even a non-conflicting row- or table-level lock
+acquisition requires exclusively locking one of only 16 global
+mutexes."  I think that the reference to row-level locks here is a red
+herring; or at least, I haven't seen any evidence that row-level
+locking is a meaningful source of contention on any workload I've
+tested.  Table-level locks clearly are, and this is the problem that
+the now-committed fastlock patch addressed.  So, fixed!
+
+3. "Our workload creates one PostgreSQL connection per server core and
+sends queries (selects or updates) in batches of 256, aggregating
+successive read-only transac- tions into single transactions. This
+workload is intended to minimize application-level contention within
+PostgreSQL in order to maximize the stress PostgreSQL places on the
+kernel."  I had no idea what this was talking about at the time, but
+it's now obvious in retrospect that they were working around the
+overhead imposed by acquiring and releasing relation and virtualxid
+locks.  My pending "lazy vxids" patch will address the remaining issue
+here.
+
+4. "With modified PostgreSQL on stock Linux, throughput for both
+workloads collapses at 36 cores .. The main reason is the kernel's
+lseek implementation."  With the fastlock, sinval-hasmessages, and
+lazy-vxid patches applied (the first two are committed now), it's now
+much easier to run headlong into this bottleneck.  Prior to those
+patches, for this to be an issue, you would need to batch your queries
+together in big groups to avoid getting whacked by the lock manager
+and/or sinval overhead first.  With those problems and the recently
+discovered bottleneck in glibc's random() implementation fixed, good
+old pgbench -S is enough to hit this problem if you have enough
+clients and enough cores.  And it turns out that the word "collapse"
+is not an exaggeration.  On a 64-core Intel box running RHEL 6.1,
+performance ramped up from 24k TPS at 4 clients to 175k TPS at 32
+clients and then to 207k TPS at 44 clients.  After that it fell off a
+cliff, dropping to 93k TPS at 52 clients and 26k TPS at 64 clients,
+consuming truly horrifying amounts of system time in the process.  A
+somewhat tedious investigation revealed that the problem is, in fact,
+contention on the inode mutex caused by lseek().  Results are much
+better with -M prepared (310k TPS at 48 clients, 294k TPS at 64
+clients).  All one-minute tests with scale factor 100, fitting inside
+8GB of shared_buffers (clearly not enough for serious benchmarking,
+but enough to demonstrate this issue).
+
+It would be nice if the Linux guys would fix this problem for us, but
+I'm not sure whether they will.  For those who may be curious, the
+problem is in generic_file_llseek() in fs/read-write.c.  On a platform
+with 8-byte atomic reads, it seems like it ought to be very possible
+to read inode->i_size without taking a spinlock.  A little Googling
+around suggests that some patches along these lines have been proposed
+and - for reasons that I don't fully understand - rejected.  That now
+seems unfortunate.  Barring a kernel-level fix, we could try to
+implement our own cache to work around this problem.  However, any
+such cache would need to be darn cheap to check and update (since we
+can't assume that relation extension is an infrequent event) and must
+somehow having the same sort of mutex contention that's killing the
+kernel in this workload.
+
+5. With all of the above problems fixed or worked around, the authors
+write, "PostgreSQL's overall scalability is primarily limited by
+contention for the spinlock protecting the buffer cache page for the
+root of the table index".  This is the only problem on their list that
+I haven't yet encountered in testing.  I'm kind of interested by the
+result, actually, as I had feared that the spinlock protecting
+ProcArrayLock was going to be a bigger problem sooner.  But maybe not.
+ I'm also concerned about the spinlock protecting the buffer mapping
+lock that covers the root index page.  I'll investigate further if and
+when I come up with a way to dodge the lseek() contention problem.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: mosbench revisited
+Date: 2011-08-03 21:04:56
+Message-ID: <CA+TgmobCpTDeqyBBuy-83b5gxe=qK1gT7afV_Ck4nv27e2yW0Q@mail.gmail.com>
+
+On Wed, Aug 3, 2011 at 4:38 PM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+>> On Wed, Aug 3, 2011 at 3:38 PM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>>> (If the query ended up being a seqscan, I'd expect a second
+>>> lseek(SEEK_END) when the executor starts up, but I gather from the other
+>>> complaints that the mosbench people were only testing simple indexscan
+>>> queries.)
+>
+>> Yeah, it seems that for a sequential scan we lseek the heap, then the
+>> index, then the heap again; but for index scans we just hit the heap
+>> and the index.
+>
+> Sure.  The first two come from the planner getting the table and index
+> sizes for estimation purposes (look in plancat.c).  The last is done in
+> heapam.c's initscan().  We could possibly accept stale values for the
+> planner estimates, but I think heapam's number had better be accurate.
+
+I think the exact requirement is that, if the relation turns out to be
+larger than the size we read, the extra blocks had better not contain
+any tuples our snapshot can see.  There's actually no interlock
+between smgrnblocks() and smgrextend() right now, so presumably we
+don't need to add one.  However, a value cached from a few seconds ago
+is clearly not going to cut it.
+
+I don't really think there's any sensible way to implement a
+per-backend cache, because that would require invalidation events of
+some kind to be sent on relation extension, and that seems utterly
+insane from a performance standpoint, even if we invented something
+less expensive than sinval.  I guess it might work for planning
+purposes if you only sent out invalidation events on every N'th
+extension or something, but penalizing the accuracy of planning to
+work around a Linux kernel bug that only manifests itself on machines
+with >32 cores doesn't seem very appealing.
+
+A shared cache seems like it could work, but the locking is tricky.
+Normally we'd just use a hash table protected by an LWLock, one one
+LWLock per partition, but here that's clearly not going to work.  The
+kernel is using a spinlock per file, and that's still too
+heavy-weight.  I think that if we could prepopulate the cache with all
+the keys (i.e. relfilenodes) we care about and then never add or evict
+any, we could run it completely unlocked.  I believe that the existing
+memory barriers in things like LWLockAcquire() would be sufficient to
+prevent us from reading a too-old value (i.e. block count).  In
+particular, you couldn't read a value that predated your snapshot, if
+you got your snapshot by holding ProcArrayLock.  But the races
+involved with adding and removing items from the cache are hard to
+deal with without using locks, especially because the keys are 12
+bytes or more and therefore can't be read or written atomically.
+
+I've been mulling over how we might deal with this and actually coded
+up an implementation, but it turns out (surprise, surprise) to have
+problems with insufficient locking.  So I'm thinking it over some
+more.  And hoping that the Linux guys decide to do something about it.
+ This isn't really our bug - lseek is quite cheap in the uncontended
+case.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: mosbench revisited
+Date: 2011-08-03 21:35:57
+Message-ID: <23924.1312407357@sss.pgh.pa.us>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> On Wed, Aug 3, 2011 at 4:38 PM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+>> ... We could possibly accept stale values for the
+>> planner estimates, but I think heapam's number had better be accurate.
+
+> I think the exact requirement is that, if the relation turns out to be
+> larger than the size we read, the extra blocks had better not contain
+> any tuples our snapshot can see.  There's actually no interlock
+> between smgrnblocks() and smgrextend() right now, so presumably we
+> don't need to add one.
+
+No interlock in userspace, you mean.  We're relying on the kernel to do
+it, ie, give us a number that is not older than the time of our (already
+taken at this point) snapshot.
+
+> I don't really think there's any sensible way to implement a
+> per-backend cache, because that would require invalidation events of
+> some kind to be sent on relation extension, and that seems utterly
+> insane from a performance standpoint, even if we invented something
+> less expensive than sinval.
+
+Yeah, that's the issue.  But "relation extension" is not actually a
+cheap operation, since it requires a minimum of one kernel call that is
+presumably doing something nontrivial in the filesystem.  I'm not
+entirely convinced that we couldn't make this work --- especially since
+we could certainly derate the duty cycle by a factor of ten or more
+without giving up anything remotely meaningful in planning accuracy.
+(I'd be inclined to make it send an inval only once the relation size
+had changed at least, say, 10%.)
+
+> A shared cache seems like it could work, but the locking is tricky.
+> Normally we'd just use a hash table protected by an LWLock, one one
+> LWLock per partition, but here that's clearly not going to work.  The
+> kernel is using a spinlock per file, and that's still too
+> heavy-weight.
+
+That still seems utterly astonishing to me.  We're touching each of
+those files once per query cycle; a cycle that contains two message
+sends, who knows how many internal spinlock/lwlock/heavyweightlock
+acquisitions inside Postgres (some of which *do* contend with each
+other), and a not insignificant amount of plain old computing.
+Meanwhile, this particular spinlock inside the kernel is protecting
+what, a single doubleword fetch?  How is that the bottleneck?
+
+I am wondering whether kernel spinlocks are broken.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: mosbench revisited
+Date: 2011-08-04 01:16:14
+Message-ID: <CA+TgmoYeS+RgQvnQEYNpA7JCjjd_0SkjSwF29Lrsy+vkGxcvrQ@mail.gmail.com>
+
+On Wed, Aug 3, 2011 at 5:35 PM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> That still seems utterly astonishing to me.  We're touching each of
+> those files once per query cycle; a cycle that contains two message
+> sends, who knows how many internal spinlock/lwlock/heavyweightlock
+> acquisitions inside Postgres (some of which *do* contend with each
+> other), and a not insignificant amount of plain old computing.
+> Meanwhile, this particular spinlock inside the kernel is protecting
+> what, a single doubleword fetch?  How is that the bottleneck?
+
+Spinlocks seem to have a very ugly "tipping point".  When I tested
+pgbench -S on a 64-core system with the lazy vxid patch applied and a
+patch to use random_r() in lieu of random, the amount of system time
+used per SELECT-only transaction at 48 clients was 3.59 times as much
+as it was at 4 clients.  And the amount used per transaction at 52
+clients was 3.63 times the amount used per transaction at 48 clients.
+And the amount used at 56 clients was 3.25 times the amount used at 52
+clients.  You can see the throughput graph starting to flatten out in
+the 32-44 client range, but it's not particularly alarming.  However,
+once you pass that point things rapidly get totally out of control in
+a real hurry.  A few more clients and the machine is basically doing
+nothing but spin.
+
+> I am wondering whether kernel spinlocks are broken.
+
+I don't think so.  Stefan Kaltenbrunner had one profile where he
+showed something like sixty or eighty percent of the usermode CPU time
+in s_lock.  I didn't have access to that particular hardware, but the
+testing I've done strongly suggests that most of that was the
+SInvalReadLock spinlock.  And before I patched pgbench to avoid
+calling random(), that was doing the same thing - literally flattening
+a 64-core box fighting over a single futex that normally costs almost
+nothing.  (That one wasn't quite as bad because the futex actually
+deschedules the waiters, but it was still bad.)  I'm actually not
+really sure why it shakes out this way (birthday paradox?) but having
+seen the effect several times now, I'm disinclined to believe it's an
+artifact.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: mosbench revisited
+Date: 2011-08-04 18:03:59
+Message-ID: <CA+TgmoYA+KGCRs49_xqq1Pep7yjUK55iEpkgTM3iw-+wfQXERQ@mail.gmail.com>
+
+On Wed, Aug 3, 2011 at 9:16 PM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+> Spinlocks seem to have a very ugly "tipping point".
+
+And on that note, here are oprofile results from "pgbench -n -T 300 -S
+-c 64 -j 64 -M prepared" on the latest master branch, compiled with
+"-O2 -fno-omit-frame-pointer".  shared_buffers=8GB, 64-core machine,
+RHEL 6.1.  By running with "-M prepared", it dodges the lseek()
+problem.
+
+960576   23.7580  postgres                 postgres                 s_lock
+562821   13.9203  no-vmlinux               no-vmlinux               /no-vmlinux
+321191    7.9440  postgres                 postgres
+LWLockRelease
+317653    7.8565  postgres                 postgres
+LWLockAcquire
+224812    5.5603  postgres                 postgres
+GetSnapshotData
+81156     2.0072  postgres                 postgres                 _bt_compare
+78744     1.9476  postgres                 postgres                 PinBuffer
+58101     1.4370  postgres                 postgres
+hash_search_with_hash_value
+43865     1.0849  postgres                 postgres
+AllocSetAlloc
+25832     0.6389  postgres                 postgres                 PostgresMain
+
+Since SpinLockAcquire() is an in-line macro that only calls s_lock()
+if the initial TAS fails, not only the time directly attributed to
+s_lock but also a good chunk of the CPU time attributable to
+LWLockAcquire and LWLockRelease() is likely time spent fighting over
+spinlocks.  Since I compiled with frame pointers, it's pretty easy to
+see where those s_lock calls are coming from.  Here's an excerpt from
+opreport -c:
+
+ 5        5.0e-04  postgres                 postgres                 _bt_getbuf
+  6        6.0e-04  postgres                 postgres
+_bt_relandgetbuf
+  14        0.0014  postgres                 postgres
+ReleaseAndReadBuffer
+  85        0.0085  postgres                 postgres
+ReadBuffer_common
+  206       0.0207  postgres                 postgres
+GetSnapshotData
+  18344     1.8437  postgres                 postgres
+UnpinBuffer
+  24977     2.5103  postgres                 postgres                 PinBuffer
+  406948   40.9009  postgres                 postgres
+LWLockRelease
+  544376   54.7133  postgres                 postgres
+LWLockAcquire
+994947   23.5746  postgres                 postgres                 s_lock
+
+It's also fairly easy to track down who is calling LWLockAcquire and
+LWLockRelease.  Nearly all of the calls are from just two
+contributors:
+
+  241655   27.6830  postgres                 postgres
+ReadBuffer_common
+  566434   64.8885  postgres                 postgres
+GetSnapshotData
+328548    7.7847  postgres                 postgres
+LWLockAcquire
+
+  176629   23.8917  postgres                 postgres
+ReadBuffer_common
+  524348   70.9259  postgres                 postgres
+GetSnapshotData
+332333    7.8744  postgres                 postgres
+LWLockRelease
+
+So, most of the s_lock calls come from LWLockAcquire, and most of the
+LWLockAcquire calls come from GetSnapshotData.  That's not quite
+enough to prove that all the spinning going on here is coming from
+contention over the spinlock protecting ProcArrayLock, because it
+needn't be the case that all calls to LWLockAcquire are equally likely
+to end up in s_lock.  You could speculate that ProcArrayLock isn't
+actually responsible for many of those s_lock calls and that some
+other lock, like maybe the buffer mapping locks, is disproportionately
+responsible for the s_lock calls.  But in fact I think it's exactly
+the other way around: the buffer mapping locks are partitioned 16
+ways, while there's only one ProcArrayLock.  I'm willing to bet that's
+where nearly all of the spinning is happening, and I'll further bet
+that that spinning accounts for AT LEAST a third of the total CPU time
+on this workload.  And maybe closer to half.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: mosbench revisited
+Date: 2011-08-04 22:22:07
+Message-ID: <CA+TgmoYYzv1xxCfhtWYcuuMLitmVRZ58-Zhy0NtrcEY0k+oq+A@mail.gmail.com>
+
+On Thu, Aug 4, 2011 at 5:09 PM, Aidan Van Dyk <aidan(at)highrise(dot)ca> wrote:
+> On Wed, Aug 3, 2011 at 5:04 PM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+>
+>>      And hoping that the Linux guys decide to do something about it.
+>>  This isn't really our bug - lseek is quite cheap in the uncontended
+>> case.
+>
+> Has anyone tried this on a recent kernel (i.e. 2.6.39 or later), where
+> they've finally remove the BKL out of VFS/inode?
+>
+> I mean, complaining about scalability in linux 2.6.18 is like
+> complaining about scalability in postgresql 8.2 ;-)
+
+Hmm.  This machine is running 2.6.32-131.6.1.el6.x86_64, not 2.6.18.
+Not sure how much the code has changed since then, but the spinlock is
+there in the master branch of Linus's repository.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Dimitri Fontaine <dimitri(at)2ndQuadrant(dot)fr>
+Subject: Re: mosbench revisited
+Date: 2011-08-06 18:16:13
+Message-ID: <m2bow2jthu.fsf@2ndQuadrant.fr>
+
+Robert Haas <robertmhaas(at)gmail(dot)com> writes:
+> It would be nice if the Linux guys would fix this problem for us, but
+> I'm not sure whether they will.  For those who may be curious, the
+> problem is in generic_file_llseek() in fs/read-write.c.  On a platform
+> with 8-byte atomic reads, it seems like it ought to be very possible
+> to read inode->i_size without taking a spinlock.  A little Googling
+> around suggests that some patches along these lines have been proposed
+> and - for reasons that I don't fully understand - rejected.  That now
+> seems unfortunate.  Barring a kernel-level fix, we could try to
+> implement our own cache to work around this problem.  However, any
+> such cache would need to be darn cheap to check and update (since we
+> can't assume that relation extension is an infrequent event) and must
+> somehow having the same sort of mutex contention that's killing the
+> kernel in this workload.
+
+What about making the relation extension much less frequent?  It's been
+talked about before here, that instead of extending 8kB at a time we
+could (should) extend by much larger chunks.  I would go as far as
+preallocating the whole next segment (1GB) (in the background) as soon
+as the current is more than half full, or such a policy.
+
+Then you have the problem that you can't really use lseek() anymore to
+guess'timate a relation size, but Tom said in this thread that the
+planner certainly doesn't need something that accurate.  Maybe the
+reltuples would do?  If not, it could be that some adapting of its
+accuracy could be done?
+
+Regards,
+--
+Dimitri Fontaine
+http://2ndQuadrant.fr     PostgreSQL : Expertise, Formation et Support
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: mosbench revisited
+Date: 2011-08-06 19:30:30
+Message-ID: <3648.1312659030@sss.pgh.pa.us>
+
+Jeff Janes <jeff(dot)janes(at)gmail(dot)com> writes:
+> My experiments have shown that the freelist proper is not
+> substantially faster than the freelist clocksweep--and that is even
+> under the assumption that putting things back into the freelist is
+> absolutely free.
+
+The freelist isn't there to make buffer allocation faster, though;
+it's there for allocation efficiency.  The point is that when some
+buffers have become completely useless (eg, because we dropped the table
+they were for), they'll be recycled in preference to reclaiming buffers
+that contain still-possibly-useful data.  It would certainly be simple
+to get rid of the freelist and only recycle dead buffers when the clock
+sweep reaches them, but I think we'd be paying for that in extra,
+unnecessary I/O.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: mosbench revisited
+Date: 2011-08-08 13:49:27
+Message-ID: <CA+TgmoZZwU-tyEOLgY+cPVNd6kC52gY0Z96cJA=icZsm=BH_aw@mail.gmail.com>
+
+On Sat, Aug 6, 2011 at 3:30 PM, Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> wrote:
+> Jeff Janes <jeff(dot)janes(at)gmail(dot)com> writes:
+>> My experiments have shown that the freelist proper is not
+>> substantially faster than the freelist clocksweep--and that is even
+>> under the assumption that putting things back into the freelist is
+>> absolutely free.
+>
+> The freelist isn't there to make buffer allocation faster, though;
+> it's there for allocation efficiency.  The point is that when some
+> buffers have become completely useless (eg, because we dropped the table
+> they were for), they'll be recycled in preference to reclaiming buffers
+> that contain still-possibly-useful data.  It would certainly be simple
+> to get rid of the freelist and only recycle dead buffers when the clock
+> sweep reaches them, but I think we'd be paying for that in extra,
+> unnecessary I/O.
+
+This is an interesting point, because I think it really gets at the
+heart of the trade-off we're facing here: quality of buffer allocation
+vs. concurrency.
+
+Assuming no free buffers are present, we'd ideally like to evict the
+buffer that won't be used until the latest possible future time.  LRU
+is an approximation of this.  Our clock-sweep algorithm is a
+less-accurate approximation of this that pays for itself with less
+locking.  If we really wanted true LRU, we'd have to move things
+around in the list every time a buffer was pinned.  That would be
+really expensive.  Our clock sweep algorithm only requires fighting
+over a piece of shared state when we want to kick a buffer out, rather
+than every time we want to do anything to a buffer.  And it's probably
+only slightly worse in terms of buffer allocation efficiency than true
+LRU, so on balance it appears to be a good trade-off.
+
+Even so, I think it's pretty trivial to construct a workload where
+performance is throttled by BufFreelistLock.  I seriously doubt we're
+going to be able to solve that problem by optimizing the code that
+runs while holding that lock.  We might by ourselves a few more
+percentage points here or there, but if we really want to bust this
+bottleneck we're going to need to move to some algorithm that is an
+even-less-perfect approximation of LRU but which doesn't involve a
+single cluster-wide lock that throttles all buffer allocation.  No
+matter how fast you make the critical section protected by that lock,
+given enough CPUs, it will eventually not be fast enough.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Greg Stark <stark(at)mit(dot)edu>
+Subject: Re: mosbench revisited
+Date: 2011-08-15 22:22:00
+Message-ID: <CAM-w4HM5y0tx+-e4U+OkpQRPKgtobnhx37OUgi93anK1WvVSUQ@mail.gmail.com>
+
+On Wed, Aug 3, 2011 at 7:21 PM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+>  I'm kind of interested by the
+> result, actually, as I had feared that the spinlock protecting
+> ProcArrayLock was going to be a bigger problem sooner.
+
+I think this depends on how many connections you have. If you try to
+scale up your benchmark by having hundreds of connections then get
+O(n^2) increase in the time spent with the procarray locked. It sounds
+like they pinned the number of connections at the number of cores they
+had. That makes sense if they're intentionally driving a cpu-bound
+benchmark but it means they won't run into this problem.
+
+--
+greg
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: mosbench revisited
+Date: 2011-08-16 02:40:15
+Message-ID: <CA+TgmoZvWAxowoD-teU3x7Vo_V_-m4NGhX8_k2uH+BzCfKnoUA@mail.gmail.com>
+
+On Mon, Aug 15, 2011 at 6:22 PM, Greg Stark <stark(at)mit(dot)edu> wrote:
+> On Wed, Aug 3, 2011 at 7:21 PM, Robert Haas <robertmhaas(at)gmail(dot)com> wrote:
+>>  I'm kind of interested by the
+>> result, actually, as I had feared that the spinlock protecting
+>> ProcArrayLock was going to be a bigger problem sooner.
+>
+> I think this depends on how many connections you have. If you try to
+> scale up your benchmark by having hundreds of connections then get
+> O(n^2) increase in the time spent with the procarray locked. It sounds
+> like they pinned the number of connections at the number of cores they
+> had. That makes sense if they're intentionally driving a cpu-bound
+> benchmark but it means they won't run into this problem.
+
+The experiments that I've done so far seem to indicate that there are
+actually a couple of different ways for ProcArrayLock to become a
+problem.
+
+First, as you say, if you have a busy read-write workload, you just
+get plain old LWLock contention.  Everyone who wants a snapshot needs
+the lock in shared mode; everyone who wants to commit needs it in
+exclusive mode.  So, the people who are committing block both
+snapshot-taking and other commits; while the snapshot-takers block
+commit.
+
+If you switch to a read-only workload, ProcArrayLock becomes
+uncontended, since a transaction without an XID does not need to
+acquire ProcArrayLock to commit.  But if you have enough CPUs (64 will
+do it), the spinlock protecting ProcArrayLock becomes a bottleneck.
+However, you can only observe this problem if the working set fits in
+shared buffers; otherwise, BufFreelistLock contention slows the whole
+system to a crawl, and the spinlock contention never materializes.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company

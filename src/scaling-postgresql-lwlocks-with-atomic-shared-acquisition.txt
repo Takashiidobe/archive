@@ -1,0 +1,3180 @@
+---
+title: Scaling PostgreSQL LWLocks with Atomic Shared Acquisition
+topic: Operating Systems
+author: 10 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/20130926225545.GB26663@awork2.anarazel.de/
+---
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Wait free LW_SHARED acquisition
+Date: 2013-09-26 22:55:45
+Message-ID: <20130926225545.GB26663@awork2.anarazel.de>
+
+Hello,
+
+We have had several customers running postgres on bigger machines report
+problems on busy systems. Most recently one where a fully cached
+workload completely stalled in s_lock()s due to the *shared* lwlock
+acquisition in BufferAlloc() around the buffer partition lock.
+
+Increasing the padding to a full cacheline helps making the partitioning
+of the partition space actually effective (before it's essentially
+halved on a read-mostly workload), but that still leaves one with very
+hot spinlocks.
+
+So the goal is to have LWLockAcquire(LW_SHARED) never block unless
+somebody else holds an exclusive lock. To produce enough appetite for
+reading the rest of the long mail, here's some numbers on a
+pgbench -j 90 -c 90 -T 60 -S (-i -s 10) on a 4xE5-4620
+
+master + padding: tps = 146904.451764
+master + padding + lwlock: tps = 590445.927065
+
+That's rougly 400%.
+
+So, nice little improvement. Unless - not entirely unlikely - I fucked
+up and it's fast because it's broken.
+
+Anyway, here's the algorith I chose to implement:
+The basic idea is to have a single 'uint32 lockcount' instead of the
+former 'char exclusive' and 'int shared' and to use an atomic increment
+to acquire the lock. That's fairly easy to do for rw-spinlocks, but a
+lot harder for something like LWLocks that want to wait in the OS.
+
+Exlusive lock acquisition:
+
+Use an atomic compare-and-exchange on the lockcount variable swapping in
+EXCLUSIVE_LOCK/1<<31/0x80000000 if and only if the current value of
+lockcount is 0. If the swap was not successfull, we have to wait.
+
+Shared lock acquisition:
+
+Use an atomic add (lock xadd) to the lockcount variable to add 1. If the
+value is bigger than EXCLUSIVE_LOCK we know that somebody actually has
+an exclusive lock, and we back out by atomically decrementing by 1
+again.
+If so, we have to wait for the exlusive locker to release the lock.
+
+Queueing & Wakeup:
+
+Whenever we don't get a shared/exclusive lock we us nearly the same
+queuing mechanism as we currently do. While we probably could make it
+lockless as well, the queue currently is still protected by the good old
+spinlock.
+
+Relase:
+
+Use a atomic decrement to release the lock. If the new value is zero (we
+get that atomically), we know we have to release waiters.
+
+And the real world:
+
+Now, as you probably have noticed, naively doing the above has two
+glaring race conditions:
+
+1) too-quick-for-queueing:
+We try to lock using the atomic operations and notice that we have to
+wait. Unfortunately until we have finished queuing, the former locker
+very well might have already finished it's work.
+
+2) spurious failed locks:
+Due to the logic of backing out of shared locks after we unconditionally
+added a 1 to lockcount, we might have prevented another exclusive locker
+from getting the lock:
+1) Session A: LWLockAcquire(LW_EXCLUSIVE) - success
+2) Session B: LWLockAcquire(LW_SHARED) - lockcount += 1
+3) Session B: LWLockAcquire(LW_SHARED) - oops, bigger than EXCLUSIVE_LOCK
+4) Session B: LWLockRelease()
+5) Session C: LWLockAcquire(LW_EXCLUSIVE) - check if lockcount = 0, no. wait.
+6) Session B: LWLockAcquire(LW_SHARED) - lockcount -= 1
+7) Session B: LWLockAcquire(LW_SHARED) - wait
+
+So now we can have both B) and C) waiting on a lock that nobody is
+holding anymore. Not good.
+
+The solution:
+We use a two phased attempt at locking:
+Phase 1: Try to do it atomically, if we succeed, nice
+Phase 2: Add us too the waitqueue of the lock
+Phase 3: Try to grab the lock again, if we succeed, remove ourselves
+         from the queue
+Phase 4: Sleep till wakeup, goto Phase 1
+
+This protects us against both problems from above:
+1) Nobody can release too quick, before we're queued, after Phase 2 since we're already
+queued.
+2) If somebody spuriously got blocked from acquiring the lock, they will
+get queued in Phase 2 and we can wake them up if neccessary.
+
+Now, there are lots of tiny details to handle additionally to those, but
+those seem better handled by looking at the code?
+- The above algorithm only works for LWLockAcquire, not directly for
+  LWLockAcquireConditional where we don't want to wait. In that case we
+  just need to retry acquiring the lock until we're sure we didn't
+  disturb anybody in doing so.
+- we can get removed from the queue of waiters in Phase 3, before we remove
+  ourselves. In that case we need to absorb the wakeup.
+- Spurious locks can prevent us from recognizing a lock that's free
+  during release. Solve it by checking for existing waiters whenever an
+  exlusive lock is released.
+
+I've done a couple of off-hand benchmarks and so far I can confirm that
+everything using lots of shared locks benefits greatly and everything
+else doesn't really change much. So far I've seen mostly some slight
+improvements in exclusive lock heavy workloads, but those were pretty
+small.
+It's also very important to mention that those speedups are only there
+on multi-socket machines. From what I've benchmarked so far in LW_SHARED
+heavy workloads with 1 socket you get ~5-10%, 2 sockets 20-30% and
+finally and nicely for 4 sockets: 350-400%.
+While I did assume the difference would be bigger on 4 socket machines
+than on my older 2 socket workstation (that's where the 20-30% come
+from) I have to admit, I was surprised by the difference on the 4 socket
+machine.
+
+Does anybody see fundamental problems with the algorithm? The
+implementation sure isn't ready for several reasons, but I don't want to
+go ahead and spend lots of time on it before hearing some more voices.
+
+So what's todo? The file header tells us:
+ * - revive pure-spinlock implementation
+ * - abstract away atomic ops, we really only need a few.
+ *   - CAS
+ *   - LOCK XADD
+ * - convert PGPROC->lwWaitLink to ilist.h slist or even dlist.
+ * - remove LWLockWakeup dealing with MyProc
+ * - overhaul the mask offsets, make SHARED/EXCLUSIVE_LOCK_MASK wider, MAX_BACKENDS
+
+Currently only gcc is supported because I used its
+__sync_fetch_and_add(), __sync_fetch_and_sub() and
+__sync_val_compare_and_swap() are used. There have been reports about
+__sync_fetch_and_sub() not getting properly optimized with gcc < 4.8,
+perhaps we need to replace it by _and_add(-val).  Given the low amount of
+primitives required, it should be adaptable to most newer compilers.
+
+Comments? Fundamental flaws? 8 socket machines?
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2013-09-27 07:57:07
+Message-ID: <20130927075707.GB5588@awork2.anarazel.de>
+
+On 2013-09-27 09:21:05 +0200, Andres Freund wrote:
+> > >So the goal is to have LWLockAcquire(LW_SHARED) never block unless
+> > >somebody else holds an exclusive lock. To produce enough appetite for
+> > >reading the rest of the long mail, here's some numbers on a
+> > >pgbench -j 90 -c 90 -T 60 -S (-i -s 10) on a 4xE5-4620
+> > >
+> > >master + padding: tps = 146904.451764
+> > >master + padding + lwlock: tps = 590445.927065
+> >
+> > How does that compare with simply increasing NUM_BUFFER_PARTITIONS?
+>
+> Heaps better. In the case causing this investigation lots of the pages
+> with hot spinlocks were the simply the same ones over and over again,
+> partitioning the lockspace won't help much there.
+> That's not exactly an uncommon scenario since often enough there's a
+> small amount of data hit very frequently and lots more that is accessed
+> only infrequently. E.g. recently inserted data and such tends to be very hot.
+>
+> I can run a test on the 4 socket machine if it's unused, but on my 2
+> socket workstation the benefits of at least our simulation of the
+> original workloads the improvements were marginal after increasing the
+> padding to a full cacheline.
+
+Ok, was free:
+
+padding + 16 partitions:
+tps = 147884.648416
+
+padding + 32 partitions:
+tps = 141777.841125
+
+padding + 64 partitions:
+tps = 141561.539790
+
+padding + 16 partitions + new lwlocks
+tps = 601895.580903 (yeha, still reproduces after some sleep!)
+
+Now, the other numbers were best-of-three, these aren't, but I think
+it's pretty clear that you're not going to see the same benefits. I am
+not surprised...
+The current implementation of lwlocks will frequently block others, both
+during acquiration and release of locks. What's even worse, trying to
+fruitlessly acquire a spinlock will often prevent releasing it because
+we need the spinlock during release.
+With the proposed algorithm, even if we need the spinlock during release
+of an lwlock because there are queued PGPROCs, we will acquire that
+spinlock only after already having released the lock...
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2013-09-27 08:42:48
+Message-ID: <20130927084248.GD5588@awork2.anarazel.de>
+
+On 2013-09-27 11:11:56 +0300, Heikki Linnakangas wrote:
+> On 27.09.2013 10:21, Andres Freund wrote:
+> >Heaps better. In the case causing this investigation lots of the pages
+> >with hot spinlocks were the simply the same ones over and over again,
+> >partitioning the lockspace won't help much there.
+> >That's not exactly an uncommon scenario since often enough there's a
+> >small amount of data hit very frequently and lots more that is accessed
+> >only infrequently. E.g. recently inserted data and such tends to be very hot.
+>
+> I see. So if only a few buffers are really hot, I'm assuming the problem
+> isn't just the buffer partition lock, but also the spinlock on the buffer
+> header, and the buffer content lwlock. Yeah, improving LWLocks would be a
+> nice wholesale solution to that. I don't see any fundamental flaw in your
+> algorithm. Nevertheless, I'm going to throw in a couple of other ideas:
+>
+> * Keep a small 4-5 entry cache of buffer lookups in each backend of most
+> recently accessed buffers. Before searching for a buffer in the
+> SharedBufHash, check the local cache.
+
+I thought about that as well, but you'd either need to revalidate after
+pinning the buffers, or keep them pinned.
+I had a very hacky implementation of that, but it just make the buffer
+content locks the top profile spots. Similar issue there.
+
+It might be worthwile to do this nonetheless - lock xadd; certainly
+isn't cheap, even due it's cheaper than a full spinnlock - but it's not
+trivial.
+
+> * To pin a buffer, use an atomic fetch-and-add instruction to increase the
+> refcount. PinBuffer() also increases usage_count, but you could do that
+> without holding a lock; it doesn't need to be accurate.
+
+Yes, Pin/UnpinBuffer() are the primary contention points after this
+patch. I want to tackle them, but that seems like a separate thing to
+do.
+
+I think we should be able to get rid of most or even all LockBufHdr()
+calls by
+a) introducing PinBufferInternal() which increase pins but not
+usage count using an atomic increment. That can replace locking headers
+in many cases.
+b) make PinBuffer() increment pin and usagecount using a single 64bit
+atomic add if available and fit flags in there as well. Then back off
+the usagecount if it's too high or even wraps around, that doesn't hurt
+much, we're pinned in that moment.
+
+> One problem with your patch is going to be to make it also work without the
+> CAS and fetch-and-add instructions. Those are probably present in all the
+> architectures we support, but it'll take some effort to get the
+> architecture-specific code done. Until it's all done, it would be good to be
+> able to fall back to plain spinlocks, which we already have. Also, when
+> someone ports PostgreSQL to a new architecture in the future, it would be
+> helpful if you wouldn't need to write all the architecture-specific code
+> immediately to get it to compile.
+
+I think most recent compilers have intrinsics for stuff for operations
+like that. I quite like the API provided by gcc for this kind of stuff,
+I think we should model an internal wrapper API similarly. I don't see
+any new platforming coming that has a compiler without intrinsics?
+
+But yes, you're right, I think we need a spinlock based fallback for
+now. Even if it's just because nobody of us can verify the
+implementations on the more obsolete platforms we claim to support.I
+just didn't see it as a priority in the PoC.
+
+> Did you benchmark your patch against the compare-and-swap patch I posted
+> earlier? (http://www.postgresql.org/message-id/519A3587.80603@vmware.com)
+> Just on a theoretical level, I would assume your patch to scale better since
+> it uses fetch-and-add instead of compare-and-swap for acquiring a shared
+> lock. But in practice it might be a wash.
+
+I've tried compare-and-swap for shared acquisition and it performed
+worse, didn't try your patch though as you seemed to have concluded it's
+a wash after doing the unlocked test.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Florian Pflug <fgp(at)phlo(dot)org>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2013-09-27 12:46:50
+Message-ID: <3F040554-6BCE-461F-AE23-B60AF05108C2@phlo.org>
+
+On Sep27, 2013, at 00:55 , Andres Freund <andres(at)2ndquadrant(dot)com> wrote:
+> So the goal is to have LWLockAcquire(LW_SHARED) never block unless
+> somebody else holds an exclusive lock. To produce enough appetite for
+> reading the rest of the long mail, here's some numbers on a
+> pgbench -j 90 -c 90 -T 60 -S (-i -s 10) on a 4xE5-4620
+>
+> master + padding: tps = 146904.451764
+> master + padding + lwlock: tps = 590445.927065
+>
+> That's rougly 400%.
+
+Interesting. I played with pretty much the same idea two years or so ago.
+At the time, I compared a few different LWLock implementations. Those
+were AFAIR
+
+  A) Vanilla LWLocks
+  B) A + an atomic-increment fast path, very similar to your proposal
+  C) B but with a partitioned atomic-increment counter to further
+     reduce cache-line contention
+  D) A with the spinlock-based queue replaced by a lockless queue
+
+At the time, the improvements seemed to be negligible - they looked great
+in synthetic benchmarks of just the locking code, but didn't translate
+to improved TPS numbers. Though I think the only version that ever got
+tested on more than a handful of cores was C…
+
+My (rather hacked together) benchmarking code can be found here: https://github.com/fgp/lockbench.
+The different LWLock implementations live in the various pg_lwlock_* subfolders.
+
+Here's a pointer into the relevant thread: http://www.postgresql.org/message-id/651002C1-2EC1-4731-9B29-99217CB36653@phlo.org
+
+best regards,
+Florian Pflug
+<!-- horizontal-rule -->
+
+From: Bernd Helmle <mailings(at)oopsware(dot)de>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2013-09-30 22:28:55
+Message-ID: <FC1D0F31B18DAB68C0352EC8@localhost>
+
+--On 30. September 2013 19:00:06 +0200 Andres Freund
+<andres(at)2ndquadrant(dot)com> wrote:
+
+>> HEAD (default):
+>>
+>> tps = 181738.607247 (including connections establishing)
+>> tps = 182665.993063 (excluding connections establishing)
+>>
+>> HEAD (padding + 16 partitions + your lwlocks patch applied):
+>>
+>> tps = 269328.259833 (including connections establishing)
+>> tps = 270685.666091 (excluding connections establishing)
+>>
+>> So, still an improvement but far away from what you got. Do you have some
+>> other tweaks in your setup?
+>
+> The only relevant setting changed was -c shared_buffers=1GB, no other
+> patches applied. At which scale did you pgbench -i?
+
+I've used a scale factor of 10 (i recall you've mentioned using the same
+upthread...).
+
+Okay, i've used 2GB shared buffers, repeating with your setting i get a far
+more noticable speedup:
+
+tps = 346292.008580 (including connections establishing)
+tps = 347997.073595 (excluding connections establishing)
+
+Here's the perf output:
+
++   4.34%      207112      postgres  postgres                 [.]
+AllocSetAlloc
++   4.07%      194476      postgres  libc-2.13.so             [.] 0x127b33
++   2.59%      123471      postgres  postgres                 [.]
+SearchCatCache
++   2.49%      118974       pgbench  libc-2.13.so             [.] 0x11aaef
++   2.48%      118263      postgres  postgres                 [.]
+GetSnapshotData
++   2.46%      117646      postgres  postgres                 [.]
+base_yyparse
++   2.02%       96546      postgres  postgres                 [.]
+MemoryContextAllocZeroAligned
++   1.58%       75326      postgres  postgres                 [.]
+AllocSetFreeIndex
++   1.23%       58587      postgres  postgres                 [.]
+hash_search_with_hash_value
++   1.01%       48391      postgres  postgres                 [.] palloc
++   0.93%       44258      postgres  postgres                 [.]
+LWLockAttemptLock
++   0.91%       43575       pgbench  libc-2.13.so             [.] free
++   0.89%       42484      postgres  postgres                 [.]
+nocachegetattr
++   0.89%       42378      postgres  postgres                 [.] core_yylex
++   0.88%       42001      postgres  postgres                 [.]
+_bt_compare
++   0.84%       39997      postgres  postgres                 [.]
+expression_tree_walker
++   0.76%       36533      postgres  postgres                 [.]
+ScanKeywordLookup
++   0.74%       35515       pgbench  libc-2.13.so             [.] malloc
++   0.64%       30715      postgres  postgres                 [.]
+LWLockRelease
++   0.56%       26779      postgres  postgres                 [.]
+fmgr_isbuiltin
++   0.54%       25681       pgbench  [kernel.kallsyms]        [k] _spin_lock
++   0.48%       22836      postgres  postgres                 [.] new_list
++   0.48%       22700      postgres  postgres                 [.] hash_any
++   0.47%       22378      postgres  postgres                 [.]
+FunctionCall2Coll
++   0.46%       22095      postgres  postgres                 [.] pfree
++   0.44%       20929      postgres  postgres                 [.] palloc0
++   0.43%       20592      postgres  postgres                 [.]
+AllocSetFree
++   0.40%       19495      postgres  [unknown]                [.] 0x81cf2f
++   0.40%       19247      postgres  postgres                 [.]
+hash_uint32
++   0.38%       18227      postgres  postgres                 [.] PinBuffer
++   0.38%       18022       pgbench  [kernel.kallsyms]        [k] do_select
+
+--
+Thanks
+
+	Bernd
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)heroku(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-02-01 08:51:49
+Message-ID: <CAM3SWZRgomgpKwrFE_FAB27qHsk=cahEqVbwyHTua6EVShu3Cg@mail.gmail.com>
+
+I thought I'd try out what I was in an immediate position to do
+without having access to dedicated multi-socket hardware: A benchmark
+on AWS. This was a "c3.8xlarge" instance, which are reportedly backed
+by Intel Xeon E5-2680 processors. Since the Intel ARK website reports
+that these CPUs have 16 "threads" (8 cores + hyperthreading), and
+AWS's marketing material indicates that this instance type has 32
+"vCPUs", I inferred that the underlying hardware had 2 sockets.
+However, reportedly that wasn't the case when procfs was consulted, no
+doubt due to Xen Hypervisor voodoo:
+
+ubuntu(at)ip-10-67-128-2:~$ lscpu
+Architecture:          x86_64
+CPU op-mode(s):        32-bit, 64-bit
+Byte Order:            Little Endian
+CPU(s):                32
+On-line CPU(s) list:   0-31
+Thread(s) per core:    32
+Core(s) per socket:    1
+Socket(s):             1
+NUMA node(s):          1
+Vendor ID:             GenuineIntel
+CPU family:            6
+Model:                 62
+Stepping:              4
+CPU MHz:               2800.074
+BogoMIPS:              5600.14
+Hypervisor vendor:     Xen
+Virtualization type:   full
+L1d cache:             32K
+L1i cache:             32K
+L2 cache:              256K
+L3 cache:              25600K
+NUMA node0 CPU(s):     0-31
+
+I ran the benchmark on Ubuntu 13.10 server, because that seemed to be
+the only prominent "enterprise" x86_64 AMI (operating system image)
+that came with GCC 4.8 as part its standard toolchain. This exact
+setup is benchmarked here:
+
+http://www.phoronix.com/scan.php?page=article&item=amazon_ec2_c3&num=1
+
+(Incidentally, some of the other benchmarks on that site use pgbench
+to benchmark the Linux kernel, filesystems, disks and so on. e.g.:
+http://www.phoronix.com/scan.php?page=news_item&px=NzI0NQ)
+
+I was hesitant to benchmark using a virtualized system. There is a lot
+of contradictory information about the overhead and/or noise added,
+which may vary from one workload or hypervisor to the next. But, needs
+must when the devil drives, and all that. Besides, this kind of setup
+is very commercially relevant these days, so it doesn't seem
+unreasonable to see how things work out on an AWS instance that
+generally performs well for this workload. Of course, I still want to
+replicate the big improvement you reported for multi-socket systems,
+but you might have to wait a while for that, unless some kindly
+benefactor that has a 4 socket server lying around would like to help
+me out.
+
+Results:
+
+http://postgres-benchmarks.s3-website-us-east-1.amazonaws.com/c38xlarge-rwlocks/
+
+You can drill down and find the postgresql.conf settings from the
+report. There appears to be a modest improvement in transaction
+throughput. It's not as large as the improvement you reported for your
+2 socket workstation, but it's there, just about.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-02-02 14:00:14
+Message-ID: <20140202140014.GM5930@awork2.anarazel.de>
+
+Hi,
+
+On 2014-02-01 19:47:29 -0800, Peter Geoghegan wrote:
+> Here are the results of a benchmark on Nathan Boley's 64-core, 4
+> socket server: http://postgres-benchmarks.s3-website-us-east-1.amazonaws.com/amd-4-socket-rwlocks/
+
+That's interesting. The maximum number of what you see here (~293125)
+is markedly lower than what I can get.
+
+... poke around ...
+
+Hm, that's partially because you're using pgbench without -M prepared if
+I see that correctly. The bottleneck in that case is primarily memory
+allocation. But even after that I am getting higher
+numbers: ~342497.
+
+Trying to nail down the differnce it oddly seems to be your
+max_connections=80 vs my 100. The profile in both cases is markedly
+different, way much more spinlock contention with 80. All in
+Pin/UnpinBuffer().
+
+I think =80 has to lead to some data being badly aligned. I can
+reproduce that =91 has *much* better performance than =90. 170841.844938
+vs 368490.268577 in a 10s test. Reproducable both with an without the test.
+That's certainly worth some investigation.
+This is *not* reproducable on the intel machine, so it might the
+associativity of the L1/L2 cache on the AMD.
+
+> Perhaps I should have gone past 64 clients, because in the document
+> "Lock Scaling Analysis on Intel Xeon Processors" [1], Intel write:
+>
+> "This implies that with oversubscription (more threads running than
+> available logical CPUs), the performance of spinlocks can depend
+> heavily on the exact OS scheduler behavior, and may change drastically
+> with operating system or VM updates."
+>
+> I haven't bothered with a higher client counts though, because Andres
+> noted it's the same with 90 clients on this AMD system. Andres: Do you
+> see big problems when # clients < # logical cores on the affected
+> Intel systems?
+
+There's some slowdown with the patch applied, but it's not big. Without
+it, the slowdown is much earlier.
+
+> There is only a marginal improvement in performance on this big 4
+> socket system. Andres informs me privately that he has reproduced the
+> problem on multiple new 4-socket Intel servers, so it seems reasonable
+> to suppose that more or less an Intel thing.
+
+I've just poked around, it's not just 4 socket, but also 2 socket
+systems.
+
+Some background:
+The setups that triggered me into working on the patchset didn't really
+have a pgbench like workload, the individual queries were/are more
+complicated even though it's still an high throughput OLTP workload. And
+the contention was *much* higher than what I can reproduce with pgbench
+-S, there was often nearly all time spent in the lwlock's spinlock, and
+it was primarily the buffer mapping lwlocks, being locked in shared
+mode. The difference is that instead of locking very few buffers per
+query like pgbench does, they touched much more.
+If you look at a profile of a pgbench -S workload -cj64 it's pretty much all
+bottlenecked by GetSnapshotData():
+unpatched:
+-  40.91%  postgres_plainl  postgres_plainlw    [.] s_lock
+   - s_lock
+      - 51.34% LWLockAcquire
+           GetSnapshotData
+         - GetTransactionSnapshot
+            + 55.23% PortalStart
+            + 44.77% PostgresMain
+      - 48.66% LWLockRelease
+           GetSnapshotData
+         - GetTransactionSnapshot
+            + 53.64% PostgresMain
+            + 46.36% PortalStart
++   2.65%          pgbench  [kernel.kallsyms]   [k] try_to_wake_up
++   2.61%  postgres_plainl  postgres_plainlw    [.] LWLockRelease
++   1.36%  postgres_plainl  postgres_plainlw    [.] LWLockAcquire
++   1.25%  postgres_plainl  postgres_plainlw    [.] GetSnapshotData
+
+patched:
+-   2.94%       postgres  postgres              [.] LWLockAcquire
+   - LWLockAcquire
+      + 26.61% ReadBuffer_common
+      + 17.08% GetSnapshotData
+      + 10.71% _bt_relandgetbuf
+      + 10.24% LockAcquireExtended
+      + 10.11% VirtualXactLockTableInsert
+      + 9.17% VirtualXactLockTableCleanup
+      + 7.55% _bt_getbuf
+      + 3.40% index_fetch_heap
+      + 1.51% LockReleaseAll
+      + 0.89% StartTransactionCommand
+      + 0.83% _bt_next
+      + 0.75% LockRelationOid
+      + 0.52% ReadBufferExtended
+-   2.75%       postgres  postgres              [.] _bt_compare
+   - _bt_compare
+      + 96.72% _bt_binsrch
+      + 1.71% _bt_moveright
+      + 1.29% _bt_search
+-   2.67%       postgres  postgres              [.] GetSnapshotData
+   - GetSnapshotData
+      + 97.03% GetTransactionSnapshot
+      + 2.16% PostgresMain
+      + 0.81% PortalStart
+
+So now the profile looks much saner/less contended which immediately is
+visible in transaction rates: 192584.218530 vs 552834.002573.
+
+But if you try to attack the contention from the other end, by setting
+default_transaction_isolation='repeatable read' to reduce the number of
+snapshots taken, its suddenly 536789.807391 vs 566839.328922. A *much*
+smaller benefit.
+The reason the patch doesn't help that much with that setting is that there
+simply isn't as much actual contention there:
+
++   2.77%       postgres  postgres            [.] _bt_compare
+-   2.72%       postgres  postgres            [.] LWLockAcquire
+   - LWLockAcquire
+      + 30.51% ReadBuffer_common
+      + 12.45% VirtualXactLockTableInsert
+      + 12.07% _bt_relandgetbuf
+      + 10.61% VirtualXactLockTableCleanup
+      + 9.95% LockAcquireExtended
+      + 8.59% GetSnapshotData
+      + 7.51% _bt_getbuf
+      + 2.54% index_fetch_heap
+      + 1.47% LockReleaseAll
+      + 1.16% StartTransactionCommand
+      + 0.95% LockRelationOid
+      + 0.89% _bt_next
+      + 0.77% ReadBufferExtended
+-   2.19%       postgres  postgres            [.] s_lock
+   - s_lock
+      + 52.41% PinBuffer
+      + 47.04% UnpinBuffer
+
+While locking is still visible, it's not so extraordinarily dominant. If
+you then profile using -e stalled-cycles-backend, you can see that the
+actual problematic pipeline stalls are caused by Pin/UnpinBuffer. So
+that's now the bottleneck. Since that doesn't use lwlocks, it's not
+surprising to see an lwlocks patch doesn't bring as much benefit.
+
+> So, I think it's fair to say, given what we now know from Andres'
+> numbers and the numbers I got from Nathan's server, that this patch is
+> closer to being something that addresses a particularly unfortunate
+> pathology on many-socket Intel system than it is to being a general
+> performance optimization.
+
+I think one would see bigger improvements if we'd ha testcase that also
+caused real lock contention in the AMDs. If you look at a profile there:
+
+unpatched, -c default_transaction_isolation=read committed
+-   3.64%  postgres_plainl  postgres_plainlw    [.] s_lock
+   - s_lock
+      + 51.49% LWLockAcquire
+      + 45.19% LWLockRelease
+      + 1.73% PinBuffer
+      + 1.59% UnpinBuffer
+-   3.46%  postgres_plainl  postgres_plainlw    [.] LWLockAcquire
+   - LWLockAcquire
+      + 36.67% GetSnapshotData
+      + 24.61% ReadBuffer_common
+      + 11.45% _bt_relandgetbuf
+      + 6.78% _bt_getbuf
+      + 5.99% LockAcquireExtended
+      + 5.27% VirtualXactLockTableInsert
+      + 5.00% VirtualXactLockTableCleanup
+      + 1.52% _bt_next
+      + 1.31% index_fetch_heap
+      + 0.76% LockReleaseAll
+-   2.90%  postgres_plainl  postgres_plainlw    [.] GetSnapshotData
+   - GetSnapshotData
+      + 97.40% GetTransactionSnapshot
+      + 2.31% PostgresMain
+
+unpatched, -c default_transaction_isolation=repeatable read
+
+-   2.78%  postgres_plainl  postgres_plainlw    [.] LWLockAcquire
+   - LWLockAcquire
+      + 35.41% ReadBuffer_common
+      + 15.12% _bt_relandgetbuf
+      + 11.78% GetSnapshotData
+      + 9.29% _bt_getbuf
+      + 7.36% VirtualXactLockTableInsert
+      + 7.25% LockAcquireExtended
+      + 6.67% VirtualXactLockTableCleanup
+      + 1.98% index_fetch_heap
+      + 1.88% _bt_next
+      + 1.47% LockReleaseAll
+      + 0.50% StartTransactionCommand
+-   2.21%  postgres_plainl  postgres_plainlw    [.] hash_search_with_hash_value
+   - hash_search_with_hash_value
+      + 53.23% BufTableLookup
+      + 13.92% LockAcquireExtended
+      + 8.99% GetPortalByName
+      + 6.79% RelationIdGetRelation
+      + 4.98% FetchPreparedStatement
+      + 4.43% CreatePortal
+      + 3.61% PortalDrop
+      + 2.46% RemoveLocalLock
+
+There's obviously not even close as much contention as in the intel
+case. Which shows in the benchmark results:
+440910.048200 vs. 473789.980486
+
+So, the lwlock patch cannot improve concurrency by the degree it did for
+intel, since there simply isn't much of a bottleneck. But I'd be
+surprised if there aren't cases with much more prominent bottlenecks,
+this just isn't one of them.
+
+The changed algorithm for lwlock imo is an *algorithmic* improvement,
+not one for a particular architecture. The advantage being that locking
+a lwlock which is primarily taken in shared mode will never need need to
+wait or loop.
+
+> Based on the above quoted passage, it isn't
+> unreasonable to suppose other vendors or architectures could be
+> affected, but that isn't in evidence. While I welcome the use of
+> atomic operations in the context of LW_SHARED acquisition as general
+> progress, I think that to the outside world my proposed messaging is
+> more useful. It's not quite a bug-fix, but if you're using a
+> many-socket Intel server, you're *definitely* going to want to use a
+> PostgreSQL version that is unaffected. You may well not want to take
+> on the burden of waiting for 9.4, or waiting for it to fully
+> stabilize.
+
+> I note that Andres has a feature branch of this backported to Postgres
+> 9.2, no doubt because of a request from a 2ndQuadrant customer. I have
+> to wonder if we should think about making this available with a
+> configure switch in one or more back branches.
+
+Yes, that branch is used by some of them. But to make that clear to all
+that are still reading, I have *first* presented the patch & findings to
+-hackers and *then* backported it, and I have referenced the existance
+of the patch for 9.2 on list before. This isn't some kind of "secret
+sauce" deal...
+
+But note that there is one significant difference between the 9.2 and
+HEAD version, the former directly uses gcc intrinsics, without having
+any form of checks or abstraction across compilers...
+
+> I think that the
+> complete back-porting of the fsync request queue issue's fix in commit
+> 758728 could be considered a precedent - that too was a fix for a
+> really bad worst-case that was encountered fairly infrequently in the
+> wild. It's sort of horrifying to have red-hot spinlocks in production,
+> so that seems like the kind of thing we should make an effort to
+> address for those running multi-socket systems. Of those running
+> Postgres on new multi-socket systems, the reality is that the majority
+> are running on Intel hardware. Unfortunately, everyone knows that
+> Intel will soon be the only game in town when it comes to high-end
+> x86_64 servers, which contributes to my feeling that we need to target
+> back branches. We should do something about the possible regression
+> with older compilers using the fallback first, though.
+
+That might be something to do later, as it *really* can hurt in
+practice. We had one server go from load 240 to 11...
+
+But I think we should first focus on getting the patch ready for
+master, then we can see where it's going. At the very least I'd like to
+split of the part modifying the current spinlocks to use the atomics,
+that seems far to invasive.
+
+> It would be useful to know more about the nature of the problem that
+> made such an appreciable difference in Andres' original post.
+
+I unfortunately can't tell you that much more, not because it's private,
+but because it mostly was diagnosed by remote hand debugging, limiting
+insights considerably.
+What I *do* know is that the bottleneck entirely was caused by the
+buffer mapping lwlocks, all taken in shared mode according to call graph
+profiles. The call graph and the queries I have seen indicated that lots
+of the frequent queries involved nested loops over not inconsiderable
+number of pages.
+We've also tried to increase the number of buffer mapping locks, but
+that didn't prove to be very helpful.
+
+Hm, that went on a bit...
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Jeff Janes <jeff(dot)janes(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-02-03 23:17:05
+Message-ID: <CAMkU=1xiAYXxaBMGZ9DVzZRGggv0Jk4hz3CAmR87S+zyucvqEA@mail.gmail.com>
+
+On Sun, Feb 2, 2014 at 6:00 AM, Andres Freund <andres(at)2ndquadrant(dot)com>wrote:
+
+>
+> Some background:
+> The setups that triggered me into working on the patchset didn't really
+> have a pgbench like workload, the individual queries were/are more
+> complicated even though it's still an high throughput OLTP workload. And
+> the contention was *much* higher than what I can reproduce with pgbench
+> -S, there was often nearly all time spent in the lwlock's spinlock, and
+> it was primarily the buffer mapping lwlocks, being locked in shared
+> mode. The difference is that instead of locking very few buffers per
+> query like pgbench does, they touched much more.
+>
+
+Perhaps I should try to argue for this extension to pgbench again:
+
+http://www.postgresql.org/message-id/CAMkU=1w0K3RNhtPuLF8WQoVi6gxgG6mcnpC=-iVjwKJKyDPysw@mail.gmail.com
+
+I think it would go a good job of exercising what you want, provided you
+set the scale so that all data fit in RAM but not in shared_buffers.
+
+Or maybe you want it to fit in shared_buffers, since the buffer mapping
+lock was contended in shared mode--that suggests the problem is finding the
+buffer that already has the page, not making a buffer to have the page.
+
+Cheers,
+
+Jeff
+<!-- horizontal-rule -->
+
+From: Christian Kruse <christian(at)2ndQuadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2014-02-04 19:39:04
+Message-ID: <20140204193904.GB1361@defunct.ch>
+
+Hi,
+
+I'm doing some benchmarks regarding this problem: one set with
+baseline and one set with your patch. Machine was a 32 core machine (4
+CPUs with 8 cores), 252 gib RAM. Both versions have the type align
+patch applied. pgbench-tools config:
+
+SCALES="100"
+SETCLIENTS="1 4 8 16 32 48 64 96 128"
+SETTIMES=2
+
+I added -M prepared to the pgbench call in the benchwarmer script.
+
+The read-only tests are finished, I come to similiar results as yours:
+
+<http://wwwtech.de/pg/benchmarks-lwlock-read-only/>
+
+I think the small differences are caused by the fact that I use TCP
+connections and not Unix domain sockets.
+
+The results are pretty impressive… I will post the read-write results
+as soon as they are finished.
+
+Best regards,
+
+--
+ Christian Kruse               http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2014-02-04 20:03:15
+Message-ID: <db6be318-434e-45c3-9d90-f26f3bd9e3ce@email.android.com>
+
+On February 4, 2014 8:53:36 PM CET, Peter Geoghegan <pg(at)heroku(dot)com> wrote:
+>On Tue, Feb 4, 2014 at 11:50 AM, Andres Freund <andres(at)2ndquadrant(dot)com>
+>wrote:
+>> I think he has applied the patch to hack around the alignment issue I
+>> pushed to git for both branches. It's not nice enough to be applied
+>yet,
+>> but it should fix the issue.
+>> I think the 201 is just a remembrance of debugging the issue.
+>
+>I guess that given that *both* cases tested had the patch applied,
+>that makes sense. However, I would have liked to see a real master
+>baseline.
+
+Christian, could you rerun with master (the commit on which the branch is based on), the alignment patch, and then the lwlock patch? Best with max_connections 200.
+That's probably more important than the write tests as a first step..
+
+Thanks,
+Andres
+
+--
+Please excuse brevity and formatting - I am writing this on my mobile phone.
+
+Andres Freund	                   http://www.2ndQuadrant.com/
+PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Christian Kruse <christian(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2014-02-04 20:05:46
+Message-ID: <20140204200546.GA8607@defunct.ch>
+
+Hi,
+
+On 04/02/14 12:02, Peter Geoghegan wrote:
+> On Tue, Feb 4, 2014 at 11:39 AM, Christian Kruse
+> <christian(at)2ndquadrant(dot)com> wrote:
+> > I'm doing some benchmarks regarding this problem: one set with
+> > baseline and one set with your patch. Machine was a 32 core machine (4
+> > CPUs with 8 cores), 252 gib RAM.
+>
+> What CPU model? Can you post /proc/cpuinfo? The distinction between
+> logical and physical cores matters here.
+
+model name      : Intel(R) Xeon(R) CPU E5-4620 0 @ 2.20GHz
+
+32 physical cores, 64 logical cores. /proc/cpuinfo is applied.
+
+Best regards,
+
+--
+ Christian Kruse               http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-06-17 07:11:26
+Message-ID: <CAA4eK1LZ6EfbevYfY6=1gLLz=TXMHAO_GQGYV3hG8NtBr34BhQ@mail.gmail.com>
+
+On Fri, May 23, 2014 at 10:01 PM, Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+wrote:
+> On Fri, Jan 31, 2014 at 3:24 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+wrote:
+> > I've pushed a rebased version of the patchset to
+> > http://git.postgresql.org/gitweb/?p=users/andresfreund/postgres.git
+> > branch rwlock contention.
+> > 220b34331f77effdb46798ddd7cca0cffc1b2858 actually was the small problem,
+> > ea9df812d8502fff74e7bc37d61bdc7d66d77a7f was the major PITA.
+>
+> As per discussion in developer meeting, I wanted to test shared
+> buffer scaling patch with this branch.  I am getting merge
+> conflicts as per HEAD.  Could you please get it resolved, so that
+> I can get the data.
+
+I have started looking into this patch and have few questions/
+findings which are shared below:
+
+1. I think stats for lwstats->ex_acquire_count will be counted twice,
+first it is incremented in LWLockAcquireCommon() and then in
+LWLockAttemptLock()
+
+2.
+Handling of potentialy_spurious case seems to be pending
+in LWLock functions like LWLockAcquireCommon().
+
+LWLockAcquireCommon()
+{
+..
+/* add to the queue */
+LWLockQueueSelf(l, mode);
+
+/* we're now guaranteed to be woken up if necessary */
+mustwait = LWLockAttemptLock(l, mode, false, &potentially_spurious);
+
+}
+
+I think it can lead to some problems, example:
+
+Session -1
+1. Acquire Exclusive LWlock
+
+Session -2
+1. Acquire Shared LWlock
+
+1a. Unconditionally incrementing shared count by session-2
+
+Session -1
+2. Release Exclusive lock
+
+Session -3
+1. Acquire Exclusive LWlock
+It will put itself to wait queue by seeing the lock count incremented
+by Session-2
+
+Session-2
+1b. Decrement the shared count and add it to wait queue.
+
+Session-4
+1. Acquire Exclusive lock
+   This session will get the exclusive lock, because even
+   though other lockers are waiting, lockcount is zero.
+
+Session-2
+2. Try second time to take shared lock, it won't get
+   as session-4 already has an exclusive lock, so it will
+   start waiting
+
+Session-4
+2. Release Exclusive lock
+   it will not wake the waiters because waiters have been added
+   before acquiring this lock.
+
+So in above scenario, Session-3 and Session-2 are waiting in queue
+with nobody to awake them.
+
+I have not reproduced the exact scenario above,
+so I might be missing some thing which will not
+lead to above situation.
+
+3.
+LWLockAcquireCommon()
+{
+for (;;)
+{
+PGSemaphoreLock(&proc->sem, false);
+if (!proc->lwWaiting)
+..
+}
+proc->lwWaiting is checked, updated without spinklock where
+as previously it was done under spinlock, won't it be unsafe?
+
+4.
+LWLockAcquireCommon()
+{
+..
+for (;;)
+{
+/* "false" means cannot accept cancel/die interrupt here. */
+PGSemaphoreLock(&proc->sem, false);
+if (!proc->lwWaiting)
+break;
+extraWaits++;
+}
+lock->releaseOK = true;
+}
+
+lock->releaseOK is updated/checked without spinklock where
+as previously it was done under spinlock, won't it be unsafe?
+
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-06-17 13:05:20
+Message-ID: <20140617130520.GT6763@awork2.anarazel.de>
+
+On 2014-06-17 18:01:58 +0530, Amit Kapila wrote:
+> On Tue, Jun 17, 2014 at 3:56 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+> > On 2014-06-17 12:41:26 +0530, Amit Kapila wrote:
+> > > 2.
+> > > Handling of potentialy_spurious case seems to be pending
+> > > in LWLock functions like LWLockAcquireCommon().
+> > >
+> > > LWLockAcquireCommon()
+> > > {
+> > > ..
+> > > /* add to the queue */
+> > > LWLockQueueSelf(l, mode);
+> > >
+> > > /* we're now guaranteed to be woken up if necessary */
+> > > mustwait = LWLockAttemptLock(l, mode, false, &potentially_spurious);
+> > >
+> > > }
+> > >
+> > > I think it can lead to some problems, example:
+> > >
+> > > Session -1
+> > > 1. Acquire Exclusive LWlock
+> > >
+> > > Session -2
+> > > 1. Acquire Shared LWlock
+> > >
+> > > 1a. Unconditionally incrementing shared count by session-2
+> > >
+> > > Session -1
+> > > 2. Release Exclusive lock
+> > >
+> > > Session -3
+> > > 1. Acquire Exclusive LWlock
+> > > It will put itself to wait queue by seeing the lock count incremented
+> > > by Session-2
+> > >
+> > > Session-2
+> > > 1b. Decrement the shared count and add it to wait queue.
+> > >
+> > > Session-4
+> > > 1. Acquire Exclusive lock
+> > >    This session will get the exclusive lock, because even
+> > >    though other lockers are waiting, lockcount is zero.
+> > >
+> > > Session-2
+> > > 2. Try second time to take shared lock, it won't get
+> > >    as session-4 already has an exclusive lock, so it will
+> > >    start waiting
+> > >
+> > > Session-4
+> > > 2. Release Exclusive lock
+> > >    it will not wake the waiters because waiters have been added
+> > >    before acquiring this lock.
+> >
+> > I don't understand this step here? When releasing the lock it'll notice
+> > that the waiters is <> 0 and acquire the spinlock which should protect
+> > against badness here?
+>
+> While Releasing lock, I think it will not go to Wakeup waiters
+> (LWLockWakeup), because releaseOK will be false.  releaseOK
+> can be set as false when Session-1 has Released Exclusive lock
+> and wakedup some previous waiter.  Once it is set to false, it can
+> be reset to true only for retry logic(after getting semaphore).
+
+I unfortunately still can't follow. If Session-1 woke up some previous
+waiter the woken up process will set releaseOK to true again when it
+loops to acquire the lock?
+
+Somewhat unrelated:
+
+I have a fair amount of doubt about the effectiveness of the releaseOK
+logic (which imo also is pretty poorly documented).
+Essentially its intent is to avoid unneccessary scheduling when other
+processes have already been woken up (i.e. releaseOK has been set to
+false). I believe the theory is that if any process has already been
+woken up it's pointless to wake up additional processes
+(i.e. PGSemaphoreUnlock()) because the originally woken up process will
+wake up at some point. But if the to-be-woken up process is scheduled
+out because it used all his last timeslices fully that means we'll not
+wakeup other waiters for a relatively long time.
+
+It's been introduced in the course of
+5b9a058384e714b89e050fc0b6381f97037c665a whose logic generally is rather
+sound - I just doubt that the releaseOK part is necessary.
+
+It'd certainly interesting to rip releaseOK out and benchmark the
+result... My theory is that the average latency will go down on busy
+systems that aren't IO bound.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition
+Date: 2014-07-01 10:08:10
+Message-ID: <20140701100810.GY26930@awork2.anarazel.de>
+
+Hi,
+
+Over at -performance Mark Kirkwood tested a recent version of this
+(http://archives.postgresql.org/message-id/53B283F3.7020005%40catalyst.net.nz)
+. I thought it's interesting to add the numbers to this thread:
+
+> Test: pgbench
+> Options: scale 500
+>          read only
+> Os: Ubuntu 14.04
+> Pg: 9.3.4
+> Pg Options:
+>     max_connections = 200
+>     shared_buffers = 10GB
+>     maintenance_work_mem = 1GB
+>     effective_io_concurrency = 10
+>     wal_buffers = 32MB
+>     checkpoint_segments = 192
+>     checkpoint_completion_target = 0.8
+>
+>
+> Results
+>
+> Clients | 9.3 tps 32 cores | 9.3 tps 60 cores
+> --------+------------------+-----------------
+> 6       |  70400           |  71028
+> 12      |  98918           | 129140
+> 24      | 230345           | 240631
+> 48      | 324042           | 409510
+> 96      | 346929           | 120464
+> 192     | 312621           |  92663
+>
+> So we have anti scaling with 60 cores as we increase the client connections.
+> Ouch! A level of urgency led to trying out Andres's 'rwlock' 9.4 branch [1]
+> - cherry picking the last 5 commits into 9.4 branch and building a package
+> from that and retesting:
+>
+> Clients | 9.4 tps 60 cores (rwlock)
+> --------+--------------------------
+> 6       |  70189
+> 12      | 128894
+> 24      | 233542
+> 48      | 422754
+> 96      | 590796
+> 192     | 630672
+
+Now, this is a bit of a skewed comparison due to 9.4 vs. 9.3 but still
+interesting.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-08 13:35:33
+Message-ID: <20141008133533.GA5053@alap3.anarazel.de>
+
+Hi,
+
+Attached you can find the next version of my LW_SHARED patchset. Now
+that atomics are committed, it seems like a good idea to also add their
+raison d'être.
+
+Since the last public version I have:
+* Addressed lots of Amit's comments. Thanks!
+* Peformed a fair amount of testing.
+* Rebased the code. The volatile removal made that not entirely
+  trivial...
+* Significantly cleaned up and simplified the code.
+* Updated comments and such
+* Fixed a minor bug (unpaired HOLD/RESUME_INTERRUPTS in a corner case)
+
+The feature currently consists out of two patches:
+1) Convert PGPROC->lwWaitLink into a dlist. The old code was frail and
+   verbose. This also does:
+    * changes the logic in LWLockRelease() to release all shared lockers
+      when waking up any. This can yield some significant performance
+      improvements - and the fairness isn't really much worse than
+      before,
+      as we always allowed new shared lockers to jump the queue.
+
+    * adds a memory pg_write_barrier() in the wakeup paths between
+      dequeuing and unsetting ->lwWaiting. That was always required on
+      weakly ordered machines, but f4077cda2 made it more urgent. I can
+      reproduce crashes without it.
+2) Implement the wait free LW_SHARED algorithm.
+
+Personally I'm quite happy with the new state. I think it needs more
+review, but I personally don't know of anything that needs
+changing. There's lots of further improvements that could be done, but
+let's get this in first.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-10-08 17:13:33
+Message-ID: <CA+TgmoY9+bE6Zpz9goRNHnOXsXEw51jv-eptK+AdoLL4rrmhHQ@mail.gmail.com>
+
+On Wed, Oct 8, 2014 at 8:47 AM, Andres Freund <andres(at)2ndquadrant(dot)com> wrote:
+> I don't see that as being relevant. The difference is an instruction or
+> two - in the slow path we'll enter the kernel and sleep. This doesn't
+> matter in comparison.
+> And the code is *so* much more readable.
+
+I find the slist/dlist stuff actually quite difficult to get right
+compared to a hand-rolled linked list.  But the really big problem is
+that the debugger can't do anything useful with it.  You have to work
+out the structure-member offset in order to walk the list and manually
+cast to char *, adjust the pointer, and cast back.  That sucks.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-10-08 17:20:16
+Message-ID: <20141008172016.GD5053@alap3.anarazel.de>
+
+On 2014-10-08 13:13:33 -0400, Robert Haas wrote:
+> On Wed, Oct 8, 2014 at 8:47 AM, Andres Freund <andres(at)2ndquadrant(dot)com> wrote:
+> > I don't see that as being relevant. The difference is an instruction or
+> > two - in the slow path we'll enter the kernel and sleep. This doesn't
+> > matter in comparison.
+> > And the code is *so* much more readable.
+>
+> I find the slist/dlist stuff actually quite difficult to get right
+> compared to a hand-rolled linked list.
+
+Really? I've spent more than a day debugging things with the current
+code. And Heikki introduced a bug in it. If you look at how the code
+looks before/after I find the difference pretty clear.
+
+> But the really big problem is
+> that the debugger can't do anything useful with it.  You have to work
+> out the structure-member offset in order to walk the list and manually
+> cast to char *, adjust the pointer, and cast back.  That sucks.
+
+Hm. I can just do that with the debugger here. Not sure if that's
+because I added the right thing to my .gdbinit or because I use the
+correct compiler flags.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-08 19:23:22
+Message-ID: <CA+Tgmoa+wb9a_Dm5gAbtMDT5yizUwOsRspqBtNgk5zwtx23kPQ@mail.gmail.com>
+
+On Wed, Oct 8, 2014 at 9:35 AM, Andres Freund <andres(at)2ndquadrant(dot)com> wrote:
+> 1) Convert PGPROC->lwWaitLink into a dlist. The old code was frail and
+>    verbose. This also does:
+>     * changes the logic in LWLockRelease() to release all shared lockers
+>       when waking up any. This can yield some significant performance
+>       improvements - and the fairness isn't really much worse than
+>       before,
+>       as we always allowed new shared lockers to jump the queue.
+>
+>     * adds a memory pg_write_barrier() in the wakeup paths between
+>       dequeuing and unsetting ->lwWaiting. That was always required on
+>       weakly ordered machines, but f4077cda2 made it more urgent. I can
+>       reproduce crashes without it.
+
+I think it's a really bad idea to mix a refactoring change (like
+converting PGPROC->lwWaitLink into a dlist) with an attempted
+performance enhancement (like changing the rules for jumping the lock
+queue) and a bug fix (like adding pg_write_barrier where needed).  I'd
+suggest that the last of those be done first, and perhaps
+back-patched.
+
+The current coding, using a hand-rolled list, touches shared memory
+fewer times.  When many waiters are awoken at once, we clip them all
+out of the list at one go.  Your revision moves them to a
+backend-private list one at a time, and then pops them off one at a
+time.  The backend-private memory accesses don't seem like they matter
+much, but the shared memory accesses would be nice to avoid.
+
+Does LWLockUpdateVar's wake-up loop need a write barrier per
+iteration, or just one before the loop starts?  How about commenting
+the pg_write_barrier() with the read-fence to which it pairs?
+
++            if(waiter->lwWaitMode == LW_EXCLUSIVE)
+
+Whitespace.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-08 19:58:54
+Message-ID: <20141008195854.GA23743@alap3.anarazel.de>
+
+On 2014-10-08 15:23:22 -0400, Robert Haas wrote:
+> On Wed, Oct 8, 2014 at 9:35 AM, Andres Freund <andres(at)2ndquadrant(dot)com> wrote:
+> > 1) Convert PGPROC->lwWaitLink into a dlist. The old code was frail and
+> >    verbose. This also does:
+> >     * changes the logic in LWLockRelease() to release all shared lockers
+> >       when waking up any. This can yield some significant performance
+> >       improvements - and the fairness isn't really much worse than
+> >       before,
+> >       as we always allowed new shared lockers to jump the queue.
+> >
+> >     * adds a memory pg_write_barrier() in the wakeup paths between
+> >       dequeuing and unsetting ->lwWaiting. That was always required on
+> >       weakly ordered machines, but f4077cda2 made it more urgent. I can
+> >       reproduce crashes without it.
+>
+> I think it's a really bad idea to mix a refactoring change (like
+> converting PGPROC->lwWaitLink into a dlist) with an attempted
+> performance enhancement (like changing the rules for jumping the lock
+> queue) and a bug fix (like adding pg_write_barrier where needed).  I'd
+> suggest that the last of those be done first, and perhaps
+> back-patched.
+
+I think it makes sense to separate out the write barrier one. I don't
+really see the point of separating the other two changes.
+
+I've indeed previously started a thread
+(http://archives.postgresql.org/message-id/20140210134625.GA15246%40awork2.anarazel.de)
+about the barrier issue. IIRC you argued that that might be to
+expensive.
+
+> The current coding, using a hand-rolled list, touches shared memory
+> fewer times.  When many waiters are awoken at once, we clip them all
+> out of the list at one go.  Your revision moves them to a
+> backend-private list one at a time, and then pops them off one at a
+> time.  The backend-private memory accesses don't seem like they matter
+> much, but the shared memory accesses would be nice to avoid.
+
+I can't imagine this to matter.  We're entering the kernel for each PROC
+for the PGSemaphoreUnlock() and we're dirtying the cacheline for
+proc->lwWaiting = false anyway. This really is the slow path.
+
+> Does LWLockUpdateVar's wake-up loop need a write barrier per
+> iteration, or just one before the loop starts?  How about commenting
+> the pg_write_barrier() with the read-fence to which it pairs?
+
+Hm. Are you picking out LWLockUpdateVar for a reason or just as an
+example? Because I don't see a difference between the different wakeup
+loops?
+It needs to be a barrier per iteration.
+
+Currently the loop looks like
+	while (head != NULL)
+	{
+		proc = head;
+		head = proc->lwWaitLink;
+		proc->lwWaitLink = NULL;
+		proc->lwWaiting = false;
+		PGSemaphoreUnlock(&proc->sem);
+	}
+
+Consider what happens if either the compiler or the cpu reorders this
+to:
+		proc->lwWaiting = false;
+		head = proc->lwWaitLink;
+		proc->lwWaitLink = NULL;
+		PGSemaphoreUnlock(&proc->sem);
+
+as soon as lwWaiting = false, 'proc' can wake up and acquire a new
+lock. Backends can wake up prematurely because proc->sem is used for
+other purposes than this (that's why the loops around PGSemaphoreLock
+exist). Then it could reset lwWaitLink while acquiring a new lock. And
+some processes wouldn't be woken up anymore.
+
+The barrier it pairs with is the spinlock acquiration before
+requeuing. To be more obviously correct we could add a read barrier
+before
+					if (!proc->lwWaiting)
+						break;
+but I don't think it's needed.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Jim Nasby <Jim(dot)Nasby(at)BlueTreble(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-09 21:52:46
+Message-ID: <543703AE.1050402@BlueTreble.com>
+
+On 10/8/14, 8:35 AM, Andres Freund wrote:
+> +#define EXCLUSIVE_LOCK (((uint32) 1) << (31 - 1))
+> +
+> +/* Must be greater than MAX_BACKENDS - which is 2^23-1, so we're fine. */
+> +#define SHARED_LOCK_MASK (~EXCLUSIVE_LOCK)
+
+There should at least be a comment where we define MAX_BACKENDS about the relationship here... or better yet, validate that MAX_BACKENDS > SHARED_LOCK_MASK during postmaster startup. (For those that think that's too pedantic, I'll argue that it's no worse than the patch verifying that MyProc != NULL in LWLockQueueSelf()).
+
+> +/*
+> + * Internal function that tries to atomically acquire the lwlock in the passed
+> + * in mode.
+> + *
+> + * This function will not block waiting for a lock to become free - that's the
+> + * callers job.
+> + *
+> + * Returns true if the lock isn't free and we need to wait.
+> + *
+> + * When acquiring shared locks it's possible that we disturb an exclusive
+> + * waiter. If that's a problem for the specific user, pass in a valid pointer
+> + * for 'potentially_spurious'. Its value will be set to true if we possibly
+> + * did so. The caller then has to handle that scenario.
+> + */
+> +static bool
+> +LWLockAttemptLock(LWLock* lock, LWLockMode mode, bool *potentially_spurious)
+
+We should invert the return of this function. Current code returns true if the lock is actually acquired (see below), and I think that's true of other locking code as well. IMHO it makes more sense that way, plus consistency is good.
+
+(From 9.3)
+  * LWLockConditionalAcquire - acquire a lightweight lock in the specified mode
+  *
+  * If the lock is not available, return FALSE with no side-effects.
+--
+Jim Nasby, Data Architect, Blue Treble Consulting
+Data in Trouble? Get it in Treble! http://BlueTreble.com
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-10 11:48:46
+Message-ID: <CAA4eK1LUNv6qzcCLh_vete6Cbm-CZ0wTifPzG2YQOMrLjiRx4g@mail.gmail.com>
+
+On Fri, Oct 10, 2014 at 1:27 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+wrote:
+> On 2014-10-10 10:13:03 +0530, Amit Kapila wrote:
+> > I have done few performance tests for above patches and results of
+> > same is as below:
+>
+> Cool, thanks.
+>
+> > Performance Data
+> > ------------------------------
+> > IBM POWER-7 16 cores, 64 hardware threads
+> > RAM = 64GB
+> > max_connections =210
+> > Database Locale =C
+> > checkpoint_segments=256
+> > checkpoint_timeout    =35min
+> > shared_buffers=8GB
+> > Client Count = number of concurrent sessions and threads (ex. -c 8 -j 8)
+> > Duration of each individual run = 5mins
+> > Test type - read only pgbench with -M prepared
+> > Other Related information about test
+> > a. This is the data for median of 3 runs, the detailed data of
+individual
+> > run
+> > is attached with mail.
+> > b. I have applied both the patches to take performance data.
+> >
+> >
+> > Observations
+> > ----------------------
+> > a. The patch performs really well (increase upto ~40%) incase all the
+> > data fits in shared buffers (scale factor -100).
+> > b. Incase data doesn't fit in shared buffers, but fits in RAM
+> > (scale factor -3000), there is performance increase upto 16 client
+count,
+> > however after that it starts dipping (in above config unto ~4.4%).
+>
+> Hm. Interesting. I don't see that dip on x86.
+
+Is it possible that implementation of some atomic operation is costlier
+for particular architecture?
+
+I have tried again for scale factor 3000 and could see the dip and this
+time I have even tried with 175 client count and the dip is approximately
+5% which is slightly more than 160 client count.
+
+  Patch_ver/Client_count 175  HEAD 248374  PATCH 235669
+> > Now probably these shouldn't matter much in case backend needs to
+> > wait for other Exclusive locker, but I am not sure what else could be
+> > the reason for dip in case we need to have Exclusive LWLocks.
+>
+> Any chance to get a profile?
+
+Here it goes..
+
+HEAD - client_count=128
+-----------------------------------------
+
++   7.53%         postgres  postgres               [.] GetSnapshotData
++   3.41%         postgres  postgres               [.] AllocSetAlloc
++   2.61%         postgres  postgres               [.] AllocSetFreeIndex
++   2.49%         postgres  postgres               [.] _bt_compare
++   2.43%         postgres  [kernel.kallsyms]      [k] .__copy_tofrom_user
++   2.40%         postgres  postgres               [.]
+hash_search_with_hash_value
++   1.83%         postgres  postgres               [.] tas
++   1.29%         postgres  postgres               [.] pg_encoding_mbcliplen
++   1.27%         postgres  postgres               [.] MemoryContextCreate
++   1.22%         postgres  postgres               [.]
+MemoryContextAllocZeroAligned
++   1.17%         postgres  postgres               [.] hash_seq_search
++   0.97%         postgres  postgres               [.] LWLockRelease
++   0.96%         postgres  postgres               [.]
+MemoryContextAllocZero
++   0.91%         postgres  postgres               [.]
+GetPrivateRefCountEntry
++   0.82%         postgres  postgres               [.] AllocSetFree
++   0.79%         postgres  postgres               [.] LWLockAcquireCommon
++   0.78%         postgres  postgres               [.] pfree
+
+Detailed Data
+-------------------------
+-   7.53%         postgres  postgres               [.] GetSnapshotData
+   - GetSnapshotData
+      - 7.46% GetSnapshotData
+         - 7.46% GetTransactionSnapshot
+            - 3.74% exec_bind_message
+                 PostgresMain
+                 BackendRun
+                 BackendStartup
+                 ServerLoop
+                 PostmasterMain
+                 main
+                 generic_start_main.isra.0
+                 __libc_start_main
+                 0
+            - 3.72% PortalStart
+                 exec_bind_message
+                 PostgresMain
+                 BackendRun
+                 BackendStartup
+                 ServerLoop
+                 PostmasterMain
+                 main
+                 generic_start_main.isra.0
+                 __libc_start_main
+                 0
+-   3.41%         postgres  postgres               [.] AllocSetAlloc
+   - AllocSetAlloc
+      - 2.01% AllocSetAlloc
+           0.81% palloc
+           0.63% MemoryContextAlloc
+-   2.61%         postgres  postgres               [.] AllocSetFreeIndex
+   - AllocSetFreeIndex
+        1.59% AllocSetAlloc
+        0.79% AllocSetFree
+-   2.49%         postgres  postgres               [.] _bt_compare
+   - _bt_compare
+      - 1.80% _bt_binsrch
+         - 1.80% _bt_binsrch
+            - 1.21% _bt_search
+                 _bt_first
+
+Lwlock_contention patches - client_count=128
+----------------------------------------------------------------------
+
++   7.95%      postgres  postgres               [.] GetSnapshotData
++   3.58%      postgres  postgres               [.] AllocSetAlloc
++   2.51%      postgres  postgres               [.] _bt_compare
++   2.44%      postgres  postgres               [.]
+hash_search_with_hash_value
++   2.33%      postgres  [kernel.kallsyms]      [k] .__copy_tofrom_user
++   2.24%      postgres  postgres               [.] AllocSetFreeIndex
++   1.75%      postgres  postgres               [.]
+pg_atomic_fetch_add_u32_impl
++   1.60%      postgres  postgres               [.] hash_seq_search
++   1.31%      postgres  postgres               [.] pg_encoding_mbcliplen
++   1.27%      postgres  postgres               [.]
+MemoryContextAllocZeroAligned
++   1.26%      postgres  postgres               [.] MemoryContextCreate
++   0.98%      postgres  postgres               [.] GetPrivateRefCountEntry
++   0.97%      postgres  postgres               [.] MemoryContextAllocZero
++   0.87%      postgres  postgres               [.] LWLockRelease
++   0.82%      postgres  postgres               [.] AllocSetFree
++   0.79%      postgres  postgres               [.] SearchCatCache
++   0.70%      postgres  postgres               [.] palloc
+    0.69%      postgres  postgres               [.] pfree
++   0.61%      postgres  postgres               [.] AllocSetDelete
++   0.57%      postgres  postgres               [.] hash_any
+    0.57%      postgres  postgres               [.] MemoryContextAlloc
+    0.56%      postgres  postgres               [.] FunctionCall2Coll
++   0.56%       swapper  [kernel.kallsyms]      [k]
+.pseries_dedicated_idle_sleep
+    0.56%      postgres  libc-2.14.90.so        [.] memcpy
++   0.55%      postgres  postgres               [.] AllocSetReset
+    0.51%      postgres  postgres               [.] _bt_binsrch
+    0.50%      postgres  postgres               [.] LWLockAcquireCommon
+
+Detailed Data
+----------------------------
+-   7.95%      postgres  postgres               [.] GetSnapshotData
+
+   - GetSnapshotData
+
+      - 7.87% GetSnapshotData
+
+         - 7.87% GetTransactionSnapshot
+
+            - 3.95% exec_bind_message
+
+                 0
+
+            - 3.92% PortalStart
+
+                 exec_bind_message
+
+                 0
+
+-   3.58%      postgres  postgres               [.] AllocSetAlloc
+
+   - AllocSetAlloc
+
+      - 1.82% AllocSetAlloc
+
+           0.75% palloc
+
+           0.56% MemoryContextAlloc
+
+-   2.51%      postgres  postgres               [.] _bt_compare
+
+   - _bt_compare
+
+      - 1.75% _bt_binsrch
+
+         - 1.75% _bt_binsrch
+
+            - 1.18% _bt_search
+
+                 _bt_first
+
+                 btgettuple
+
+-   2.44%      postgres  postgres               [.]
+hash_search_with_hash_value
+
+   - hash_search_with_hash_value
+
+      - 2.01% hash_search_with_hash_value
+
+         - 0.96% BufTableLookup
+
+              BufferAlloc
+
+-   2.33%      postgres  [kernel.kallsyms]      [k] .__copy_tofrom_user
+
+   - .__copy_tofrom_user
+
+      - 2.27% .file_read_actor
+
+           .generic_file_aio_read
+
+           .do_sync_read
+
+-   2.24%      postgres  postgres               [.] AllocSetFreeIndex
+
+   - AllocSetFreeIndex
+
+        1.23% AllocSetAlloc
+
+        0.68% AllocSetFree
+
+-   1.75%      postgres  postgres               [.]
+pg_atomic_fetch_add_u32_impl
+
+   - pg_atomic_fetch_add_u32_impl
+
+        0.95% pg_atomic_fetch_add_u32
+
+        0.75% pg_atomic_fetch_sub_u32_impl
+
+-   1.60%      postgres  postgres               [.] hash_seq_search
+
+   - hash_seq_search
+
+      - 0.91% PreCommit_Portals
+
+         - 0.91% PreCommit_Portals
+
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-10 14:41:39
+Message-ID: <20141010144139.GF6670@alap3.anarazel.de>
+
+On 2014-10-10 17:18:46 +0530, Amit Kapila wrote:
+> On Fri, Oct 10, 2014 at 1:27 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+> wrote:
+> > > Observations
+> > > ----------------------
+> > > a. The patch performs really well (increase upto ~40%) incase all the
+> > > data fits in shared buffers (scale factor -100).
+> > > b. Incase data doesn't fit in shared buffers, but fits in RAM
+> > > (scale factor -3000), there is performance increase upto 16 client
+> count,
+> > > however after that it starts dipping (in above config unto ~4.4%).
+> >
+> > Hm. Interesting. I don't see that dip on x86.
+>
+> Is it possible that implementation of some atomic operation is costlier
+> for particular architecture?
+
+Yes, sure. And IIRC POWER improved atomics performance considerably for
+POWER8...
+
+> I have tried again for scale factor 3000 and could see the dip and this
+> time I have even tried with 175 client count and the dip is approximately
+> 5% which is slightly more than 160 client count.
+
+FWIW, the profile always looks like
+-  48.61%      postgres  postgres              [.] s_lock
+   - s_lock
+      + 96.67% StrategyGetBuffer
+      + 1.19% UnpinBuffer
+      + 0.90% PinBuffer
+      + 0.70% hash_search_with_hash_value
++   3.11%      postgres  postgres              [.] GetSnapshotData
++   2.47%      postgres  postgres              [.] StrategyGetBuffer
++   1.93%      postgres  [kernel.kallsyms]     [k] copy_user_generic_string
++   1.28%      postgres  postgres              [.] hash_search_with_hash_value
+-   1.27%      postgres  postgres              [.] LWLockAttemptLock
+   - LWLockAttemptLock
+      - 97.78% LWLockAcquire
+         + 38.76% ReadBuffer_common
+         + 28.62% _bt_getbuf
+         + 8.59% _bt_relandgetbuf
+         + 6.25% GetSnapshotData
+         + 5.93% VirtualXactLockTableInsert
+         + 3.95% VirtualXactLockTableCleanup
+         + 2.35% index_fetch_heap
+         + 1.66% StartBufferIO
+         + 1.56% LockReleaseAll
+         + 1.55% _bt_next
+         + 0.78% LockAcquireExtended
+      + 1.47% _bt_next
+      + 0.75% _bt_relandgetbuf
+
+to me. Now that's with the client count 496, but it's similar with lower
+counts.
+
+BTW, that profile *clearly* indicates we should make StrategyGetBuffer()
+smarter.
+
+>   Patch_ver/Client_count 175  HEAD 248374  PATCH 235669
+> > > Now probably these shouldn't matter much in case backend needs to
+> > > wait for other Exclusive locker, but I am not sure what else could be
+> > > the reason for dip in case we need to have Exclusive LWLocks.
+> >
+> > Any chance to get a profile?
+>
+> Here it goes..
+>
+> Lwlock_contention patches - client_count=128
+> ----------------------------------------------------------------------
+>
+> +   7.95%      postgres  postgres               [.] GetSnapshotData
+> +   3.58%      postgres  postgres               [.] AllocSetAlloc
+> +   2.51%      postgres  postgres               [.] _bt_compare
+> +   2.44%      postgres  postgres               [.]
+> hash_search_with_hash_value
+> +   2.33%      postgres  [kernel.kallsyms]      [k] .__copy_tofrom_user
+> +   2.24%      postgres  postgres               [.] AllocSetFreeIndex
+> +   1.75%      postgres  postgres               [.]
+> pg_atomic_fetch_add_u32_impl
+
+Uh. Huh? Normally that'll be inline. That's compiled with gcc? What were
+the compiler settings you used?
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-10 16:00:20
+Message-ID: <20141010160020.GG6670@alap3.anarazel.de>
+
+On 2014-10-10 16:41:39 +0200, Andres Freund wrote:
+> FWIW, the profile always looks like
+> -  48.61%      postgres  postgres              [.] s_lock
+>    - s_lock
+>       + 96.67% StrategyGetBuffer
+>       + 1.19% UnpinBuffer
+>       + 0.90% PinBuffer
+>       + 0.70% hash_search_with_hash_value
+> +   3.11%      postgres  postgres              [.] GetSnapshotData
+> +   2.47%      postgres  postgres              [.] StrategyGetBuffer
+> +   1.93%      postgres  [kernel.kallsyms]     [k] copy_user_generic_string
+> +   1.28%      postgres  postgres              [.] hash_search_with_hash_value
+> -   1.27%      postgres  postgres              [.] LWLockAttemptLock
+>    - LWLockAttemptLock
+>       - 97.78% LWLockAcquire
+>          + 38.76% ReadBuffer_common
+>          + 28.62% _bt_getbuf
+>          + 8.59% _bt_relandgetbuf
+>          + 6.25% GetSnapshotData
+>          + 5.93% VirtualXactLockTableInsert
+>          + 3.95% VirtualXactLockTableCleanup
+>          + 2.35% index_fetch_heap
+>          + 1.66% StartBufferIO
+>          + 1.56% LockReleaseAll
+>          + 1.55% _bt_next
+>          + 0.78% LockAcquireExtended
+>       + 1.47% _bt_next
+>       + 0.75% _bt_relandgetbuf
+>
+> to me. Now that's with the client count 496, but it's similar with lower
+> counts.
+>
+> BTW, that profile *clearly* indicates we should make StrategyGetBuffer()
+> smarter.
+
+Which is nearly trivial now that atomics are in. Check out the attached
+WIP patch which eliminates the spinlock from StrategyGetBuffer() unless
+there's buffers on the freelist.
+
+Test:
+pgbench  -M prepared -P 5 -S -c 496 -j 496 -T 5000
+on a scale=1000 database, with 4GB of shared buffers.
+
+Before:
+progress: 40.0 s, 136252.3 tps, lat 3.628 ms stddev 4.547
+progress: 45.0 s, 135049.0 tps, lat 3.660 ms stddev 4.515
+progress: 50.0 s, 135788.9 tps, lat 3.640 ms stddev 4.398
+progress: 55.0 s, 135268.4 tps, lat 3.654 ms stddev 4.469
+progress: 60.0 s, 134991.6 tps, lat 3.661 ms stddev 4.739
+
+after:
+progress: 40.0 s, 207701.1 tps, lat 2.382 ms stddev 3.018
+progress: 45.0 s, 208022.4 tps, lat 2.377 ms stddev 2.902
+progress: 50.0 s, 209187.1 tps, lat 2.364 ms stddev 2.970
+progress: 55.0 s, 206462.7 tps, lat 2.396 ms stddev 2.871
+progress: 60.0 s, 210263.8 tps, lat 2.351 ms stddev 2.914
+
+Yes, no kidding.
+
+The results are similar, but less extreme, for smaller client counts
+like 80 or 160.
+
+Amit, since your test seems to be currently completely bottlenecked
+within StrategyGetBuffer(), could you compare with that patch applied to
+HEAD and the LW_SHARED patch for one client count? That'll may allow us
+to see a more meaningful profile...
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-11 13:10:45
+Message-ID: <20141011131045.GC18020@awork2.anarazel.de>
+
+Hi,
+
+On 2014-10-11 07:26:57 +0530, Amit Kapila wrote:
+> On Sat, Oct 11, 2014 at 7:00 AM, Andres Freund <andres(at)2ndquadrant(dot)com>
+> > And since
+> > your general performance numbers are a fair bit lower than what I see
+> > with, hopefully, the same code on the same machine...
+>
+> You have reported numbers at 1000 scale factor and mine were
+> at 3000 scale factor, so I think the difference is expected.
+
+The numbers for 3000 show pretty much the same:
+
+SCALE		128		160		175
+HEAD		352113		339005		336491
+LW_SHARED	365874		347931		342528
+
+Hm. I wonder if you're using pgbench without -M prepared? That'd about
+explain the difference.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Merlin Moncure <mmoncure(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-14 18:36:57
+Message-ID: <CAHyXU0zeAkZyyoAgBePnA8L469gFV6+-XYX+GGsQ=CaegZL9qw@mail.gmail.com>
+
+On Tue, Oct 14, 2014 at 8:58 AM, Andres Freund <andres(at)2ndquadrant(dot)com> wrote:
+> On 2014-10-14 08:40:49 -0500, Merlin Moncure wrote:
+>> On Fri, Oct 10, 2014 at 11:00 AM, Andres Freund <andres(at)2ndquadrant(dot)com> wrote:
+>> > Which is nearly trivial now that atomics are in. Check out the attached
+>> > WIP patch which eliminates the spinlock from StrategyGetBuffer() unless
+>> > there's buffers on the freelist.
+>>
+>> Is this safe?
+>>
+>> + victim = pg_atomic_fetch_add_u32(&StrategyControl->nextVictimBuffer, 1);
+>>
+>> - if (++StrategyControl->nextVictimBuffer >= NBuffers)
+>> + buf = &BufferDescriptors[victim % NBuffers];
+>> +
+>> + if (victim % NBuffers == 0)
+>> <snip>
+>>
+>> I don't think there's any guarantee you could keep nextVictimBuffer
+>> from wandering off the end.
+>
+> Not sure what you mean? It'll cycle around at 2^32. The code doesn't try
+> to avoid nextVictimBuffer from going above NBuffers. To avoid overrunning
+> &BufferDescriptors I'm doing % NBuffers.
+>
+> Yes, that'll have the disadvantage of the first buffers being slightly
+> more likely to be hit, but for that to be relevant you'd need
+> unrealistically large amounts of shared_buffers.
+
+Right -- my mistake. That's clever.  I think that should work well.
+
+> I think that's pretty much orthogonal. I *do* think it makes sense to
+> increment nextVictimBuffer in bigger steps. But the above doesn't
+> prohibit doing so - and it'll still be be much better without the
+> spinlock. Same number of atomics, but no potential of spinning and no
+> potential of being put to sleep while holding the spinlock.
+>
+> This callsite has a comparatively large likelihood of being put to sleep
+> while holding a spinlock because it can run for a very long time doing
+> nothing but spinlocking.
+
+A while back, I submitted a minor tweak to the clock sweep so that,
+instead of spinlocking every single buffer header as it swept it just
+did a single TAS as a kind of a trylock and punted to the next buffer
+if the test failed on the principle there's not good reason to hang
+around.  You only spin if you passed the first test; that should
+reduce the likelihood of actual spinning to approximately zero.  I
+still maintain there's no reason not to do that (I couldn't show a
+benefit but that was because mapping list locking was masking any
+clock sweep contention at that time).
+
+merlin
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-17 11:44:16
+Message-ID: <CAA4eK1J0Hyhs8mCPx02w_HJxO=4Z2V-E2GDwD7v4DNZPowj_1Q@mail.gmail.com>
+
+On Tue, Oct 14, 2014 at 11:34 AM, Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+wrote:
+>
+>
+> I am not sure why we are seeing difference even though running
+> on same m/c with same configuration.
+
+I have tried many times, but I could not get the numbers you have
+posted above with HEAD, however now trying with the latest version
+[1] posted by you, everything seems to be fine at this workload.
+The data at higher client count is as below:
+
+  HEAD – commit 494affb
+
+ Shared_buffers=8GB; Scale Factor = 3000
+
+ Client Count/No. Of Runs (tps) 64 128  Run-1 271799 247777  Run-2 274341
+245207  Run-3 275019 252258
+
+ HEAD – commit 494affb + wait free lw_shared_v2
+
+ Shared_buffers=8GB; Scale Factor = 3000
+
+ Client Count/No. Of Runs (tps) 64 128  Run-1 286209 274922  Run-2 289101
+274495  Run-3 289639 273633
+
+So I am planning to proceed further with the review/test of your
+latest patch.
+
+According to me, below things are left from myside:
+a. do some basic tpc-b tests with patch
+b. re-review latest version posted by you
+
+I know that you have posted optimization into StrategyGetBuffer() in
+this thread, however I feel we can evaluate it separately unless you
+are of opinion that both the patches should go together.
+
+[1]
+http://www.postgresql.org/message-id/20141010111027.GC6670@alap3.anarazel.de
+
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-21 07:10:56
+Message-ID: <CAA4eK1+3AEdJpKBoAR7-_GqqaO3ZXCEVAL177sVj=nQa7OX5zw@mail.gmail.com>
+
+On Fri, Oct 17, 2014 at 11:41 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+wrote:
+> On 2014-10-17 17:14:16 +0530, Amit Kapila wrote:
+> > On Tue, Oct 14, 2014 at 11:34 AM, Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+> > wrote:
+> >  HEAD – commit 494affb + wait free lw_shared_v2
+> >
+> >  Shared_buffers=8GB; Scale Factor = 3000
+> >
+> >  Client Count/No. Of Runs (tps) 64 128  Run-1 286209 274922  Run-2
+289101
+> > 274495  Run-3 289639 273633
+>
+> So here the results with LW_SHARED were consistently better, right?
+
+Yes.
+
+> You
+> saw performance degradations here earlier?
+
+Yes.
+
+> > So I am planning to proceed further with the review/test of your
+> > latest patch.
+>
+> > According to me, below things are left from myside:
+> > a. do some basic tpc-b tests with patch
+
+I have done few tests, the results of which are below, the data indicates
+that neither there is any noticeable gain nor any noticeable loss on tpc-b
+tests which I think is what could have been expected of this patch.
+There is slight variation at few client counts (for sync_commit =off,
+at 32 and 128), however I feel that is just noise as I don't see any
+general trend.
+
+Performance Data
+----------------------------
+IBM POWER-8 24 cores, 192 hardware threads
+RAM = 492GB
+Database Locale =C
+max_connections =300
+checkpoint_segments=300
+checkpoint_timeout    =15min
+maintenance_work_mem = 1GB
+checkpoint_completion_target = 0.9
+Client Count = number of concurrent sessions and threads (ex. -c 8 -j 8)
+Duration of each individual run = 30mins
+Test mode - tpc-b
+
+Below data is median of 3 runs, detailed data is attached with this
+mail.
+
+Scale_factor =3000; shared_buffers=8GB;
+
+  Patch/Client_count 8 16 32 64 128  HEAD 3849 4889 3569 3845 4547
+LW_SHARED 3844 4787 3532 3814 4408
+
+Scale_factor =3000; shared_buffers=8GB; synchronous_commit=off;
+
+  Patch/Client_count 8 16 32 64 128  HEAD 5966 8297 10084 9348 8836
+LW_SHARED 6070 8612 8839 9503 8584
+
+While doing performance tests, I noticed a hang at higher client
+counts with patch. I have tried to check call stack for few of
+processes and it is as below:
+
+#0  0x0000008010933e54 in .semop () from /lib64/libc.so.6
+#1  0x0000000010286e48 in .PGSemaphoreLock ()
+#2  0x00000000102f68bc in .LWLockAcquire ()
+#3  0x00000000102d1ca0 in .ReadBuffer_common ()
+#4  0x00000000102d2ae0 in .ReadBufferExtended ()
+#5  0x00000000100a57d8 in ._bt_getbuf ()
+#6  0x00000000100a6210 in ._bt_getroot ()
+#7  0x00000000100aa910 in ._bt_search ()
+#8  0x00000000100ab494 in ._bt_first ()
+#9  0x00000000100a8e84 in .btgettuple ()
+..
+
+#0  0x0000008010933e54 in .semop () from /lib64/libc.so.6
+#1  0x0000000010286e48 in .PGSemaphoreLock ()
+#2  0x00000000102f68bc in .LWLockAcquire ()
+#3  0x00000000102d1ca0 in .ReadBuffer_common ()
+#4  0x00000000102d2ae0 in .ReadBufferExtended ()
+#5  0x00000000100a57d8 in ._bt_getbuf ()
+#6  0x00000000100a6210 in ._bt_getroot ()
+#7  0x00000000100aa910 in ._bt_search ()
+#8  0x00000000100ab494 in ._bt_first ()
+...
+
+The test configuration is as below:
+Test env - Power - 7 (hydra)
+scale_factor - 3000
+shared_buffers - 8GB
+test mode - pgbench read only
+
+test execution -
+./pgbench -c 128 -j 128 -T 1800 -S -M prepared postgres
+
+I have ran it for half an hour, but it doesn't came out even after
+~2 hours.  It doesn't get reproduced every time, currently I am
+able to reproduce it and the m/c is in same state, if you want any
+info, let me know (unfortunately binaries are in release mode, so
+might not get enough information).
+
+> > b. re-review latest version posted by you
+>
+> Cool!
+
+I will post my feedback for code separately, once I am able to
+completely review the new versions.
+
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-10-21 14:26:05
+Message-ID: <CAA4eK1+2Tk_geUAUepgNiX-mhtL=KN5_0sxp-6xN5q3Xi=suJQ@mail.gmail.com>
+
+On Wed, Oct 8, 2014 at 6:17 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+wrote:
+>
+> On 2014-06-25 19:06:32 +0530, Amit Kapila wrote:
+> > 2.
+> > LWLockWakeup()
+> > {
+> > ..
+> > #ifdef LWLOCK_STATS
+> > lwstats->spin_delay_count += SpinLockAcquire(&lock->mutex);
+> > #else
+> > SpinLockAcquire(&lock->mutex);
+> > #endif
+> > ..
+> > }
+> >
+> > Earlier while releasing lock, we don't count it towards LWLock stats
+> > spin_delay_count.  I think if we see other places in lwlock.c, it only
+gets
+> > counted when we try to acquire it in a loop.
+>
+> I think the previous situation was clearly suboptimal. I've now modified
+> things so all spinlock acquirations are counted.
+
+Code has mainly 4 stats (sh_acquire_count, ex_acquire_count,
+block_count, spin_delay_count) to track, if I try to see
+all stats together to understand the contention situation,
+the unpatched code makes sense.   spin_delay_count gives
+how much delay has happened to acquire spinlock which when
+combined with other stats gives the clear situation about
+the contention around aquisation of corresponding LWLock.
+Now if we want to count the spin lock delay for Release call
+as well, then the meaning of the stat is getting changed.
+It might be that new meaning of spin_delay_count stat is more
+useful in some situations, however the older one has its own
+benefits, so I am not sure if changing this as part of this
+patch is the best thing to do.
+
+> > 3.
+> > LWLockRelease()
+> > {
+> > ..
+> > /* grant permission to run, even if a spurious share lock increases
+> > lockcount */
+> > else if (mode == LW_EXCLUSIVE && have_waiters)
+> > check_waiters = true;
+> > /* nobody has this locked anymore, potential exclusive lockers get a
+chance
+> > */
+> > else if (lockcount == 0 && have_waiters)
+> > check_waiters = true;
+> > ..
+> > }
+> >
+> > It seems comments have been reversed in above code.
+>
+> No, they look right. But I've expanded them in the version I'm going to
+> post in a couple minutes.
+
+okay.
+
+> > 5.
+> > LWLockWakeup()
+> > {
+> > ..
+> > dlist_foreach_modify(iter, (dlist_head *) &wakeup)
+> > {
+> > PGPROC *waiter = dlist_container(PGPROC, lwWaitLink, iter.cur);
+> > LOG_LWDEBUG("LWLockRelease", l, mode, "release waiter");
+> > dlist_delete(&waiter->lwWaitLink);
+> > pg_write_barrier();
+> > waiter->lwWaiting = false;
+> > PGSemaphoreUnlock(&waiter->sem);
+> > }
+> > ..
+> > }
+> >
+> > Why can't we decrement the nwaiters after waking up? I don't think
+> > there is any major problem even if callers do that themselves, but
+> > in some rare cases LWLockRelease() might spuriously assume that
+> > there are some waiters and tries to call LWLockWakeup().  Although
+> > this doesn't create any problem, keeping the value sane is good unless
+> > there is some problem in doing so.
+>
+> That won't work because then LWLockWakeup() wouldn't be called when
+> necessary - precisely because nwaiters is 0.
+
+> The reason I've done so is that it's otherwise much harder to debug
+> issues where there are backend that have been woken up already, but
+> haven't rerun yet. Without this there's simply no evidence of that
+> state. I can't see this being relevant for performance, so I'd rather
+> have it stay that way.
+
+I am not sure what useful information we can get during debugging by not
+doing this in LWLockWakeup() and w.r.t performance it can lead extra
+function call, few checks and I think in some cases even can
+acquire/release spinlock.
+
+> > 6.
+> > LWLockWakeup()
+> > {
+> > ..
+> > dlist_foreach_modify(iter, (dlist_head *) &l->waiters)
+> > {
+> > ..
+> > if (wokeup_somebody && waiter->lwWaitMode == LW_EXCLUSIVE)
+> > continue;
+> > ..
+> > if (waiter->lwWaitMode != LW_WAIT_UNTIL_FREE)
+> > {
+> > ..
+> > wokeup_somebody = true;
+> > }
+> > ..
+> > }
+> > ..
+> > }
+> >
+> > a.
+> > IIUC above logic, if the waiter queue is as follows:
+> > (S-Shared; X-Exclusive) S X S S S X S S
+> >
+> > it can skip the exclusive waiters and release shared waiter.
+> >
+> > If my understanding is right, then I think instead of continue, there
+> > should be *break* in above logic.
+>
+> No, it looks correct to me. What happened is that the first S was woken
+> up. So there's no point in waking up an exclusive locker, but further
+> non-exclusive lockers can be woken up.
+
+Okay, even then it makes the current logic of wakingup
+different which I am not sure is what this patch is intended
+for.
+
+> > b.
+> > Consider below sequence of waiters:
+> > (S-Shared; X-Exclusive) S S X S S
+> >
+> > I think as per un-patched code, it will wakeup waiters uptill
+(including)
+> > first Exclusive, but patch will wake up uptill (*excluding*) first
+> > Exclusive.
+>
+> I don't think the current code does that.
+
+LWLockRelease()
+{
+..
+/*
+ * If the front waiter wants exclusive lock, awaken him only.
+ *
+Otherwise awaken as many waiters as want shared access.
+ */
+if (proc-
+>lwWaitMode != LW_EXCLUSIVE)
+{
+while (proc->lwWaitLink !=
+NULL &&
+   proc->lwWaitLink->lwWaitMode != LW_EXCLUSIVE)
+ {
+if (proc->lwWaitMode != LW_WAIT_UNTIL_FREE)
+ releaseOK = false;
+proc = proc->lwWaitLink;
+ }
+}
+/* proc is now the last PGPROC to be
+released */
+lock->head = proc->lwWaitLink;
+proc->lwWaitLink = NULL;
+..
+}
+
+In the above code, if the first waiter to be woken up is Exclusive waiter,
+then it will woke that waiter, else shared waiters till it got
+the first exclusive waiter and then first exlusive waiter.
+
+> And it'd be a pretty pointless
+> behaviour, leading to useless increased contention. The only time it'd
+> make sense for X to be woken up is when it gets run faster than the S
+> processes.
+
+Do we get any major benefit by changing the logic of waking up waiters?
+
+> > 7.
+> > LWLockWakeup()
+> > {
+> > ..
+> > dlist_foreach_modify(iter, (dlist_head *) &l->waiters)
+> > {
+> > ..
+> > dlist_delete(&waiter->lwWaitLink);
+> > dlist_push_tail(&wakeup, &waiter->lwWaitLink);
+> > ..
+> > }
+> > ..
+> > }
+> >
+> > Use of dlist has simplified the code, but I think there might be a
+slight
+> > overhead of maintaining wakeup queue as compare to un-patched
+> > mechanism especially when there is a long waiter queue.
+>
+> I don't see that as being relevant. The difference is an instruction or
+> two - in the slow path we'll enter the kernel and sleep. This doesn't
+> matter in comparison.
+
+Okay, however I see Robert has also raised a point on this issue
+which I am not sure is concluded.
+
+> And the code is *so* much more readable.
+
+Code is more readable, but I don't understand why you
+want to do refactoring as part of this patch which ideally
+doesn't get any benefit from the same.
+
+> > 8.
+> > LWLockConditionalAcquire()
+> > {
+> > ..
+> > /*
+> >  * We ran into an exclusive lock and might have blocked another
+> >  * exclusive lock from taking a shot because it took a time to back
+> >  * off. Retry till we are either sure we didn't block somebody (because
+> >  * somebody else certainly has the lock) or till we got it.
+> >  *
+> >  * We cannot rely on the two-step lock-acquisition protocol as in
+> >  * LWLockAcquire because we're not using it.
+> >  */
+> > if (potentially_spurious)
+> > {
+> > SPIN_DELAY();
+> > goto retry;
+> > }
+> > ..
+> > }
+> >
+> > Due to above logic, I think it can keep on retrying for long time before
+> > it actually concludes whether it got lock or not incase other backend/'s
+> > takes Exclusive lock after *double_check* and release before
+> > unconditional increment of  shared lock in function LWLockAttemptLock.
+> > I understand that it might be difficult to have such a practical
+scenario,
+> > however still there is a theoratical possibility of same.
+>
+> I'm not particularly concerned. We could optimize it a bit, but I really
+> don't think it's necessary.
+
+No issues, I was slightly worried about cases where this
+API wasn't suppose to take time earlier (like for contentlock in
+BufferAlloc), but now it starts taking time. I am not able to see
+any specific issue, so let's proceed with keeping the code
+as you have in patch and will optimize later incase we face any problem.
+
+> > Is there any advantage of retrying in LWLockConditionalAcquire()?
+>
+> It's required for correctness. We only retry if we potentially blocked
+> an exclusive acquirer (by spuriously incrementing/decrementing lockcount
+> with 1). We need to be sure to either get the lock (in which case we can
+> wake up the waiter on release), or be sure that we didn't disturb
+> anyone.
+
+Okay, got the point.
+
+> > 9.
+> > LWLockAcquireOrWait()
+> > {
+> > ..
+> > /*
+> >  * NB: We're using nearly the same twice-in-a-row lock acquisition
+> >  * protocol as LWLockAcquire(). Check its comments for details.
+> >  */
+> > mustwait = LWLockAttemptLock(l, mode, false,
+&potentially_spurious_first);
+> >
+> > if (mustwait)
+> > {
+> > LWLockQueueSelf(l, LW_WAIT_UNTIL_FREE);
+> >
+> > mustwait = LWLockAttemptLock(l, mode, false,
+&potentially_spurious_second);
+> >
+> > }
+> >
+> > In this function, it doesn't seem to be required to use the return value
+> > *mustwait* of second LWLockAttemptLock() call as a return value of
+> > function, as per usage of this function if we don't get the lock at
+first
+> > attempt, then it needs to check if the corresponding WAL record is
+> > flushed.
+>
+> I don't think that's the appropriate comparison. Acquiring the lock in
+> the lock in the new implementation essentially consists out of these two
+> steps. We *DID* get the lock here. Without sleeping. So returning the
+> appropriate return code is correct.
+> In fact, returning false would break things, because the caller would
+> hold the lock without freeing it again?
+
+Okay, I understand this point, but OTOH with this new logic
+(attempt 2 times), in certain cases backends will get WALWriteLock,
+when it is not really required which I am not sure can cause any problem,
+so lets retain it as you have done in patch.
+
+> > 11.
+> > LWLockAcquireOrWait()
+> > {
+> > ..
+> > Assert(mode == LW_SHARED || mode == LW_EXCLUSIVE);
+> > }
+> >
+> > Isn't it better to use AssertArg() rather than Assert in above usage?
+>
+> I've changed that. But I have to admit, I don't really see the point of
+> AssertArg(). If it'd output the value, then it'd be beneficial, but it
+> doesn't.
+
+It seems you forgot to change in LWLockAcquireOrWait(), refer
+below code.
+[... 1 diff lines omitted ...]
+  int extraWaits = 0;
+ #ifdef LWLOCK_STATS
+  lwlock_stats *lwstats;
+-#endif
+-
+- PRINT_LWDEBUG("LWLockAcquireOrWait", lock);
+
+-#ifdef LWLOCK_STATS
+  lwstats = get_lwlock_stats_entry(lock);
+ #endif
+
++ Assert(mode == LW_SHARED || mode == LW_EXCLUSIVE);
++
+
+> > 15.
+> > /* must be greater than MAX_BACKENDS */
+> > #define SHARED_LOCK_MASK (~EXCLUSIVE_LOCK)
+> >
+> > a. how can we guarantee it to be greater than MaxBackends,
+> > as MaxBackends is int (the max value for which will be
+> > equal to SHARED_LOCK_MASK)?
+>
+> MaxBackends luckily is limited to something lower. I've added a comment
+> to that regard.
+>
+> > b. This is used only for LWLOCK_STATS, so shouldn't we
+> > define this under LWLOCK_STATS.
+>
+> It's a general value, so I don't think that's appropriate.
+
+No issues.
+
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-10-22 14:34:22
+Message-ID: <20141022143422.GF5790@alap3.anarazel.de>
+
+On 2014-10-21 19:56:05 +0530, Amit Kapila wrote:
+> On Wed, Oct 8, 2014 at 6:17 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+> wrote:
+> >
+> > On 2014-06-25 19:06:32 +0530, Amit Kapila wrote:
+> > > 2.
+> > > LWLockWakeup()
+> > > {
+> > > ..
+> > > #ifdef LWLOCK_STATS
+> > > lwstats->spin_delay_count += SpinLockAcquire(&lock->mutex);
+> > > #else
+> > > SpinLockAcquire(&lock->mutex);
+> > > #endif
+> > > ..
+> > > }
+> > >
+> > > Earlier while releasing lock, we don't count it towards LWLock stats
+> > > spin_delay_count.  I think if we see other places in lwlock.c, it only
+> gets
+> > > counted when we try to acquire it in a loop.
+> >
+> > I think the previous situation was clearly suboptimal. I've now modified
+> > things so all spinlock acquirations are counted.
+>
+> Code has mainly 4 stats (sh_acquire_count, ex_acquire_count,
+> block_count, spin_delay_count) to track, if I try to see
+> all stats together to understand the contention situation,
+> the unpatched code makes sense.
+
+I don't think it does. It completely disregards that the contention may
+actually be in LWLockRelease(). That contributes to to spinlock
+contention just as much as LWLockAcquire().
+
+> spin_delay_count gives
+> how much delay has happened to acquire spinlock which when
+> combined with other stats gives the clear situation about
+> the contention around aquisation of corresponding LWLock.
+> Now if we want to count the spin lock delay for Release call
+> as well, then the meaning of the stat is getting changed.
+> It might be that new meaning of spin_delay_count stat is more
+> useful in some situations, however the older one has its own
+> benefits, so I am not sure if changing this as part of this
+> patch is the best thing to do.
+
+In which case does the old definition make sense, where the new one
+doesn't? I don't think it exists.
+
+And changing it here seems to make sense because spinlock contention
+fundamentally changes it meaning for lwlocks anyway as in most paths we
+don't take a spinlock anymore.
+
+> > > 5.
+> > > LWLockWakeup()
+> > > {
+> > > ..
+> > > dlist_foreach_modify(iter, (dlist_head *) &wakeup)
+> > > {
+> > > PGPROC *waiter = dlist_container(PGPROC, lwWaitLink, iter.cur);
+> > > LOG_LWDEBUG("LWLockRelease", l, mode, "release waiter");
+> > > dlist_delete(&waiter->lwWaitLink);
+> > > pg_write_barrier();
+> > > waiter->lwWaiting = false;
+> > > PGSemaphoreUnlock(&waiter->sem);
+> > > }
+> > > ..
+> > > }
+> > >
+> > > Why can't we decrement the nwaiters after waking up? I don't think
+> > > there is any major problem even if callers do that themselves, but
+> > > in some rare cases LWLockRelease() might spuriously assume that
+> > > there are some waiters and tries to call LWLockWakeup().  Although
+> > > this doesn't create any problem, keeping the value sane is good unless
+> > > there is some problem in doing so.
+> >
+> > That won't work because then LWLockWakeup() wouldn't be called when
+> > necessary - precisely because nwaiters is 0.
+>
+> > The reason I've done so is that it's otherwise much harder to debug
+> > issues where there are backend that have been woken up already, but
+> > haven't rerun yet. Without this there's simply no evidence of that
+> > state. I can't see this being relevant for performance, so I'd rather
+> > have it stay that way.
+>
+> I am not sure what useful information we can get during debugging by not
+> doing this in LWLockWakeup()
+
+It's useful because you can detect backends that have been scheduled to
+acquire the lock, but haven't yet. They're otherwise "invisible".
+
+> and w.r.t performance it can lead extra
+> function call, few checks and I think in some cases even can
+> acquire/release spinlock.
+
+I fail to see how that could be the case. And again, this is code that's
+only executed around a couple syscalls. And the cacheline will be
+touched around there *anyway*.
+
+> > > 6.
+> > > LWLockWakeup()
+> > > {
+> > > ..
+> > > dlist_foreach_modify(iter, (dlist_head *) &l->waiters)
+> > > {
+> > > ..
+> > > if (wokeup_somebody && waiter->lwWaitMode == LW_EXCLUSIVE)
+> > > continue;
+> > > ..
+> > > if (waiter->lwWaitMode != LW_WAIT_UNTIL_FREE)
+> > > {
+> > > ..
+> > > wokeup_somebody = true;
+> > > }
+> > > ..
+> > > }
+> > > ..
+> > > }
+> > >
+> > > a.
+> > > IIUC above logic, if the waiter queue is as follows:
+> > > (S-Shared; X-Exclusive) S X S S S X S S
+> > >
+> > > it can skip the exclusive waiters and release shared waiter.
+> > >
+> > > If my understanding is right, then I think instead of continue, there
+> > > should be *break* in above logic.
+> >
+> > No, it looks correct to me. What happened is that the first S was woken
+> > up. So there's no point in waking up an exclusive locker, but further
+> > non-exclusive lockers can be woken up.
+>
+> Okay, even then it makes the current logic of wakingup
+> different which I am not sure is what this patch is intended
+> for.
+
+It's already done in a separate patch...
+
+> > > b.
+> > > Consider below sequence of waiters:
+> > > (S-Shared; X-Exclusive) S S X S S
+> > >
+> > > I think as per un-patched code, it will wakeup waiters uptill
+> (including)
+> > > first Exclusive, but patch will wake up uptill (*excluding*) first
+> > > Exclusive.
+> >
+> > I don't think the current code does that.
+>
+> LWLockRelease()
+> {
+> ..
+> /*
+>  * If the front waiter wants exclusive lock, awaken him only.
+>  *
+> Otherwise awaken as many waiters as want shared access.
+>  */
+> if (proc-
+> >lwWaitMode != LW_EXCLUSIVE)
+> {
+> while (proc->lwWaitLink !=
+> NULL &&
+>    proc->lwWaitLink->lwWaitMode != LW_EXCLUSIVE)
+>  {
+> if (proc->lwWaitMode != LW_WAIT_UNTIL_FREE)
+>  releaseOK = false;
+> proc = proc->lwWaitLink;
+>  }
+> }
+> /* proc is now the last PGPROC to be
+> released */
+> lock->head = proc->lwWaitLink;
+> proc->lwWaitLink = NULL;
+> ..
+> }
+>
+> In the above code, if the first waiter to be woken up is Exclusive waiter,
+> then it will woke that waiter, else shared waiters till it got
+> the first exclusive waiter and then first exlusive waiter.
+
+That's would be bug then. Per the comment you quoted "If the front
+waiter wants exclusive lock, awaken him only. Otherwise awaken as many
+waiters as want shared access.".
+
+But I don't think it's what's happening. Note that 'proc =
+proc->lwWaitLink;' is only executed if 'proc->lwWaitLink->lwWaitMode !=
+LW_EXCLUSIVE'. Which is the next waiter...
+
+> > And it'd be a pretty pointless
+> > behaviour, leading to useless increased contention. The only time it'd
+> > make sense for X to be woken up is when it gets run faster than the S
+> > processes.
+>
+> Do we get any major benefit by changing the logic of waking up waiters?
+
+Yes.
+
+> > > 7.
+> > > LWLockWakeup()
+> > > {
+> > > ..
+> > > dlist_foreach_modify(iter, (dlist_head *) &l->waiters)
+> > > {
+> > > ..
+> > > dlist_delete(&waiter->lwWaitLink);
+> > > dlist_push_tail(&wakeup, &waiter->lwWaitLink);
+> > > ..
+> > > }
+> > > ..
+> > > }
+> > >
+> > > Use of dlist has simplified the code, but I think there might be a
+> slight
+> > > overhead of maintaining wakeup queue as compare to un-patched
+> > > mechanism especially when there is a long waiter queue.
+> >
+> > I don't see that as being relevant. The difference is an instruction or
+> > two - in the slow path we'll enter the kernel and sleep. This doesn't
+> > matter in comparison.
+>
+> Okay, however I see Robert has also raised a point on this issue
+> which I am not sure is concluded.
+>
+> > And the code is *so* much more readable.
+>
+> Code is more readable, but I don't understand why you
+> want to do refactoring as part of this patch which ideally
+> doesn't get any benefit from the same.
+
+I did it first without. But there's required stuff like
+LWLockDequeueSelf(). And I had several bugs because of the list stuff.
+
+And I did separate the conversion into a separate patch?
+
+> > > 8.
+> > > LWLockConditionalAcquire()
+> > > {
+> > > ..
+> > > /*
+> > >  * We ran into an exclusive lock and might have blocked another
+> > >  * exclusive lock from taking a shot because it took a time to back
+> > >  * off. Retry till we are either sure we didn't block somebody (because
+> > >  * somebody else certainly has the lock) or till we got it.
+> > >  *
+> > >  * We cannot rely on the two-step lock-acquisition protocol as in
+> > >  * LWLockAcquire because we're not using it.
+> > >  */
+> > > if (potentially_spurious)
+> > > {
+> > > SPIN_DELAY();
+> > > goto retry;
+> > > }
+> > > ..
+> > > }
+> > >
+> > > Due to above logic, I think it can keep on retrying for long time before
+> > > it actually concludes whether it got lock or not incase other backend/'s
+> > > takes Exclusive lock after *double_check* and release before
+> > > unconditional increment of  shared lock in function LWLockAttemptLock.
+> > > I understand that it might be difficult to have such a practical
+> scenario,
+> > > however still there is a theoratical possibility of same.
+> >
+> > I'm not particularly concerned. We could optimize it a bit, but I really
+> > don't think it's necessary.
+>
+> No issues, I was slightly worried about cases where this
+> API wasn't suppose to take time earlier (like for contentlock in
+> BufferAlloc), but now it starts taking time.
+
+The API previously acquired a spinlock. That also took time...
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-10-24 10:29:30
+Message-ID: <CAA4eK1+CEjxs9Ye+J3csn8O8DRqNqgLkp0HLJHhq46QNzCEKPw@mail.gmail.com>
+
+On Wed, Oct 22, 2014 at 8:04 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+wrote:
+> On 2014-10-21 19:56:05 +0530, Amit Kapila wrote:
+> > On Wed, Oct 8, 2014 at 6:17 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+> > wrote:
+> > spin_delay_count gives
+> > how much delay has happened to acquire spinlock which when
+> > combined with other stats gives the clear situation about
+> > the contention around aquisation of corresponding LWLock.
+> > Now if we want to count the spin lock delay for Release call
+> > as well, then the meaning of the stat is getting changed.
+> > It might be that new meaning of spin_delay_count stat is more
+> > useful in some situations, however the older one has its own
+> > benefits, so I am not sure if changing this as part of this
+> > patch is the best thing to do.
+>
+> In which case does the old definition make sense, where the new one
+> doesn't? I don't think it exists.
+>
+> And changing it here seems to make sense because spinlock contention
+> fundamentally changes it meaning for lwlocks anyway as in most paths we
+> don't take a spinlock anymore.
+
+On second thought, I think probably you are right here.
+
+> > > > Why can't we decrement the nwaiters after waking up? I don't think
+> > > > there is any major problem even if callers do that themselves, but
+> > > > in some rare cases LWLockRelease() might spuriously assume that
+> > > > there are some waiters and tries to call LWLockWakeup().  Although
+> > > > this doesn't create any problem, keeping the value sane is good
+unless
+> > > > there is some problem in doing so.
+> > >
+> > > That won't work because then LWLockWakeup() wouldn't be called when
+> > > necessary - precisely because nwaiters is 0.
+> >
+> > > The reason I've done so is that it's otherwise much harder to debug
+> > > issues where there are backend that have been woken up already, but
+> > > haven't rerun yet. Without this there's simply no evidence of that
+> > > state. I can't see this being relevant for performance, so I'd rather
+> > > have it stay that way.
+> >
+> > I am not sure what useful information we can get during debugging by not
+> > doing this in LWLockWakeup()
+>
+> It's useful because you can detect backends that have been scheduled to
+> acquire the lock, but haven't yet. They're otherwise "invisible".
+>
+> > and w.r.t performance it can lead extra
+> > function call, few checks and I think in some cases even can
+> > acquire/release spinlock.
+>
+> I fail to see how that could be the case.
+
+Won't it happen incase first backend sets releaseOK to true and another
+backend which tries to wakeup waiters on lock will acquire spinlock
+and tries to release the waiters.
+
+> And again, this is code that's
+> only executed around a couple syscalls. And the cacheline will be
+> touched around there *anyway*.
+
+Sure, but I think syscalls are required in case we need to wake any
+waiter.
+
+> >
+> >
+> > In the above code, if the first waiter to be woken up is Exclusive
+waiter,
+> > then it will woke that waiter, else shared waiters till it got
+> > the first exclusive waiter and then first exlusive waiter.
+>
+> That's would be bug then.
+
+I am not sure of it, but I think it's more important to validate the
+new waking startegy as you see benefits by doing so.
+
+>Per the comment you quoted "If the front
+> waiter wants exclusive lock, awaken him only. Otherwise awaken as many
+> waiters as want shared access.".
+>
+> But I don't think it's what's happening. Note that 'proc =
+> proc->lwWaitLink;' is only executed if 'proc->lwWaitLink->lwWaitMode !=
+> LW_EXCLUSIVE'. Which is the next waiter...
+>
+>
+> > > And it'd be a pretty pointless
+> > > behaviour, leading to useless increased contention. The only time it'd
+> > > make sense for X to be woken up is when it gets run faster than the S
+> > > processes.
+> >
+> > Do we get any major benefit by changing the logic of waking up waiters?
+>
+> Yes.
+
+I think one downside I could see of new strategy is that the chance of
+Exclusive waiter to take more time before getting woked up is increased
+as now it will by pass Exclusive waiters in queue.  I don't have any
+concrete proof that it can do any harm to performance, so may be it's
+okay to have this new mechanism, however I think it might be helpful
+if you could add a comment in code to explain the benefit by skipping
+Exclusive lockers.
+
+> > Code is more readable, but I don't understand why you
+> > want to do refactoring as part of this patch which ideally
+> > doesn't get any benefit from the same.
+>
+> I did it first without. But there's required stuff like
+> LWLockDequeueSelf(). And I had several bugs because of the list stuff.
+>
+> And I did separate the conversion into a separate patch?
+
+Yeah, but the main patch for wait free LW_SHARED also uses
+it.
+
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-30 12:22:42
+Message-ID: <20141030122242.GB8151@alap3.anarazel.de>
+
+On 2014-10-21 12:40:56 +0530, Amit Kapila wrote:
+> While doing performance tests, I noticed a hang at higher client
+> counts with patch. I have tried to check call stack for few of
+> processes and it is as below:
+>
+> #0  0x0000008010933e54 in .semop () from /lib64/libc.so.6
+> #1  0x0000000010286e48 in .PGSemaphoreLock ()
+> #2  0x00000000102f68bc in .LWLockAcquire ()
+> #3  0x00000000102d1ca0 in .ReadBuffer_common ()
+> #4  0x00000000102d2ae0 in .ReadBufferExtended ()
+> #5  0x00000000100a57d8 in ._bt_getbuf ()
+> #6  0x00000000100a6210 in ._bt_getroot ()
+> #7  0x00000000100aa910 in ._bt_search ()
+> #8  0x00000000100ab494 in ._bt_first ()
+> #9  0x00000000100a8e84 in .btgettuple ()
+> ..
+>
+> #0  0x0000008010933e54 in .semop () from /lib64/libc.so.6
+> #1  0x0000000010286e48 in .PGSemaphoreLock ()
+> #2  0x00000000102f68bc in .LWLockAcquire ()
+> #3  0x00000000102d1ca0 in .ReadBuffer_common ()
+> #4  0x00000000102d2ae0 in .ReadBufferExtended ()
+> #5  0x00000000100a57d8 in ._bt_getbuf ()
+> #6  0x00000000100a6210 in ._bt_getroot ()
+> #7  0x00000000100aa910 in ._bt_search ()
+> #8  0x00000000100ab494 in ._bt_first ()
+> ...
+>
+> The test configuration is as below:
+> Test env - Power - 7 (hydra)
+> scale_factor - 3000
+> shared_buffers - 8GB
+> test mode - pgbench read only
+>
+> test execution -
+> ./pgbench -c 128 -j 128 -T 1800 -S -M prepared postgres
+>
+> I have ran it for half an hour, but it doesn't came out even after
+> ~2 hours.  It doesn't get reproduced every time, currently I am
+> able to reproduce it and the m/c is in same state, if you want any
+> info, let me know (unfortunately binaries are in release mode, so
+> might not get enough information).
+
+Hm. What commit did you apply the series ontop? I managed to reproduce a
+hang, but it was just something that heikki had already fixed...
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Amit Kapila <amit(dot)kapila16(at)gmail(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.9
+Date: 2014-10-30 13:35:06
+Message-ID: <CAA4eK1LBQFObkyg21YMCSgxqPB-x3J8RTCJxQ4HmppEUDX3aXA@mail.gmail.com>
+
+On Thu, Oct 30, 2014 at 6:58 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+wrote:
+> On 2014-10-30 18:54:57 +0530, Amit Kapila wrote:
+> > On Thu, Oct 30, 2014 at 5:52 PM, Andres Freund <andres(at)2ndquadrant(dot)com>
+> > wrote:
+> > > Hm. What commit did you apply the series ontop? I managed to
+reproduce a
+> > > hang, but it was just something that heikki had already fixed...
+> > >
+> >
+> > commit 494affbd900d1c90de17414a575af1a085c3e37a
+> > Author: Noah Misch <noah(at)leadboat(dot)com>
+> > Date:   Sun Oct 12 23:33:37 2014 -0400
+> >
+> > And, I think you are saying that heikki's commit e0d97d has fixed
+> > this issue, in that case I will check once by including that fix?
+>
+> Well, the hang I was able to reproduce was originally hanging because of
+> that. I saw lot of content locks waiting as well, but the "origin" seems
+> to have a backend waiting for a xloginsert.
+>
+> The way I could trigger it quite fast was by first running a read/write
+> pgbench and then switch to a readonly one.
+>
+
+So what exactly you mean by 'switch to'?
+Is it that both read-write and readonly pgbench were running together
+or after read-write got finished and then by running read-only pgbench,
+you are able to reproduce it?
+
+With Regards,
+Amit Kapila.
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.2
+Date: 2014-11-17 15:31:46
+Message-ID: <20141117153146.GE27042@awork2.anarazel.de>
+
+On 2014-11-17 10:21:04 -0500, Robert Haas wrote:
+> Andres, where are we with this patch?
+>
+> 1. You're going to commit it, but haven't gotten around to it yet.
+>
+> 2. You're going to modify it some more and repost, but haven't gotten
+> around to it yet.
+>
+> 3. You're willing to see it modified if somebody else does the work,
+> but are out of time to spend on it yourself.
+>
+> 4. Something else?
+
+I'm working on it. Amit had found a hang on PPC that I couldn't
+reproduce on x86. Since then I've reproduced it and I think yesterday I
+found the problem. Unfortunately it always took a couple hours to
+trigger...
+
+I've also made some, in my opinion, cleanups to the patch since
+then. Those have the nice side effect of making the size of struct
+LWLock smaller, but that wasn't actually the indended effect.
+
+I'll repost once I've verified the problem is fixed and I've updated all
+commentary.
+
+The current problem is that I seem to have found a problem that's also
+reproducible with master :(. After a couple of hours a
+pgbench -h /tmp -p 5440 scale3000 -M prepared -P 5 -c 180 -j 60 -T 20000 -S
+against a
+-c max_connections=200 -c shared_buffers=4GB
+cluster seems to hang on PPC. With all the backends waiting in buffer
+mapping locks. I'm now making sure it's really master and not my patch
+causing the problem - it's just not trivial with 180 processes involved.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services
+<!-- horizontal-rule -->
+
+From: Andres Freund <andres(at)2ndquadrant(dot)com>
+Subject: Re: Wait free LW_SHARED acquisition - v0.10
+Date: 2014-12-23 19:11:08
+Message-ID: <20141223191108.GB23613@alap3.anarazel.de>
+
+Hi,
+
+Attached is a new version of the patchset which I intend to commit soon.
+
+Stuff changed since 0.9:
+
+* Greatly simplified locking logic - the whole concept that a lock could
+  be spuriously acquired is gone. That cost a small bit of performance
+  (0.5%, I thought it'd be much bigger) on x86, but is a noticeable
+  performance *benefit* on PPC.
+
+* releaseOK (and other internal flags) are rolled into the former
+  'lockcount' variable which is now named state. By having it inside the
+  same atomic reasoning about the state gets easier as there's no skew
+  between observing the lockcount and other variables.
+
+* The number of queued waiters isn't required anymore, it's only a
+  debugging aid (#ifdef LOCK_DEBUG) at this point.
+
+Patches:
+0001: errhidecontext() patch
+0002: dlist()ify lwWaitLink
+0003: LW_SHARED scalability
+
+I've done a fair amount of benchmarking and on bigger system the new
+code seems to be a win pretty much generally.
+
+Greetings,
+
+Andres Freund
+
+--
+ Andres Freund	                   http://www.2ndQuadrant.com/
+ PostgreSQL Development, 24x7 Support, Training & Services

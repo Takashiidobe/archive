@@ -1,0 +1,1777 @@
+---
+title: PostgreSQL’s Two-Phase Design for Concurrent Partition Detach
+topic: Database systems
+author: 10 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/20200803234854.GA24158@alvherre.pgsql/
+---
+From: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Subject: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-08-03 23:48:54
+Message-ID: <20200803234854.GA24158@alvherre.pgsql>
+
+I've been working on the ability to detach a partition from a
+partitioned table, without causing blockages to concurrent activity.
+I think this operation is critical for some use cases.
+
+There was a lot of great discussion which ended up in Robert completing
+a much sought implementation of non-blocking ATTACH.  DETACH was
+discussed too because it was a goal initially, but eventually dropped
+from that patch altogether. Nonetheless, that thread provided a lot of
+useful input to this implementation.  Important ones:
+
+[1] https://postgr.es/m/CA+TgmoYg4x7AH=_QSptvuBKf+3hUdiCa4frPkt+RvXZyjX1n=w@mail.gmail.com
+[2] https://postgr.es/m/CA+TgmoaAjkTibkEr=xJg3ndbRsHHSiYi2SJgX69MVosj=LJmug@mail.gmail.com
+[3] https://postgr.es/m/CA+TgmoY13KQZF-=HNTrt9UYWYx3_oYOQpu9ioNT49jGgiDpUEA@mail.gmail.com
+
+Attached is a patch that implements
+ALTER TABLE ... DETACH PARTITION .. CONCURRENTLY.
+
+In the previous thread we were able to implement the concurrent model
+without the extra keyword.  For this one I think that won't work; my
+implementation works in two transactions so there's a restriction that
+you can't run it in a transaction block.  Also, there's a wait phase
+that makes it slower than the non-concurrent one.  Those two drawbacks
+make me think that it's better to keep both modes available, just like
+we offer both CREATE INDEX and CREATE INDEX CONCURRENTLY.
+
+Why two transactions?  The reason is that in order for this to work, we
+make a catalog change (mark it detached), and commit so that all
+concurrent transactions can see the change.  A second transaction waits
+for anybody who holds any lock on the partitioned table and grabs Access
+Exclusive on the partition (which now no one cares about, if they're
+looking at the partitioned table), where the DDL action on the partition
+can be completed.
+
+ALTER TABLE is normally unable to run in two transactions.  I hacked it
+(0001) so that the relation can be closed and reopened in the Exec phase
+(by having the rel as part of AlteredTableInfo: when ATRewriteCatalogs
+returns, it uses that pointer to close the rel).  It turns out that this
+is sufficient to make that work.  This means that ALTER TABLE DETACH
+CONCURRENTLY cannot work as part of a multi-command ALTER TABLE, but
+that's alreay enforced by the grammar anyway.
+
+DETACH CONCURRENTLY doesn't work if a default partition exists.  It's
+just too problematic a case; you would still need to have AEL on the
+default partition.
+
+I haven't yet experimented with queries running in a standby in tandem
+with a detach.
+
+--
+Álvaro Herrera
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-08-04 16:56:25
+Message-ID: <20200804165625.GA18486@alvherre.pgsql>
+
+On 2020-Aug-03, Alvaro Herrera wrote:
+
+> Why two transactions?  The reason is that in order for this to work, we
+> make a catalog change (mark it detached), and commit so that all
+> concurrent transactions can see the change.  A second transaction waits
+> for anybody who holds any lock on the partitioned table and grabs Access
+> Exclusive on the partition (which now no one cares about, if they're
+> looking at the partitioned table), where the DDL action on the partition
+> can be completed.
+
+I forgot to mention.  If for whatever reason the second transaction
+fails, (say the user aborts it or there is a crash), then the partition
+is still marked as detached, so no queries would see it; but all the
+ancillary catalog data remains.  Just like when CREATE INDEX
+CONCURRENTLY fails, you keep an invalid index that must be dropped; in
+this case, the changes to do are much more extensive, so manual action
+is out of the question.  So there's another DDL command to be invoked,
+
+ALTER TABLE parent DETACH PARTITION part FINALIZE;
+
+which will complete the detach action.
+
+If we had UNDO then perhaps it would be possible to register an action
+so that the detach is completed automatically.  But for now this seems
+sufficient.
+
+Another aspect worth mentioning is constraints.  In the patch, I create
+a CHECK constraint to stand for the partition constraint that's going to
+logically disappear.  This was mentioned as a potential problem in one
+of Robert's emails (I didn't actually verify that this is a problem).
+However, a funny thing is that if a constraint already exists, you get a
+dupe, so after a few rounds of attach/detach you can see them pile up.
+I'll have to fix this at some point.  But also, I need to think about
+whether foreign keys have similar problems, since they are also used by
+the optimizer.
+
+--
+Álvaro Herrera                https://www.2ndQuadrant.com/
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-08-04 17:53:17
+Message-ID: <CA+TgmoaK-ztgiTWYhss9cw2sN4fkhp_ZTYdkDHwY7AUTHiFrxQ@mail.gmail.com>
+
+On Mon, Aug 3, 2020 at 7:49 PM Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> wrote:
+> Why two transactions?  The reason is that in order for this to work, we
+> make a catalog change (mark it detached), and commit so that all
+> concurrent transactions can see the change.  A second transaction waits
+> for anybody who holds any lock on the partitioned table and grabs Access
+> Exclusive on the partition (which now no one cares about, if they're
+> looking at the partitioned table), where the DDL action on the partition
+> can be completed.
+
+Is there a more detailed theory of operation of this patch somewhere?
+What exactly do you mean by marking it detached? Committing the change
+makes it possible for all concurrent transactions to see the change,
+but does not guarantee that they will. If you can't guarantee that,
+then I'm not sure how you can guarantee that they will behave sanely.
+Even if you can, it's not clear what the sane behavior is: what
+happens when a tuple gets routed to an ex-partition? What happens when
+an ex-partition needs to be scanned? What prevents problems if a
+partition is detached, possibly modified, and then reattached,
+possibly with different partition bounds?
+
+I think the two-transaction approach is interesting and I can imagine
+that it possibly solves some problems, but it's not clear to me
+exactly which problems it solves or how it does so.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-08-27 15:46:09
+Message-ID: <CA+Tgmoa25DA418hLF4XuJKc7DqZTSez+PsRyQ1YijrTRDYY61A@mail.gmail.com>
+
+On Wed, Aug 26, 2020 at 7:40 PM Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> wrote:
+> To mark it detached means to set pg_inherits.inhdetached=true.  That
+> column name is a bit of a misnomer, since that column really means "is
+> in the process of being detached"; the pg_inherits row goes away
+> entirely once the detach process completes.  This mark guarantees that
+> everyone will see that row because the detaching session waits long
+> enough after committing the first transaction and before deleting the
+> pg_inherits row, until everyone else has moved on.
+
+OK. Do you just wait until the XID of the transaction that set
+inhdetached is all-visible, or how do you do it?
+
+> The other point is that the partition directory code can be asked to
+> include detached partitions, or not to.  The executor does the former,
+> and the planner does the latter.  This allows a transient period during
+> which the partition descriptor returned to planner and executor is
+> different; this makes the situation equivalent to what would have
+> happened if the partition was attached during the operation: in executor
+> we would detect that there is an additional partition that was not seen
+> by the planner, and we already know how to deal with that situation by
+> your handling of the ATTACH code.
+
+Ah ha! That is quite clever and I don't think that I would have
+thought of it. So all the plans that were created before you set
+inhdetached=true have to be guaranteed to be invaliated or gone
+altogether before you can actually delete the pg_inherits row. It
+seems like it ought to be possible to ensure that, though I am not
+surely of the details exactly. Is it sufficient to wait for all
+transactions that have locked the table to go away? I'm not sure
+exactly how this stuff interacts with the plan cache.
+
+> There is one fly in the ointment though, which is that if you cancel the
+> wait and then immediately do the ALTER TABLE DETACH FINALIZE without
+> waiting for as long as the original execution would have waited, you
+> might end up killing the partition ahead of time.  One solution to this
+> would be to cause the FINALIZE action to wait again at start.  This
+> would cause it to take even longer, but it would be safer.  (If you
+> don't want it to take longer, you can just not cancel it in the first
+> place.)  This is not a problem if the server crashes in between (which
+> is the scenario I had in mind when doing the FINALIZE thing), because of
+> course no transaction can continue to run across a crash.
+
+Yeah, it sounds like this will require some solution, but I agree that
+just waiting "longer" seems acceptable.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Hao Wu <hawu(at)vmware(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-08-31 07:00:19
+Message-ID: <MWHPR0501MB3913B107E322843EF340E8FBA4510@MWHPR0501MB3913.namprd05.prod.outlook.com>
+
+Hi hacker,
+
+I tested the patch provided by Alvaro. It seems not well in REPEATABLE READ.
+
+gpadmin=*# \d+ tpart
+                             Partitioned table "public.tpart"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ i      | integer |           |          |         | plain   |              |
+ j      | integer |           |          |         | plain   |              |
+Partition key: RANGE (i)
+Partitions: tpart_1 FOR VALUES FROM (0) TO (100),
+            tpart_2 FOR VALUES FROM (100) TO (200)
+
+begin isolation level repeatable read;
+BEGIN
+gpadmin=*# select * from tpart;
+  i  |  j
+-----+-----
+  10 |  10
+  50 |  50
+ 110 | 110
+ 120 | 120
+ 150 | 150
+(5 rows)
+-- Here, run `ALTER TABLE tpart DROP PARTITION tpart_2 CONCURRENTLY`
+-- but only complete the first transaction.
+
+-- the tuples from tpart_2 are gone.
+gpadmin=*# select * from tpart;
+ i  | j
+----+----
+ 10 | 10
+ 50 | 50
+(2 rows)
+
+gpadmin=*# \d+ tpart_2
+                                  Table "public.tpart_2"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ i      | integer |           |          |         | plain   |              |
+ j      | integer |           |          |         | plain   |              |
+Partition of: tpart FOR VALUES FROM (100) TO (200)
+Partition constraint: ((i IS NOT NULL) AND (i >= 100) AND (i < 200))
+Access method: heap
+
+-- the part tpart_2 is not showed as DETACHED
+gpadmin=*# \d+ tpart
+                             Partitioned table "public.tpart"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ i      | integer |           |          |         | plain   |              |
+ j      | integer |           |          |         | plain   |              |
+Partition key: RANGE (i)
+Partitions: tpart_1 FOR VALUES FROM (0) TO (100),
+            tpart_2 FOR VALUES FROM (100) TO (200)
+
+-- next, the insert failed. It's OK.
+gpadmin=*# insert into tpart values(130,130);
+ERROR:  no partition of relation "tpart" found for row
+DETAIL:  Partition key of the failing row contains (i) = (130).
+
+Is this an expected behavior?
+
+Regards,
+Hao Wu
+
+________________________________
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Sent: Thursday, August 27, 2020 11:46 PM
+To: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Cc: Pg Hackers <pgsql-hackers(at)lists(dot)postgresql(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+
+On Wed, Aug 26, 2020 at 7:40 PM Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> wrote:
+> To mark it detached means to set pg_inherits.inhdetached=true.  That
+> column name is a bit of a misnomer, since that column really means "is
+> in the process of being detached"; the pg_inherits row goes away
+> entirely once the detach process completes.  This mark guarantees that
+> everyone will see that row because the detaching session waits long
+> enough after committing the first transaction and before deleting the
+> pg_inherits row, until everyone else has moved on.
+
+OK. Do you just wait until the XID of the transaction that set
+inhdetached is all-visible, or how do you do it?
+
+> The other point is that the partition directory code can be asked to
+> include detached partitions, or not to.  The executor does the former,
+> and the planner does the latter.  This allows a transient period during
+> which the partition descriptor returned to planner and executor is
+> different; this makes the situation equivalent to what would have
+> happened if the partition was attached during the operation: in executor
+> we would detect that there is an additional partition that was not seen
+> by the planner, and we already know how to deal with that situation by
+> your handling of the ATTACH code.
+
+Ah ha! That is quite clever and I don't think that I would have
+thought of it. So all the plans that were created before you set
+inhdetached=true have to be guaranteed to be invaliated or gone
+altogether before you can actually delete the pg_inherits row. It
+seems like it ought to be possible to ensure that, though I am not
+surely of the details exactly. Is it sufficient to wait for all
+transactions that have locked the table to go away? I'm not sure
+exactly how this stuff interacts with the plan cache.
+
+> There is one fly in the ointment though, which is that if you cancel the
+> wait and then immediately do the ALTER TABLE DETACH FINALIZE without
+> waiting for as long as the original execution would have waited, you
+> might end up killing the partition ahead of time.  One solution to this
+> would be to cause the FINALIZE action to wait again at start.  This
+> would cause it to take even longer, but it would be safer.  (If you
+> don't want it to take longer, you can just not cancel it in the first
+> place.)  This is not a problem if the server crashes in between (which
+> is the scenario I had in mind when doing the FINALIZE thing), because of
+> course no transaction can continue to run across a crash.
+
+Yeah, it sounds like this will require some solution, but I agree that
+just waiting "longer" seems acceptable.
+
+--
+Robert Haas
+EnterpriseDB: https://urldefense.proofpoint.com/v2/url?u=http-3A__www.enterprisedb.com&d=DwIBaQ&c=lnl9vOaLMzsy2niBC8-h_K-7QJuNJEsFrzdndhuJ3Sw&r=tqYUKh-fXcYPWSaF4E-D6A&m=SEDl-6dEISo7BA0qWuv1-idQUVtO0M6qz7hcfwlrF3I&s=pZ7Dx6xrJOYkKKMlXR4wpJNZv-W10wQkMfXdEjtIXJY&e=
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-09-01 18:15:27
+Message-ID: <20200901181527.GA9851@alvherre.pgsql>
+
+On 2020-Aug-27, Robert Haas wrote:
+
+> On Wed, Aug 26, 2020 at 7:40 PM Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> wrote:
+> > To mark it detached means to set pg_inherits.inhdetached=true.  That
+> > column name is a bit of a misnomer, since that column really means "is
+> > in the process of being detached"; the pg_inherits row goes away
+> > entirely once the detach process completes.  This mark guarantees that
+> > everyone will see that row because the detaching session waits long
+> > enough after committing the first transaction and before deleting the
+> > pg_inherits row, until everyone else has moved on.
+>
+> OK. Do you just wait until the XID of the transaction that set
+> inhdetached is all-visible, or how do you do it?
+
+I'm just doing WaitForLockers( ... AccessExclusiveLock ...)  on the
+partitioned table at the start of the second transaction.  That will
+wait until all lockers that have obtained a partition descriptor with
+the old definition are gone.  Note we don't actually lock the
+partitioned table with that lock level.
+
+In the second transaction we additionally obtain AccessExclusiveLock on
+the partition itself, but that's after nobody sees it as a partition
+anymore.  That lock level is needed for some of the internal DDL
+changes, and should not cause problems.
+
+I thought about using WaitForOlderSnapshots() instead of waiting for
+lockers, but it didn't seem to solve any actual problem.
+
+Note that on closing the first transaction, the locks on both tables are
+released.  This avoids the deadlock hazards because of the lock upgrades
+that would otherwise occur.  This means that the tables could be dropped
+or changed in the meantime.  The case where either relation is dropped
+is handled by using try_relation_open() in the second transaction; if
+either table is gone, then we can just mark the operation as completed.
+This part is a bit fuzzy.  One thing that should probably be done is
+have a few operations (such as other ALTER TABLE) raise an error when
+run on a table with inhdetached=true, because that might get things out
+of step and potentially cause other problems.  I've not done that yet.
+
+> So all the plans that were created before you set
+> inhdetached=true have to be guaranteed to be invaliated or gone
+> altogether before you can actually delete the pg_inherits row. It
+> seems like it ought to be possible to ensure that, though I am not
+> surely of the details exactly. Is it sufficient to wait for all
+> transactions that have locked the table to go away? I'm not sure
+> exactly how this stuff interacts with the plan cache.
+
+Hmm, any cached plan should be released with relcache inval events, per
+PlanCacheRelCallback().  There are some comments in plancache.h about
+"unsaved" cached plans that I don't really understand :-(
+
+--
+Álvaro Herrera                https://www.2ndQuadrant.com/
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)2ndquadrant(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-09-10 20:54:24
+Message-ID: <20200910205424.GA29214@alvherre.pgsql>
+
+On 2020-Aug-31, Hao Wu wrote:
+
+> I tested the patch provided by Alvaro. It seems not well in REPEATABLE READ.
+
+> -- the tuples from tpart_2 are gone.
+> gpadmin=*# select * from tpart;
+>  i  | j
+> ----+----
+>  10 | 10
+>  50 | 50
+> (2 rows)
+
+Interesting example, thanks.  It seems this can be fixed without
+breaking anything else by changing the planner so that it includes
+detached partitions when we are in a snapshot-isolation transaction.
+Indeed, the results from the detach-partition-concurrently-1.spec
+isolation test are more satisfying with this change.
+
+The attached v2, on current master, includes that change, as well as
+fixes a couple of silly bugs in the previous one.
+
+(Because of experimenting with git workflow I did not keep the 0001
+part split in this one, but that part is unchanged from v1.)
+
+--
+Álvaro Herrera                https://www.2ndQuadrant.com/
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Robert Haas <robertmhaas(at)gmail(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-09-11 20:28:49
+Message-ID: <CA+Tgmoac4z96EpzYGjbz7NRN6FFtiVLV8qvXSk5o6F6fHgYP6A@mail.gmail.com>
+
+On Thu, Sep 10, 2020 at 4:54 PM Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> wrote:
+> Interesting example, thanks.  It seems this can be fixed without
+> breaking anything else by changing the planner so that it includes
+> detached partitions when we are in a snapshot-isolation transaction.
+> Indeed, the results from the detach-partition-concurrently-1.spec
+> isolation test are more satisfying with this change.
+
+Hmm, so I think the idea here is that since we're out-waiting plans
+with the old partition descriptor by waiting for lock release, it's OK
+for anyone who has a lock to keep using the old partition descriptor
+as long as they continuously hold the lock. Is that right? I can't
+think of a hole in that logic, but it's probably worth noting in the
+comments, in case someone is tempted to change the way that we
+out-wait plans with the old partition descriptor to some other
+mechanism.
+
+--
+Robert Haas
+EnterpriseDB: http://www.enterprisedb.com
+The Enterprise PostgreSQL Company
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-09-23 05:39:55
+Message-ID: <CA+HiwqEJLdJkyxg4RP9YS3eBzxHJ9kzdUnmqrA=9tL19qM7wXg@mail.gmail.com>
+
+Hi Alvaro,
+
+Studying the patch to understand how it works.
+
+On Tue, Aug 4, 2020 at 8:49 AM Alvaro Herrera <alvherre(at)2ndquadrant(dot)com> wrote:
+> Why two transactions?  The reason is that in order for this to work, we
+> make a catalog change (mark it detached), and commit so that all
+> concurrent transactions can see the change.  A second transaction waits
+> for anybody who holds any lock on the partitioned table and grabs Access
+> Exclusive on the partition (which now no one cares about, if they're
+> looking at the partitioned table), where the DDL action on the partition
+> can be completed.
+
++   /*
++    * Concurrent mode has to work harder; first we add a new constraint to the
++    * partition that matches the partition constraint.  The reason for this is
++    * that the planner may have made optimizations that depend on the
++    * constraint.  XXX Isn't it sufficient to invalidate the partition's
++    * relcache entry?
+...
++       /* Add constraint on partition, equivalent to the partition
+constraint */
++       n = makeNode(Constraint);
++       n->contype = CONSTR_CHECK;
++       n->conname = NULL;
++       n->location = -1;
++       n->is_no_inherit = false;
++       n->raw_expr = NULL;
++       n->cooked_expr =
+nodeToString(make_ands_explicit(RelationGetPartitionQual(partRel)));
++       n->initially_valid = true;
++       n->skip_validation = true;
++       /* It's a re-add, since it nominally already exists */
++       ATAddCheckConstraint(wqueue, tab, partRel, n,
++                            true, false, true, ShareUpdateExclusiveLock);
+
+I suspect that we don't really need this defensive constraint.  I mean
+even after committing the 1st transaction, the partition being
+detached still has relispartition set to true and
+RelationGetPartitionQual() still returns the partition constraint, so
+it seems the constraint being added above is duplicative.  Moreover,
+the constraint is not removed as part of any cleaning up after the
+DETACH process, so repeated attach/detach of the same partition
+results in the constraints piling up:
+
+create table foo (a int, b int) partition by range (a);
+create table foo1 partition of foo for values from (1) to (2);
+create table foo2 partition of foo for values from (2) to (3);
+alter table foo detach partition foo2 concurrently;
+alter table foo attach partition foo2 for values from (2) to (3);
+alter table foo detach partition foo2 concurrently;
+alter table foo attach partition foo2 for values from (2) to (3);
+\d foo2
+                Table "public.foo2"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ a      | integer |           |          |
+ b      | integer |           |          |
+Partition of: foo FOR VALUES FROM (2) TO (3)
+Check constraints:
+    "foo2_a_check" CHECK (a IS NOT NULL AND a >= 2 AND a < 3)
+    "foo2_a_check1" CHECK (a IS NOT NULL AND a >= 2 AND a < 3)
+
+Noticed a bug/typo in the patched RelationBuildPartitionDesc():
+
+-   inhoids = find_inheritance_children(RelationGetRelid(rel), NoLock);
++   inhoids = find_inheritance_children(RelationGetRelid(rel), NoLock,
++                                       include_detached);
+
+You're passing NoLock for include_detached which means you never
+actually end up including detached partitions from here.  I think it
+is due to this bug that partition-concurrent-attach test fails in my
+run.  Also, the error seen in the following hunk of
+detach-partition-concurrently-1 test is not intentional:
+
++starting permutation: s1brr s1prep s1s s2d s1s s1exec2 s1c
++step s1brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
++step s1prep: PREPARE f(int) AS INSERT INTO d_listp VALUES ($1);
++step s1s: SELECT * FROM d_listp;
++a
++
++1
++2
++step s2d: ALTER TABLE d_listp DETACH PARTITION d_listp2 CONCURRENTLY;
+<waiting ...>
++step s1s: SELECT * FROM d_listp;
++a
++
++1
++step s1exec2: EXECUTE f(2); DEALLOCATE f;
++step s2d: <... completed>
++error in steps s1exec2 s2d: ERROR:  no partition of relation
+"d_listp" found for row
++step s1c: COMMIT;
+
+As you're intending to make the executor always *include* detached
+partitions, the insert should be able route (2) to d_listp2, the
+detached partition.  It's the bug mentioned above that causes the
+executor's partition descriptor build to falsely fail to include the
+detached partition.
+
+--
+Amit Langote
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Michael Paquier <michael(at)paquier(dot)xyz>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-10-01 03:50:39
+Message-ID: <20201001035039.GD8130@paquier.xyz>
+
+On Thu, Sep 24, 2020 at 12:51:52PM +0900, Amit Langote wrote:
+> Also, I noticed that looking up a parent's partitions via
+> RelationBuildPartitionDesc or directly will inspect inhdetached to
+> include or exclude partitions, but checking if a child table is a
+> partition of a given parent table via get_partition_parent doesn't.
+> Now if you fix get_partition_parent() to also take into account
+> inhdetached, for example, to return InvalidOid if true, then the
+> callers would need to not consider the child table a valid partition.
+> So, RelationGetPartitionQual() on a detached partition should actually
+> return NIL, making my earlier claim about not needing the defensive
+> CHECK constraint invalid.  But maybe that's fine if all places agree
+> on a detached partition not being a valid partition anymore?
+
+It would be good to get that answered, and while on it please note
+that the patch needs a rebase.
+--
+Michael
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-11-03 23:56:06
+Message-ID: <20201103235606.GA17495@alvherre.pgsql>
+
+Here's an updated version of this patch.
+
+Apart from rebasing to current master, I made the following changes:
+
+* On the first transaction (the one that marks the partition as
+detached), the partition is locked with ShareLock rather than
+ShareUpdateExclusiveLock.  This means that DML is not allowed anymore.
+This seems a reasonable restriction to me; surely by the time you're
+detaching the partition you're not inserting data into it anymore.
+
+* In ExecInitPartitionDispatchInfo, the previous version always
+excluded detached partitions.  Now it does include them in isolation
+level repeatable read and higher.  Considering the point above, this
+sounds a bit contradictory: you shouldn't be inserting new tuples in
+partitions being detached.  But if you do, it makes more sense: in RR
+two queries that insert tuples in the same partition would not fail
+mid-transaction.  (In a read-committed transaction, the second query
+does fail, but to me that does not sound surprising.)
+
+* ALTER TABLE .. DETACH PARTITION FINALIZE now waits for concurrent old
+snapshots, as previously discussed. This should ensure that the user
+doesn't just cancel the wait during the second transaction by Ctrl-C and
+run FINALIZE immediately afterwards, which I claimed would bring
+inconsistency.
+
+* Avoid creating the CHECK constraint if an identical one already
+exists.
+
+(Note I do not remove the constraint on ATTACH.  That seems pointless.)
+
+Still to do: test this using the new hook added by 6f0b632f083b.
+<!-- horizontal-rule -->
+
+From: Justin Pryzby <pryzby(at)telsasoft(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2020-12-01 01:30:51
+Message-ID: <20201201013051.GA24052@telsasoft.com>
+
+On Tue, Nov 03, 2020 at 08:56:06PM -0300, Alvaro Herrera wrote:
+> Here's an updated version of this patch.
+>
+> Apart from rebasing to current master, I made the following changes:
+>
+> * On the first transaction (the one that marks the partition as
+> detached), the partition is locked with ShareLock rather than
+> ShareUpdateExclusiveLock.  This means that DML is not allowed anymore.
+> This seems a reasonable restriction to me; surely by the time you're
+> detaching the partition you're not inserting data into it anymore.
+
+I don't think it's an issue with your patch, but FYI that sounds like something
+I had to do recently: detach *all* partitions of various tabls to promote their
+partition key column from timestamp to timestamptz.  And we insert directly
+into child tables, not routed via parent.
+
+I don't your patch is still useful, but not to us.  So the documentation should
+be clear about that.
+
+> * ALTER TABLE .. DETACH PARTITION FINALIZE now waits for concurrent old
+> snapshots, as previously discussed. This should ensure that the user
+> doesn't just cancel the wait during the second transaction by Ctrl-C and
+> run FINALIZE immediately afterwards, which I claimed would bring
+> inconsistency.
+>
+> * Avoid creating the CHECK constraint if an identical one already
+> exists.
+>
+> (Note I do not remove the constraint on ATTACH.  That seems pointless.)
+>
+> Still to do: test this using the new hook added by 6f0b632f083b.
+
+tab complete?
+
+> +        * Ensure that foreign keys still hold after this detach.  This keeps lock
+> +        * on the referencing tables, which prevent concurrent transactions from
+
+keeps locks or
+which prevents
+
+> +++ b/doc/src/sgml/ref/alter_table.sgml
+> @@ -947,6 +950,24 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
+>        attached to the target table's indexes are detached.  Any triggers that
+>        were created as clones of those in the target table are removed.
+>       </para>
+> +     <para>
+> +      If <literal>CONCURRENTLY</literal> is specified, this process runs in two
+> +      transactions in order to avoid blocking other sessions that might be accessing
+> +      the partitioned table.  During the first transaction,
+> +      <literal>SHARE UPDATE EXCLUSIVE</literal> is taken in both parent table and
+
+missing "lock"
+taken *on* ?
+
+> +      partition, and the partition is marked detached; at that point, the transaction
+
+probably "its partition,"
+
+> +      If <literal>FINALIZE</literal> is specified, complete actions of a
+> +      previous <literal>DETACH CONCURRENTLY</literal> invocation that
+> +      was cancelled or crashed.
+
+say "actions are completed" or:
+
+  If FINALIZE is specified, a previous DETACH that was cancelled or interrupted
+  is completed.
+
+> +			if (!inhdetached && detached)
+> +				ereport(ERROR,
+> +						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+> +						 errmsg("cannot complete detaching partition \"%s\"",
+> +								childname),
+> +						 errdetail("There's no partial concurrent detach in progress.")));
+
+maybe say "partially-complete" or remove "partial"
+
+> +		 * the partition being detached?  Putting them on the partition being
+> +		 * detached would be wrong, since they'd become "lost" after the but
+after *that* ?
+
+> +	 * Concurrent mode has to work harder; first we add a new constraint to the
+> +	 * partition that matches the partition constraint, if there isn't a matching
+> +	 * one already.  The reason for this is that the planner may have made
+> +	 * optimizations that depend on the constraint.  XXX Isn't it sufficient to
+> +	 * invalidate the partition's relcache entry?
+
+Ha.  I suggested this years ago.
+https://www.postgresql.org/message-id/20180601221428.GU5164@telsasoft.com
+|. The docs say: if detaching/re-attach a partition, should first ADD CHECK to
+|  avoid a slow ATTACH operation.  Perhaps DETACHing a partition could
+|  implicitly CREATE a constraint which is usable when reATTACHing?
+
+> +	 * Then we close our existing transaction, and in a new one wait for
+> +	 * all process to catch up on the catalog updates we've done so far; at
+
+processes
+
+> +		 * We don't need to concern ourselves with waiting for a lock the
+> +		 * partition itself, since we will acquire AccessExclusiveLock below.
+
+lock *on* ?
+
+> +	 * If asked to, wait until existing snapshots are gone.  This is important
+> +	 * in the second transaction of DETACH PARTITION CONCURRENTLY is canceled:
+
+s/in/if/
+
+> +++ b/src/bin/psql/describe.c
+> -			printfPQExpBuffer(&tmpbuf, _("Partition of: %s %s"), parent_name,
+> -							  partdef);
+> +			printfPQExpBuffer(&tmpbuf, _("Partition of: %s %s%s"), parent_name,
+> +							  partdef,
+> +							  strcmp(detached, "t") == 0 ? " DETACHED" : "");
+
+The attname "detached" is a stretch of what's intuitive (it's more like
+"detachING" or half-detached).  But I think psql should for sure show something
+more obvious to users.  Esp. seeing as psql output isn't documented.  Let's
+figure out what to show to users and then maybe rename the column that, too.
+
+> +PG_KEYWORD("finalize", FINALIZE, UNRESERVED_KEYWORD, BARE_LABEL)
+
+Instead of finalize .. deferred ?  Or ??
+
+ATExecDetachPartition:
+Doesn't this need to lock the table before testing for default partition ?
+
+I ended up with apparently broken constraint when running multiple loops around
+a concurrent detach / attach:
+
+while psql -h /tmp postgres -c "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (1)TO(2)" -c "ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY"; do :; done&
+while psql -h /tmp postgres -c "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (1)TO(2)" -c "ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY"; do :; done&
+
+    "p1_check" CHECK (true)
+    "p1_i_check" CHECK (i IS NOT NULL AND i >= 1 AND i < 2)
+<!-- horizontal-rule -->
+
+From: Justin Pryzby <pryzby(at)telsasoft(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-01-10 22:15:41
+Message-ID: <20210110221541.GP1849@telsasoft.com>
+
+On Fri, Jan 08, 2021 at 04:14:33PM -0300, Alvaro Herrera wrote:
+> > > I ended up with apparently broken constraint when running multiple loops around
+> > > a concurrent detach / attach:
+> > >
+> > > while psql -h /tmp postgres -c "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (1)TO(2)" -c "ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY"; do :; done&
+> > > while psql -h /tmp postgres -c "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (1)TO(2)" -c "ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY"; do :; done&
+> > >
+> > >     "p1_check" CHECK (true)
+> > >     "p1_i_check" CHECK (i IS NOT NULL AND i >= 1 AND i < 2)
+> >
+> > Not good.
+>
+> Haven't had time to investigate this problem yet.
+
+I guess it's because you commited the txn and released lock in the middle of
+the command.
+
+--
+Justin
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-02-26 20:32:36
+Message-ID: <20210226203236.GA30377@alvherre.pgsql>
+
+On 2021-Jan-10, Justin Pryzby wrote:
+
+> On Fri, Jan 08, 2021 at 04:14:33PM -0300, Alvaro Herrera wrote:
+> > > > I ended up with apparently broken constraint when running multiple loops around
+> > > > a concurrent detach / attach:
+> > > >
+> > > > while psql -h /tmp postgres -c "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (1)TO(2)" -c "ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY"; do :; done&
+> > > > while psql -h /tmp postgres -c "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (1)TO(2)" -c "ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY"; do :; done&
+> > > >
+> > > >     "p1_check" CHECK (true)
+> > > >     "p1_i_check" CHECK (i IS NOT NULL AND i >= 1 AND i < 2)
+> > >
+> > > Not good.
+> >
+> > Haven't had time to investigate this problem yet.
+>
+> I guess it's because you commited the txn and released lock in the middle of
+> the command.
+
+Hmm, but if we take this approach, then we're still vulnerable to the
+problem that somebody can do DETACH CONCURRENTLY and cancel the wait (or
+crash the server), then mess up the state before doing DETACH FINALIZE:
+when they cancel the wait, the lock will be released.
+
+I think the right fix is to disallow any action on a partition which is
+pending detach other than DETACH FINALIZE.  (Didn't do that here.)
+
+Here's a rebase to current sources; there are no changes from v5.
+
+--
+Álvaro Herrera       Valdivia, Chile
+"No hay ausente sin culpa ni presente sin disculpa" (Prov. francés)
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-17 17:48:43
+Message-ID: <20210317174843.GA29968@alvherre.pgsql>
+
+On 2021-Mar-15, Alvaro Herrera wrote:
+
+> Here's a fixup patch to do it that way.  I tried running the commands
+> you showed and one of them immediately dies with the new error message;
+> I can't cause the bogus constraint to show up anymore.
+
+Actually, that was a silly fix that didn't actually work correctly, as I
+discovered immediately after sending it.  The right fix is to forbid all
+commands other than DETACH PARTITION FINALIZE in a partition that's in
+the process of being detached.
+
+In the attached v8, I did that; I also added a ton more tests that
+hopefully show how the feature should work in concurrent cases,
+including one case in which the transaction doing the detach is
+cancelled.  I also renamed "inhdetached" to "inhdetachpending", per
+previous discussion, including changing how to looks in psql.
+
+I am not aware of any other loose end in this patch; I consider this
+version final.  Barring further problem reports, I'll get this pushed
+tomorrow morning.
+
+psql completion is missing. If somebody would like to contribute that,
+I'm grateful.
+
+--
+Álvaro Herrera                            39°49'30"S 73°17'W
+"If you have nothing to say, maybe you need just the right tool to help you
+not say it."                   (New York Times, about Microsoft PowerPoint)
+<!-- horizontal-rule -->
+
+From: Justin Pryzby <pryzby(at)telsasoft(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-17 18:45:34
+Message-ID: <20210317184534.GB11765@telsasoft.com>
+
+The v8 patch has the "broken constraint" problem.
+
+Also, it "fails to avoid" adding duplicate constraints:
+
+Check constraints:
+    "c" CHECK (i IS NOT NULL AND i > 1 AND i < 2)
+    "cc" CHECK (i IS NOT NULL AND i >= 1 AND i < 2)
+    "p1_check" CHECK (true)
+    "p1_i_check" CHECK (i IS NOT NULL AND i >= 1 AND i < 2)
+
+> diff --git a/doc/src/sgml/catalogs.sgml b/doc/src/sgml/catalogs.sgml
+> index 5c9f4af1d5..0cb846f408 100644
+> --- a/doc/src/sgml/catalogs.sgml
+> +++ b/doc/src/sgml/catalogs.sgml
+> @@ -4485,6 +4485,16 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
+>         when using declarative partitioning.
+>        </para></entry>
+>       </row>
+> +
+> +     <row>
+> +      <entry role="catalog_table_entry"><para role="column_definition">
+> +       <structfield>inhdetachpending</structfield> <type>bool</type>
+> +      </para>
+> +      <para>
+> +       Set to true for a partition that is in the process of being detached;
+> +       false otherwise.
+> +      </para></entry>
+> +     </row>
+
+Remove "Set to" ?
+And say <literal>true</literal> and <literal>false</literal>
+
+Probably you'll hate the suggestion, but maybe it should be "pendingdetach".
+We already have pg_settings.pending_restart.
+
+> +      If <literal>CONCURRENTLY</literal> is specified, this process runs in two
+> +      transactions in order to avoid blocking other sessions that might be accessing
+> +      the partitioned table.  During the first transaction, a
+> +      <literal>SHARE UPDATE EXCLUSIVE</literal> lock is taken on both parent table and
+> +      partition, and its partition is marked detached; at that point, the transaction
+> +      is committed and all transactions using the partitioned table are waited for.
+> +      Once all those transactions are gone, the second stage acquires
+
+Instead of "gone", say "have completed" ?
+
+> +/*
+> + * MarkInheritDetached
+> + *
+> + * When a partition is detached from its parent concurrently, we don't
+> + * remove the pg_inherits row until a second transaction; as a preparatory
+> + * step, this function marks the entry as 'detached', so that other
+
+*pending detached
+
+> + * The strategy for concurrency is to first modify the partition catalog
+> + * rows to make it visible to everyone that the partition is detached,
+
+the inherits catalog?
+
+> +	/*
+> +	 * In concurrent mode, the partition is locked with share-update-exclusive
+> +	 * in the first transaction.  This allows concurrent transactions to be
+> +	 * doing DML to the partition.
+
+> +	/*
+> +	 * Check inheritance conditions and either delete the pg_inherits row
+> +	 * (in non-concurrent mode) or just set the inhisdetached flag.
+
+detachpending
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-19 13:57:37
+Message-ID: <20210319135737.GA28771@alvherre.pgsql>
+
+On 2021-Mar-17, Justin Pryzby wrote:
+
+> The v8 patch has the "broken constraint" problem.
+
+Yeah, I had misunderstood what the problem was.  I think a good solution
+to this is to have get_partition_parent return the true parent even when
+a detach is pending, for one particular callsite.  (This means adjusting
+all other callsites.)  Notpatch attached (applies on top of v8).
+
+> Also, it "fails to avoid" adding duplicate constraints:
+>
+> Check constraints:
+>     "c" CHECK (i IS NOT NULL AND i > 1 AND i < 2)
+>     "cc" CHECK (i IS NOT NULL AND i >= 1 AND i < 2)
+>     "p1_check" CHECK (true)
+>     "p1_i_check" CHECK (i IS NOT NULL AND i >= 1 AND i < 2)
+
+Do you mean the "cc" and "p1_i_check" one?  I mean, if you already have
+a constraint in the partition that duplicates the partition constraint,
+then during attach we still create our new constraint?  I guess a
+solution to this would be to scan all constraints and see if any equals
+the expression that the new one would have.  Sounds easy enough now that
+write it out loud.
+
+Thanks
+
+--
+Álvaro Herrera                            39°49'30"S 73°17'W
+"Java is clearly an example of money oriented programming"  (A. Stepanov)
+<!-- horizontal-rule -->
+
+From: Justin Pryzby <pryzby(at)telsasoft(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-21 18:14:20
+Message-ID: <20210321181420.GC11765@telsasoft.com>
+
+On Sun, Mar 21, 2021 at 03:01:15PM -0300, Alvaro Herrera wrote:
+> > But note that it doesn't check if an existing constraint "implies" the new
+> > constraint - maybe it should.
+>
+> Hm, I'm not sure I want to do that, because that means that if I later
+> have to attach the partition again with the same partition bounds, then
+> I might have to incur a scan to recheck the constraint.  I think we want
+> to make the new constraint be as tight as possible ...
+
+The ATTACH PARTITION checks if any existing constraint impilies the (proposed)
+partition bounds, not just if constraints are equal.  So I'm suggesting to do
+the same here.
+
+--
+Justin
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-21 19:07:12
+Message-ID: <20210321190712.GA8502@alvherre.pgsql>
+
+On 2021-Mar-21, Justin Pryzby wrote:
+
+> On Sun, Mar 21, 2021 at 03:22:00PM -0300, Alvaro Herrera wrote:
+>
+> > So if we do that on DETACH, what would happen on ATTACH?
+>
+> Do you mean what happens to the constraint that was already there ?
+> Nothing, since it's not ours to mess with.  Checking ImpliedBy() rather than
+> equal() doesn't change that.
+
+No, I meant what happens regarding checking existing values in the
+table: is the table scanned even if the partition constraint is implied
+by existing table constraints?
+
+> I proposed this a few years ago for DETACH (without concurrently), specifically
+> to avoid the partition scans.
+> https://www.postgresql.org/message-id/20180601221428.GU5164@telsasoft.com
+> |The docs say: if detaching/re-attach a partition, should first ADD CHECK to
+> |avoid a slow ATTACH operation.  Perhaps DETACHing a partition could
+> |implicitly CREATE a constraint which is usable when reATTACHing?
+
+Well, I agree with you that we should add such a constraint.
+
+--
+Álvaro Herrera       Valdivia, Chile
+"The problem with the future is that it keeps turning into the present"
+(Hobbes)
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-23 14:18:26
+Message-ID: <20210323141826.GA26281@alvherre.pgsql>
+
+So I was about ready to get these patches pushed, when I noticed that in
+REPEATABLE READ isolation mode it is possible to insert rows violating
+an FK referencing the partition that is being detached.  I'm not sure
+what is a good solution to this problem.
+
+The problem goes like this:
+
+/* setup */
+	drop table if exists d4_primary, d4_primary1, d4_fk;
+	create table d4_primary (a int primary key) partition by list (a);
+	create table d4_primary1 partition of d4_primary for values in (1);
+	insert into d4_primary values (1);
+	create table d4_fk (a int references d4_primary);
+
+/* session 1 */
+	begin isolation level repeatable read;
+	select * from d4_primary;
+
+/* session 2 */
+	alter table d4_primary detach partition d4_primary1 concurrently;
+	-- blocks
+	-- Cancel wait: Ctrl-c
+
+/* session 1 */
+	insert into d4_fk values (1);
+	commit;
+
+At this point, d4_fk contains the value (1) which is not present in
+d4_primary.
+
+This doesn't happen in READ COMMITTED mode; the INSERT at the final step
+fails with "insert or update in table f4_fk violates the foreign key",
+which is what I expected to happen here too.
+
+I had the idea that the RI code, in REPEATABLE READ mode, used a
+different snapshot for the RI queries than the transaction snapshot.
+Maybe I'm wrong about that.
+
+I'm looking into that now.
+
+--
+Álvaro Herrera       Valdivia, Chile
+"Cuando mañana llegue pelearemos segun lo que mañana exija" (Mowgli)
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-23 14:55:54
+Message-ID: <20210323145554.GA7700@alvherre.pgsql>
+
+On 2021-Mar-23, Alvaro Herrera wrote:
+
+> So I was about ready to get these patches pushed, when I noticed that in
+> REPEATABLE READ isolation mode it is possible to insert rows violating
+> an FK referencing the partition that is being detached.  I'm not sure
+> what is a good solution to this problem.
+
+...
+
+> I had the idea that the RI code, in REPEATABLE READ mode, used a
+> different snapshot for the RI queries than the transaction snapshot.
+
+I am definitely right about this.  So why doesn't it work?  The reason
+is that when SPI goes to execute the query, it obtains a new partition
+directory, and we tell it to include detached partitions precisely
+because we're in REPEATABLE READ mode.
+
+In other words, the idea that we can blanket use the snapshot-isolation
+condition to decide whether to include detached partitions or not, is
+bogus and needs at least the refinement that for any query that comes
+from the RI system, we need a partition directory that does not include
+detached partitions.
+
+--
+Álvaro Herrera                            39°49'30"S 73°17'W
+"El sabio habla porque tiene algo que decir;
+el tonto, porque tiene que decir algo" (Platon).
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-23 15:25:23
+Message-ID: <20210323152523.GA9721@alvherre.pgsql>
+
+I'm coming around to the idea that the fact that you can cancel the wait
+phase of DETACH CONCURRENTLY creates quite a disaster, and it's not easy
+to get away from it.  The idea that REPEATABLE READ mode means that you
+now see detached partitions as if they were in normal condition, is
+completely at odds with that behavior.
+
+I think a possible solution to this problem is that the "detach" flag in
+pg_inherits is not a boolean anymore, but an Xid (or maybe two Xids).
+Not sure exactly which Xid(s) yet, and I'm not sure what are the exact
+rules, but the Xid becomes a marker that indicates an horizon past which
+the partition is no longer visible.  Then, REPEATABLE READ can see the
+partition, but only if its snapshot is older than the Xid.
+
+--
+Álvaro Herrera       Valdivia, Chile
+"La persona que no quería pecar / estaba obligada a sentarse
+ en duras y empinadas sillas    / desprovistas, por cierto
+ de blandos atenuantes"                          (Patricio Vogel)
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-03-25 15:50:39
+Message-ID: <20210325155039.GA25332@alvherre.pgsql>
+
+On 2021-Mar-23, Alvaro Herrera wrote:
+
+> I think a possible solution to this problem is that the "detach" flag in
+> pg_inherits is not a boolean anymore, but an Xid (or maybe two Xids).
+> Not sure exactly which Xid(s) yet, and I'm not sure what are the exact
+> rules, but the Xid becomes a marker that indicates an horizon past which
+> the partition is no longer visible.  Then, REPEATABLE READ can see the
+> partition, but only if its snapshot is older than the Xid.
+
+So a solution to this problem seems similar (but not quite the same) as
+pg_index.indcheckxmin: the partition is included in the partition
+directory, or not, depending on the pg_inherits tuple visibility for the
+active snapshot.  This solves the problem because the RI query uses a
+fresh snapshot, for which the partition has already been detached, while
+the normal REPEATABLE READ query is using the old snapshot for which the
+'detach-pending' row is still seen as in progress.  With this, the weird
+hack in a couple of places that needed to check the isolation level is
+gone, which makes me a bit more comfortable.
+
+So attached is v9 with this problem solved.
+
+I'll add one more torture test, and if it works correctly I'll push it:
+have a cursor in the repeatable read transaction, which can read the
+referenced partition table and see the row in the detached partition,
+but the RI query must not see that row.  Bonus: the RI query is run from
+another cursor that is doing UPDATE WHERE CURRENT OF that cursor.
+
+--
+Álvaro Herrera                            39°49'30"S 73°17'W
+"Estoy de acuerdo contigo en que la verdad absoluta no existe...
+El problema es que la mentira sí existe y tu estás mintiendo" (G. Lama)
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-13 16:10:30
+Message-ID: <20210413161030.GA10776@alvherre.pgsql>
+
+On 2021-Apr-13, Amit Langote wrote:
+
+> Actually it occurred to me this morning that CLOBBER_CACHE_ALWAYS is
+> what exposed this problem on this animal (not sure if other such
+> animals did too though).  With CLOBBER_CACHE_ALWAYS, a PartitionDesc
+> will be built afresh on most uses.  In this particular case, the RI
+> query executed by the insert has to build a new one (for d4_primary),
+> correctly excluding the detach-pending partition (d4_primary1) per the
+> snapshot with which it is run.  In normal builds, it would reuse the
+> one built by an earlier query in the transaction, which does include
+> the detach-pending partition, thus allowing the insert trying to
+> insert a row referencing that partition to succeed.  There is a
+> provision in RelationGetPartitionDesc() to rebuild if any
+> detach-pending partitions in the existing copy of PartitionDesc are
+> not to be seen by the current query, but a bug mentioned in my earlier
+> reply prevents that from kicking in.
+
+Right -- that explanation makes perfect sense: the problem stems from
+the fact that the cached copy of the partition descriptor is not valid
+depending on the visibility of detached partitions for the operation
+that requests the descriptor.  I think your patch is a critical part to
+a complete solution, but one thing is missing: we don't actually know
+that the detached partitions we see now are the same detached partitions
+we saw a moment ago.  After all, a partitioned table can have several
+partitions in the process of being detached; so if you just go with the
+boolean "does it have any detached or not" bit, you could end up with a
+descriptor that doesn't include/ignore *all* detached partitions, just
+the older one(s).
+
+I think you could fix this aspect easily by decreeing that you can only
+have only one partition-being-detached at one point.  So if you try to
+DETACH CONCURRENTLY and there's another one in that state, raise an
+error.  Maybe for simplicity we should do that anyway.
+
+But I think there's another hidden assumption in your patch, which is
+that the descriptor is rebuilt every now and then *anyway* because the
+flag for detached flips between parser and executor, and because we send
+invalidation messages for each detach.  I don't think we would ever
+change things that would break this flipping (it sounds like planner and
+executor necessarily have to be doing things differently all the time),
+but it seems fragile as heck.  I would feel much safer if we just
+avoided caching the wrong thing ... or perhaps keep a separate cache
+entry (one descriptor including detached, another one not), to avoid
+pointless rebuilds.
+
+--
+Álvaro Herrera       Valdivia, Chile
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-20 22:41:07
+Message-ID: <20210420224107.GA11029@alvherre.pgsql>
+
+OK so after mulling this over for a long time, here's a patch for this.
+It solves the problem by making the partition descriptor no longer be
+cached if a detached partition is omitted.  Any transaction that needs a
+partition descriptor that excludes detached partitions, will have to
+recreate the partdesc from scratch.  To support this, I changed the
+output boolean semantics: instead of "does this partdesc include an
+detached partitions" as in your patch, it now is "are there any detached
+partitions".  But whenever no detached partitions exist, or when all
+partitions including detached are requested, then the cached descriptor
+is returned (because that necessarily has to be correct).  The main
+difference this has to your patch is that we always keep the descriptor
+in the cache and don't rebuild anything, unless a detached partition is
+present.
+
+I flipped the find_inheritance_children() input boolean, from
+"include_detached" to "omit_detached".  This is more natural, given the
+internal behavior.  You could argue to propagate that naming change to
+the partdesc.h API and PartitionDirectory, but I don't think there's a
+need for that.
+
+I ran all the detach-partition-concurrently tests under
+debug_invalidate_system_caches_always=1 and everything passes.
+
+I experimented with keeping a separate cached partition descriptor that
+omits the detached partition, but that brings back some trouble; I
+couldn't find a way to invalidate such a cached entry in a reasonable
+way.  I have the patch for that, if somebody wants to play with it.
+
+--
+Álvaro Herrera       Valdivia, Chile
+"That sort of implies that there are Emacs keystrokes which aren't obscure.
+I've been using it daily for 2 years now and have yet to discover any key
+sequence which makes any sense."                        (Paul Thomas)
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-21 20:38:55
+Message-ID: <20210421203855.GA19814@alvherre.pgsql>
+
+While the approach in the previous email does pass the tests, I think
+(but couldn't find a test case to prove) it does so coincidentally, not
+because it is correct.  If I make the test for "detached exist" use the
+cached omits-partitions-partdesc, it does fail, because we had
+previously cached one that was not yet omitting the partition.  So what
+I said earlier in the thread stands: the set of partitions that are
+considered detached changes depending on what the active snapshot is,
+and therefore we *must not* cache any such descriptor.
+
+So I backtracked to my previous proposal, which saves in relcache only
+the partdesc that includes all partitions.  If any partdesc is built
+that omits partitions being detached, that one must be rebuilt afresh
+each time.  And to avoid potentially saving a lot of single-use
+partdescs in CacheMemoryContext, in the attached second patch (which I
+attach separately only to make it more obvious to review) I store such
+partdescs in PortalContext.
+
+Barring objections, I will get this pushed early tomorrow.
+
+--
+Álvaro Herrera       Valdivia, Chile
+"Just treat us the way you want to be treated + some extra allowance
+ for ignorance."                                    (Michael Brusser)
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-21 22:12:48
+Message-ID: <20210421221248.GA31877@alvherre.pgsql>
+
+On 2021-Apr-10, Justin Pryzby wrote:
+
+> If it *implies* the partition constraint, then it's at least as tight (and
+> maybe tighter), yes ?
+>
+> I think you're concerned with the case that someone has a partition with
+> "tight" bounds like (a>=200 and a<300) and a check constraint that's "less
+> tight" like (a>=100 AND a<400).  In that case, the loose check constraint
+> doesn't imply the tighter partition constraint, so your patch would add a
+> non-redundant constraint.
+
+... yeah, you're right, we can do as you suggest and it seems an
+improvement.  I verified, as is obvious in hindsight, that the existing
+constraint makes a future ATTACH of the partition with the same bounds
+as before not scan the partition.
+
+I pushed the patch with a small change:
+PartConstraintImpliedByRelConstraint wants the constraint in
+implicit-AND form (that is, a list) which is what we already have, so we
+can postpone make_ands_explicit() until later.
+
+Pushed, thanks,
+
+--
+Álvaro Herrera       Valdivia, Chile
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-23 17:12:19
+Message-ID: <20210423171219.GA26578@alvherre.pgsql>
+
+On 2021-Apr-23, Amit Langote wrote:
+
+> Back in the 1st session:
+>
+> end;
+> insert into fk select generate_series(1, 10000);
+> INSERT 0 10000
+> Time: 47400.792 ms (00:47.401)
+
+I guess I was wrong about that ... the example I tried didn't have 1000s
+of partitions, and I used debug print-outs to show when a new partdesc
+was being rebuilt, and only six were occurring.  I'm not sure why my
+case behaves so differently from yours, but clearly from the timing this
+is not good.
+
+> I am afraid we may have to fix this in the code after all, because
+> there does not seem a good way to explain this away in the
+> documentation.
+
+Yeah, looking at this case, I agree that it needs a fix of some kind.
+
+> If I read correctly, you did try an approach of caching the
+> PartitionDesc that we currently don't, no?
+
+I think the patch I posted was too simple.  I think a real fix requires
+us to keep track of exactly in what way the partdesc is outdated, so
+that we can compare to the current situation in deciding to use that
+partdesc or build a new one.  For example, we could keep track of a list
+of OIDs of detached partitions (and it simplifies things a lot if allow
+only a single partition in this situation, because it's either zero OIDs
+or one OID); or we can save the Xmin of the pg_inherits tuple for the
+detached partition (and we can compare that Xmin to our current active
+snapshot and decide whether to use that partdesc or not).
+
+I'll experiment with this a little more and propose a patch later today.
+
+I don't think it's too much of a problem to state that you need to
+finalize one detach before you can do the next one.  After all, with
+regular detach, you'd have the tables exclusively locked so you can't do
+them in parallel anyway.  (It also increases the chances that people
+will finalize detach operations that went unnoticed.)
+
+--
+Álvaro Herrera                            39°49'30"S 73°17'W
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-27 07:34:30
+Message-ID: <CA+HiwqFVVs8wcdPV0fVQXd7+-uhXzTTJLTF4nC_L_avL0+NcZA@mail.gmail.com>
+
+Thanks for the updated patch.  I've been reading it, but I noticed a
+bug in 8aba9322511f, which I thought you'd want to know to make a note
+of when committing this one.
+
+So we decided in 8aba9322511f that it is okay to make the memory
+context in which a transient partdesc is allocated a child of
+PortalContext so that it disappears when the portal does.  But
+PortalContext is apparently NULL when the planner runs, at least in
+the "simple" query protocol, so any transient partdescs built by the
+planner would effectively leak.  Not good.
+
+With this patch, partdesc_nodetached is no longer transient, so the
+problem doesn't exist.
+
+I will write more about the updated patch in a bit...
+
+--
+Amit Langote
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Amit Langote <amitlangote09(at)gmail(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-27 14:06:09
+Message-ID: <CA+HiwqGTjrgbA7EbgUvzbc2VuS5ijmWHMw+pQE4U1riMpT9Yww@mail.gmail.com>
+
+On Tue, Apr 27, 2021 at 4:34 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+> Thanks for the updated patch.  I've been reading it, but I noticed a
+> bug in 8aba9322511f, which I thought you'd want to know to make a note
+> of when committing this one.
+>
+> So we decided in 8aba9322511f that it is okay to make the memory
+> context in which a transient partdesc is allocated a child of
+> PortalContext so that it disappears when the portal does.  But
+> PortalContext is apparently NULL when the planner runs, at least in
+> the "simple" query protocol, so any transient partdescs built by the
+> planner would effectively leak.  Not good.
+>
+> With this patch, partdesc_nodetached is no longer transient, so the
+> problem doesn't exist.
+>
+> I will write more about the updated patch in a bit...
+
+The first thing that struck me about partdesc_nodetached is that it's
+not handled in RelationClearRelation(), where we (re)set a regular
+partdesc to NULL so that the next RelationGetPartitionDesc() has to
+build it from scratch.  I think partdesc_nodetached and the xmin
+should likewise be reset.  Also in load_relcache_init_file(), although
+nothing serious there.
+
+That said, I think I may have found a couple of practical problems
+with partdesc_nodetached, or more precisely with having it
+side-by-side with regular partdesc.  Maybe they can be fixed, so the
+problems are not as such deal breakers for the patch's main idea.  The
+problems can be seen when different queries in a serializable
+transaction have to use both the regular partdesc and
+partdesc_detached in a given relcache.  For example, try the following
+after first creating a situation where the table p has a
+detach-pending partition p2 (for values in (2) and a live partition p1
+(for values in (1)).
+
+begin isolation level serializable;
+insert into p values (1);
+select * from p where a = 1;
+insert into p values (1);
+
+The 1st insert succeeds but the 2nd fails with:
+
+ERROR:  no partition of relation "p" found for row
+DETAIL:  Partition key of the failing row contains (a) = (1).
+
+I haven't analyzed this error very closely but there is another
+situation which causes a crash due to what appears to be a conflict
+with rd_pdcxt's design:
+
+-- run in a new session
+begin isolation level serializable;
+select * from p where a = 1;
+insert into p values (1);
+select * from p where a = 1;
+
+The 2nd select crashes:
+
+server closed the connection unexpectedly
+        This probably means the server terminated abnormally
+        before or while processing the request.
+The connection to the server was lost. Attempting reset: Failed.
+
+The crash occurs because the planner gets handed a stale copy of
+partdesc_nodetached for the 2nd select.  It gets stale, because the
+context it's allocated in gets made a child of rd_pdcxt, which is in
+turn assigned the context of the regular partdesc when it is built for
+the insert query.  Any child contexts of rd_pdcxt are deleted as soon
+as the Relation's refcount goes to zero, taking it with
+partdesc_nodetached.  Note it is this code in
+RelationBuildPartitionDesc():
+
+    /*
+     * But first, a kluge: if there's an old rd_pdcxt, it contains an old
+     * partition descriptor that may still be referenced somewhere.
+     * Preserve it, while not leaking it, by reattaching it as a child
+     * context of the new rd_pdcxt.  Eventually it will get dropped by
+     * either RelationClose or RelationClearRelation.
+     */
+    if (rel->rd_pdcxt != NULL)
+        MemoryContextSetParent(rel->rd_pdcxt, new_pdcxt);
+    rel->rd_pdcxt = new_pdcxt;
+
+I think we may need a separate context for partdesc_nodetached, likely
+with the same kludges as rd_pdcxt.  Maybe the first problem will go
+away with that as well.
+
+Few other minor things I noticed:
+
++    * Store it into relcache.  For snapshots built excluding detached
++    * partitions, which we save separately, we also record the
++    * pg_inherits.xmin of the detached partition that was omitted; this
++    * informs a future potential user of such a cached snapshot.
+
+The "snapshot" in the 1st and the last sentence should be "partdesc"?
+
++ * We keep two partdescs in relcache: rd_partdesc_nodetached excludes
++ * partitions marked concurrently being detached, while rd_partdesc includes
++ * them.
+
+IMHO, describing rd_partdesc first in the sentence would be better.
+Like: rd_partdesc includes all partitions including any that are being
+concurrently detached, while rd_partdesc_nodetached excludes them.
+
+--
+Amit Langote
+EDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Alvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-27 15:47:33
+Message-ID: <20210427154733.GA28178@alvherre.pgsql>
+
+On 2021-Apr-27, Amit Langote wrote:
+
+> On Tue, Apr 27, 2021 at 4:34 PM Amit Langote <amitlangote09(at)gmail(dot)com> wrote:
+
+> I think we may need a separate context for partdesc_nodetached, likely
+> with the same kludges as rd_pdcxt.  Maybe the first problem will go
+> away with that as well.
+
+Ooh, seems I completely misunderstood what RelationClose was doing.  I
+thought it was deleting the whole rd_pdcxt, *including* the "current"
+partdesc.  But that's not at all what it does: it only deletes the
+*children* memcontexts, so the partdesc that is currently valid remains
+valid.  I agree that your proposed fix appears to be promising, in that
+a separate "context tree" rd_pddcxt (?) can be used for this.  I'll try
+it out now.
+
+> Few other minor things I noticed:
+>
+> +    * Store it into relcache.  For snapshots built excluding detached
+> +    * partitions, which we save separately, we also record the
+> +    * pg_inherits.xmin of the detached partition that was omitted; this
+> +    * informs a future potential user of such a cached snapshot.
+>
+> The "snapshot" in the 1st and the last sentence should be "partdesc"?
+
+Doh, yeah.
+
+> + * We keep two partdescs in relcache: rd_partdesc_nodetached excludes
+> + * partitions marked concurrently being detached, while rd_partdesc includes
+> + * them.
+>
+> IMHO, describing rd_partdesc first in the sentence would be better.
+> Like: rd_partdesc includes all partitions including any that are being
+> concurrently detached, while rd_partdesc_nodetached excludes them.
+
+Makes sense.
+
+--
+Álvaro Herrera       Valdivia, Chile
+<!-- horizontal-rule -->
+
+From: Álvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-28 16:11:12
+Message-ID: <f12cee75-02cc-43a7-bbd0-6487b8634934@www.fastmail.com>
+
+Thanks for re-reviewing! This one I hope is the last version.
+
+On Wed, Apr 28, 2021, at 10:21 AM, Amit Langote wrote:
+> I noticed that rd_partdesc_nodetached_xmin can sometimes end up with
+> value 0. While you seem to be already aware of that, because otherwise
+> you wouldn't have added TransactionIdIsValid(...) in condition in
+> RelationGetPartitionDesc(), the comments nearby don't mention why such
+> a thing might happen.  Also, I guess it can't be helped that the
+> partdesc_nodetached will have to be leaked when the xmin is 0, but
+> that shouldn't be as problematic as the case we discussed earlier.
+
+The only case I am aware where that can happen is if the pg_inherits tuple is frozen. (That's exactly what the affected test case was testing, note the "VACUUM FREEZE pg_inherits" there).  So that test case blew up immediately; but I think the real-world chances that people are going to be doing that are pretty low, so I'm not really concerned about the leak.
+
+> Would it be a bit more readable to just duplicate this stanza in the
+> blocks that assign to rd_partdesc_nodetached and rd_partdesc,
+> respectively?  That's not much code to duplicate and it'd be easier to
+> see which context is for which partdesc.
+
+Sure .. that's how I first wrote this code.  We don't use that style much, so I'm OK with backing out of it.
+
+> +   TransactionId rd_partdesc_nodetached_xmin;  /* xmin for the above */
+>
+> Could you please expand this description a bit?
+
+Done.
+<!-- horizontal-rule -->
+
+From: Álvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-04-28 19:49:47
+Message-ID: <20210428194947.GA6772@alvherre.pgsql>
+
+Pushed that now, with a one-line addition to the docs that only one
+partition can be marked detached.
+
+--
+Álvaro Herrera                            39°49'30"S 73°17'W
+"That sort of implies that there are Emacs keystrokes which aren't obscure.
+I've been using it daily for 2 years now and have yet to discover any key
+sequence which makes any sense."                        (Paul Thomas)
+<!-- horizontal-rule -->
+
+From: Pavel Luzanov <p(dot)luzanov(at)postgrespro(dot)ru>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-05-05 10:58:59
+Message-ID: <0688e7c3-8bc8-a3e4-9d8e-3bcbbf3e1f4d@postgrespro.ru>
+
+Hello,
+
+I found this in the documentation, section '5.11.3. Partitioning Using
+Inheritance'[1]:
+"Some operations require a stronger lock when using declarative
+partitioning than when using table inheritance. For example, removing a
+partition from a partitioned table requires taking an ACCESS EXCLUSIVE
+lock on the parent table, whereas a SHARE UPDATE EXCLUSIVE lock is
+enough in the case of regular inheritance."
+
+This point is no longer valid with some restrictions. If the table has a
+default partition, then removing a partition still requires taking an
+ACCESS EXCLUSIVE lock.
+
+May be make sense to add some details about DETACH CONCURRENTLY to the
+section '5.11.2.2. Partition Maintenance' and completely remove this point?
+
+1.
+https://www.postgresql.org/docs/devel/ddl-partitioning.html#DDL-PARTITIONING-USING-INHERITANCE
+
+Pavel Luzanov
+Postgres Professional: https://postgrespro.com
+The Russian Postgres Company
+<!-- horizontal-rule -->
+
+From: Álvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-05-06 17:13:47
+Message-ID: <20210506171347.GA27028@alvherre.pgsql>
+
+On 2021-Apr-30, Amit Langote wrote:
+
+> The case I was looking at is when a partition detach appears as
+> in-progress to a serializable transaction.
+
+Yeah, I was exceedingly sloppy on my reasoning about this, and you're
+right that that's what actually happens rather than what I said.
+
+> If the caller wants to omit detached partitions, such a partition ends
+> up in rd_partdesc_nodetached, with the corresponding xmin being set to
+> 0 due to the way find_inheritance_children_extended() sets
+> *detached_xmin.  The next query in the transaction that wants to omit
+> detached partitions, seeing rd_partdesc_nodetached_xmin being invalid,
+> rebuilds the partdesc, again including that partition because the
+> snapshot wouldn't have changed, and so on until the transaction ends.
+> Now, this can perhaps be "fixed" by making
+> find_inheritance_children_extended() set the xmin outside the
+> snapshot-checking block, but maybe there's no need to address this on
+> priority.
+
+Hmm.  See below.
+
+> Rather, a point that bothers me a bit is that we're including a
+> detached partition in the partdesc labeled "nodetached" in this
+> particular case.  Maybe we should avoid that by considering in this
+> scenario that no detached partitions exist for this transactions and
+> so initialize rd_partdesc, instead of rd_partdesc_nodetached.  That
+> will let us avoid the situations where the xmin is left in invalid
+> state.  Maybe like the attached (it also fixes a couple of
+> typos/thinkos in the previous commit).
+
+Makes sense -- applied, thanks.
+
+> Note that we still end up in the same situation as before where each
+> query in the serializable transaction that sees the detach as
+> in-progress to have to rebuild the partition descriptor omitting the
+> detached partitions, even when it's clear that the detach-in-progress
+> partition will be included every time.
+
+Yeah, you're right that there is a performance hole in the case where a
+partition pending detach exists and you're using repeatable read
+transactions.  I didn't see it as terribly critical since it's supposed
+to be very transient, but I may be wrong.
+
+--
+Álvaro Herrera       Valdivia, Chile
+"Hay quien adquiere la mala costumbre de ser infeliz" (M. A. Evans)
+<!-- horizontal-rule -->
+
+From: Álvaro Herrera <alvherre(at)alvh(dot)no-ip(dot)org>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-05-06 17:32:08
+Message-ID: <20210506173208.GA29458@alvherre.pgsql>
+
+On 2021-May-05, Pavel Luzanov wrote:
+
+> Hello,
+>
+> I found this in the documentation, section '5.11.3. Partitioning Using
+> Inheritance'[1]:
+> "Some operations require a stronger lock when using declarative partitioning
+> than when using table inheritance. For example, removing a partition from a
+> partitioned table requires taking an ACCESS EXCLUSIVE lock on the parent
+> table, whereas a SHARE UPDATE EXCLUSIVE lock is enough in the case of
+> regular inheritance."
+>
+> This point is no longer valid with some restrictions. If the table has a
+> default partition, then removing a partition still requires taking an ACCESS
+> EXCLUSIVE lock.
+
+Hmm, are there any other operations for which the partitioning command
+takes a strong lock than the legacy inheritance corresponding command?
+If there aren't any, then it's okay to delete this paragraph as in the
+proposed patch.  But if there are any, then I think we should change the
+example to mention that other operation.  I'm not sure what's a good way
+to verify that, though.
+
+Also, it remains true that without CONCURRENTLY the DETACH operation
+takes AEL.  I'm not sure it's worth pointing this out in this paragraph.
+
+> May be make sense to add some details about DETACH CONCURRENTLY to the
+> section '5.11.2.2. Partition Maintenance' and completely remove this point?
+
+Maybe you're right, though.
+
+--
+Álvaro Herrera                            39°49'30"S 73°17'W
+"Las mujeres son como hondas:  mientras más resistencia tienen,
+ más lejos puedes llegar con ellas"  (Jonas Nightingale, Leap of Faith)
+<!-- horizontal-rule -->
+
+From: Noah Misch <noah(at)leadboat(dot)com>
+Subject: Re: ALTER TABLE .. DETACH PARTITION CONCURRENTLY
+Date: 2021-05-24 09:07:12
+Message-ID: <20210524090712.GA3771394@rfd.leadboat.com>
+
+On Wed, Apr 21, 2021 at 04:38:55PM -0400, Alvaro Herrera wrote:
+
+[fix to let CLOBBER_CACHE_ALWAYS pass]
+
+> Barring objections, I will get this pushed early tomorrow.
+
+prairiedog and wrasse failed a $SUBJECT test after this (commit 8aba932).
+Also, some non-CLOBBER_CACHE_ALWAYS animals failed a test before the fix.
+These IsolationCheck failures match detach-partition-concurrently[^\n]*FAILED:
+
+  sysname   │      snapshot       │ branch │                                             bfurl
+────────────┼─────────────────────┼────────┼────────────────────────────────────────────────────────────────────────────────────────────────
+ hyrax      │ 2021-03-27 07:29:34 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=hyrax&dt=2021-03-27%2007%3A29%3A34
+ topminnow  │ 2021-03-28 20:37:38 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=topminnow&dt=2021-03-28%2020%3A37%3A38
+ trilobite  │ 2021-03-29 18:14:24 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=trilobite&dt=2021-03-29%2018%3A14%3A24
+ hyrax      │ 2021-04-01 07:21:10 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=hyrax&dt=2021-04-01%2007%3A21%3A10
+ dragonet   │ 2021-04-01 19:48:03 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=dragonet&dt=2021-04-01%2019%3A48%3A03
+ avocet     │ 2021-04-05 15:45:56 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=avocet&dt=2021-04-05%2015%3A45%3A56
+ hyrax      │ 2021-04-06 07:15:16 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=hyrax&dt=2021-04-06%2007%3A15%3A16
+ hyrax      │ 2021-04-11 07:25:50 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=hyrax&dt=2021-04-11%2007%3A25%3A50
+ hyrax      │ 2021-04-20 18:25:37 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=hyrax&dt=2021-04-20%2018%3A25%3A37
+ wrasse     │ 2021-04-21 10:38:32 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=wrasse&dt=2021-04-21%2010%3A38%3A32
+ prairiedog │ 2021-04-25 22:05:48 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=prairiedog&dt=2021-04-25%2022%3A05%3A48
+ wrasse     │ 2021-05-11 03:43:40 │ HEAD   │ http://buildfarm.postgresql.org/cgi-bin/show_log.pl?nm=wrasse&dt=2021-05-11%2003%3A43%3A40
+(12 rows)

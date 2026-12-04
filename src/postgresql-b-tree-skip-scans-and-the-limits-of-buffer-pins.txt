@@ -1,0 +1,1576 @@
+---
+title: PostgreSQL B-tree Skip Scans and the Limits of Buffer Pins
+topic: Database systems
+author: 8 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/1e59d800b38141c5af2ad3a64cf9758e@opammb0562.comp.optiver.com/
+---
+From: Floris Van Nee <florisvannee(at)Optiver(dot)com>
+Subject: RE: Index Skip Scan
+Date: 2020-01-15 13:33:41
+Message-ID: <1e59d800b38141c5af2ad3a64cf9758e@opammb0562.comp.optiver.com>
+
+Hi all,
+
+I reviewed the latest version of the patch. Overall some good improvements I think. Please find my feedback below.
+
+- I think I mentioned this before - it's not that big of a deal, but it just looks weird and inconsistent to me:
+create table t2 as (select a, b, c, 10 d from generate_series(1,5) a, generate_series(1,100) b, generate_series(1,10000) c); create index on t2 (a,b,c desc);
+
+postgres=# explain select distinct on (a,b) a,b,c from t2 where a=2 and b>=5 and b<=5 order by a,b,c desc;
+                                   QUERY PLAN
+---------------------------------------------------------------------------------
+ Index Only Scan using t2_a_b_c_idx on t2  (cost=0.43..216.25 rows=500 width=12)
+   Skip scan: true
+   Index Cond: ((a = 2) AND (b >= 5) AND (b <= 5))
+(3 rows)
+
+postgres=# explain select distinct on (a,b) a,b,c from t2 where a=2 and b=5 order by a,b,c desc;
+                                       QUERY PLAN
+-----------------------------------------------------------------------------------------
+ Unique  (cost=0.43..8361.56 rows=500 width=12)
+   ->  Index Only Scan using t2_a_b_c_idx on t2  (cost=0.43..8361.56 rows=9807 width=12)
+         Index Cond: ((a = 2) AND (b = 5))
+(3 rows)
+
+When doing a distinct on (params) and having equality conditions for all params, it falls back to the regular index scan even though there's no reason not to use the skip scan here. It's much faster to write b between 5 and 5 now rather than writing b=5. I understand this was a limitation of the unique-keys patch at the moment which could be addressed in the future. I think for the sake of consistency it would make sense if this eventually gets addressed.
+
+- nodeIndexScan.c, line 126
+This sets xs_want_itup to true in all cases (even for non skip-scans). I don't think this is acceptable given the side-effects this has (page will never be unpinned in between returned tuples in _bt_drop_lock_and_maybe_pin)
+
+- nbsearch.c, _bt_skip, line 1440
+_bt_update_skip_scankeys(scan, indexRel); This function is called twice now - once in the else {} and immediately after that outside of the else. The second call can be removed I think.
+
+- nbtsearch.c _bt_skip line 1597
+				LockBuffer(so->currPos.buf, BUFFER_LOCK_UNLOCK);
+				scan->xs_itup = (IndexTuple) PageGetItem(page, itemid);
+
+This is an UNLOCK followed by a read of the unlocked page. That looks incorrect?
+
+- nbtsearch.c _bt_skip line 1440
+if (BTScanPosIsValid(so->currPos) &&
+		_bt_scankey_within_page(scan, so->skipScanKey, so->currPos.buf, dir))
+
+Is it allowed to look at the high key / low key of the page without have a read lock on it?
+
+- nbtsearch.c line 1634
+if (_bt_readpage(scan, indexdir, offnum))  ...
+else
+ error()
+
+Is it really guaranteed that a match can be found on the page itself? Isn't it possible that an extra index condition, not part of the scan key, makes none of the keys on the page match?
+
+- nbtsearch.c in general
+Most of the code seems to rely quite heavily on the fact that xs_want_itup forces _bt_drop_lock_and_maybe_pin to never release the buffer pin. Have you considered that compacting of a page may still happen even if you hold the pin? [1] I've been trying to come up with cases in which this may break the patch, but I haven't able to produce such a scenario - so it may be fine. But it would be good to consider again. One thing I was thinking of was a scenario where page splits and/or compacting would happen in between returning tuples. Could this break the _bt_scankey_within_page check such that it thinks the scan key is within the current page, while it actually isn't? Mainly for backward and/or cursor scans. Forward scans shouldn't be a problem I think. Apologies for being a bit vague as I don't have a clear example ready when it would go wrong. It may well be fine, but it was one of the things on my mind.
+
+[1] https://postgrespro.com/list/id/1566683972147(dot)11682(at)Optiver(dot)com
+
+-Floris
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Index Skip Scan
+Date: 2020-01-20 21:19:30
+Message-ID: <CAH2-Wzk6hvXvZ+1q4JBRunZkxmJwdXxnNsWuKJBp+F+mJuZYZw@mail.gmail.com>
+
+On Mon, Jan 20, 2020 at 11:01 AM Jesper Pedersen
+<jesper(dot)pedersen(at)redhat(dot)com> wrote:
+> > - nbtsearch.c _bt_skip line 1440
+> > if (BTScanPosIsValid(so->currPos) &&
+> >               _bt_scankey_within_page(scan, so->skipScanKey, so->currPos.buf, dir))
+> >
+> > Is it allowed to look at the high key / low key of the page without have a read lock on it?
+> >
+>
+> In case of a split the page will still contain a high key and a low key,
+> so this should be ok.
+
+This is definitely not okay.
+
+> > - nbtsearch.c in general
+> > Most of the code seems to rely quite heavily on the fact that xs_want_itup forces _bt_drop_lock_and_maybe_pin to never release the buffer pin. Have you considered that compacting of a page may still happen even if you hold the pin? [1] I've been trying to come up with cases in which this may break the patch, but I haven't able to produce such a scenario - so it may be fine.
+
+Try making _bt_findinsertloc() call _bt_vacuum_one_page() whenever the
+page is P_HAS_GARBAGE(), regardless of whether or not the page is
+about to split. That will still be correct, while having a much better
+chance of breaking the patch during stress-testing.
+
+Relying on a buffer pin to prevent the B-Tree structure itself from
+changing in any important way seems likely to be broken already. Even
+if it isn't, it sounds fragile.
+
+A leaf page doesn't really have anything called a low key. It usually
+has a current first "data item"/non-pivot tuple, which is an
+inherently unstable thing. Also, it has a very loose relationship with
+the high key of the left sibling page, which the the closest thing to
+a low key that exists (often they'll have almost the same key values,
+but that is not guaranteed at all). While I haven't studied the patch,
+the logic within _bt_scankey_within_page() seems fishy to me for that
+reason.
+
+> There is a BT_READ lock in place when finding the correct leaf page, or
+> searching within the leaf page itself. _bt_vacuum_one_page deletes only
+> LP_DEAD tuples, but those are already ignored in _bt_readpage. Peter, do
+> you have some feedback for this ?
+
+It sounds like the design of the patch relies on doing something other
+than stopping a scan "between" pages, in the sense that is outlined in
+the commit message of commit 09cb5c0e. If so, then that's a serious
+flaw in its design.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Floris Van Nee <florisvannee(at)Optiver(dot)com>
+Subject: RE: Index Skip Scan
+Date: 2020-01-22 07:50:30
+Message-ID: <a713fef85da14e1fbca51d19c872d023@opammb0562.comp.optiver.com>
+
+>
+> Could you please elaborate why does it sound like that? If I understand
+> correctly, to stop a scan only "between" pages one need to use only
+> _bt_readpage/_bt_steppage? Other than that there is no magic with scan
+> position in the patch, so I'm not sure if I'm missing something here.
+
+Anyone please correct me if I'm wrong, but I think one case where the current patch relies on some data from the page it has locked before it in checking this hi/lo key. I think it's possible for the following sequence to happen. Suppose we have a very simple one leaf-page btree containing four elements: leaf page 1 = [2,4,6,8]
+We do a backwards index skip scan on this and have just returned our first tuple (8). The buffer is left pinned but unlocked. Now, someone else comes in and inserts a tuple (value 5) into this page, but suppose the page happens to be full. So a page split occurs. As far as I know, a page split could happen at any random element in the page. One of the situations we could be left with is:
+Leaf page 1 = [2,4]
+Leaf page 2 = [5,6,8]
+However, our scan is still pointing to leaf page 1. For non-skip scans this is not a problem, as we already read all matching elements in our local buffer and we'll return those. But the skip scan currently:
+a) checks the lo-key of the page to see if the next prefix can be found on the leaf page 1
+b) finds out that this is actually true
+c) does a search on the page and returns value=4 (while it should have returned value=6)
+
+Peter, is my understanding about the btree internals correct so far?
+
+Now that I look at the patch again, I fear there currently may also be such a dependency in the "Advance forward but read backward"-case. It saves the offset number of a tuple in a variable, then does a _bt_search (releasing the lock and pin on the page). At this point, anything can happen to the tuples on this page - the page may be compacted by vacuum such that the offset number you have in your variable does not match the actual offset number of the tuple on the page anymore. Then, at the check for (nextOffset == startOffset) later, there's a possibility the offsets are different even though they relate to the same tuple.
+
+-Floris
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Index Skip Scan
+Date: 2020-01-22 18:55:21
+Message-ID: <CAH2-WzmMEOtW_yXE6SJhbUWwLgBGr699NrkpGpMp8toW_ZgGrg@mail.gmail.com>
+
+On Tue, Jan 21, 2020 at 11:50 PM Floris Van Nee
+<florisvannee(at)optiver(dot)com> wrote:
+> Anyone please correct me if I'm wrong, but I think one case where the current patch relies on some data from the page it has locked before it in checking this hi/lo key. I think it's possible for the following sequence to happen. Suppose we have a very simple one leaf-page btree containing four elements: leaf page 1 = [2,4,6,8]
+> We do a backwards index skip scan on this and have just returned our first tuple (8). The buffer is left pinned but unlocked. Now, someone else comes in and inserts a tuple (value 5) into this page, but suppose the page happens to be full. So a page split occurs. As far as I know, a page split could happen at any random element in the page. One of the situations we could be left with is:
+> Leaf page 1 = [2,4]
+> Leaf page 2 = [5,6,8]
+> However, our scan is still pointing to leaf page 1. For non-skip scans this is not a problem, as we already read all matching elements in our local buffer and we'll return those. But the skip scan currently:
+> a) checks the lo-key of the page to see if the next prefix can be found on the leaf page 1
+> b) finds out that this is actually true
+> c) does a search on the page and returns value=4 (while it should have returned value=6)
+>
+> Peter, is my understanding about the btree internals correct so far?
+
+This is a good summary. This is the kind of scenario I had in mind
+when I expressed a general concern about "stopping between pages".
+Processing a whole page at a time is a crucial part of how
+_bt_readpage() currently deals with concurrent page splits.
+
+Holding a buffer pin on a leaf page is only effective as an interlock
+against VACUUM completely removing a tuple, which could matter with
+non-MVCC scans.
+
+> Now that I look at the patch again, I fear there currently may also be such a dependency in the "Advance forward but read backward"-case. It saves the offset number of a tuple in a variable, then does a _bt_search (releasing the lock and pin on the page). At this point, anything can happen to the tuples on this page - the page may be compacted by vacuum such that the offset number you have in your variable does not match the actual offset number of the tuple on the page anymore. Then, at the check for (nextOffset == startOffset) later, there's a possibility the offsets are different even though they relate to the same tuple.
+
+If skip scan is restricted to heapkeyspace indexes (i.e. those created
+on Postgres 12+), then it might be reasonable to save an index tuple,
+and relocate it within the same page using a fresh binary search that
+uses a scankey derived from the same index tuple -- without unsetting
+scantid/the heap TID scankey attribute. I suppose that you'll need to
+"find your place again" after releasing the buffer lock on a leaf page
+for a time. Also, I think that this will only be safe with MVCC scans,
+because otherwise the page could be concurrently deleted by VACUUM.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Index Skip Scan
+Date: 2020-01-22 23:13:21
+Message-ID: <CAH2-Wz=PUY9MJs-9cL9vEvYThBRatmkY=wmP-A0oESt_TZxLZg@mail.gmail.com>
+
+On Wed, Jan 22, 2020 at 1:35 PM Dmitry Dolgov <9erthalion6(at)gmail(dot)com> wrote:
+> Oh, that's what you mean. Yes, I was somehow tricked by the name of this
+> function and didn't notice that it checks only one boundary, so in case
+> of backward scan it returns wrong result. I think in the situation
+> you've describe it would actually not find any item on the current page
+> and restart from the root, but nevertheless we need to check for both
+> keys in _bt_scankey_within_page.
+
+I suggest reading the nbtree README file's description of backwards
+scans. Read the paragraph that begins with 'We support the notion of
+an ordered "scan" of an index...'. I also suggest that you read a bit
+of the stuff in the large section on page deletion. Certainly read the
+paragraph that begins with 'Moving left in a backward scan is
+complicated because...'.
+
+It's important to grok why it's okay that we don't "couple" or "crab"
+buffer locks as we descend the tree with Lehman & Yao's design -- we
+can get away with having *no* interlock against page splits (e.g.,
+pin, buffer lock) when we are "between" levels of the tree. This is
+safe, since the page that we land on must still be "substantively the
+same page", no matter how much time passes. That is, it must at least
+cover the leftmost portion of the keyspace covered by the original
+version of the page that we saw that we needed to descend to within
+the parent page. The worst that can happen is that we have to recover
+from a concurrent page split by moving right one or more times.
+(Actually, page deletion can change the contents of a page entirely,
+but that's not really an exception to the general rule -- page
+deletion is careful about recycling pages that an in flight index scan
+might land on.)
+
+Lehman & Yao don't have backwards scans (or left links, or page
+deletion). Unlike nbtree. This is why the usual Lehman & Yao
+guarantees don't quite work with backward scans. We must therefore
+compensate as described by the README file (basically, we check and
+re-check for races, possibly returning to the original page when we
+think that we might have overlooked something and need to make sure).
+It's an exception to the general rule, you could say.
+
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Peter Geoghegan <pg(at)bowt(dot)ie>
+Subject: Re: Index Skip Scan
+Date: 2020-01-23 00:30:10
+Message-ID: <CAH2-Wz=4UfUU6hTFmb8HqotvCszdFzNCFMkx4=38JUJyLs-mqg@mail.gmail.com>
+
+On Wed, Jan 22, 2020 at 10:55 AM Peter Geoghegan <pg(at)bowt(dot)ie> wrote:
+> On Tue, Jan 21, 2020 at 11:50 PM Floris Van Nee
+> <florisvannee(at)optiver(dot)com> wrote:
+> > As far as I know, a page split could happen at any random element in the page. One of the situations we could be left with is:
+> > Leaf page 1 = [2,4]
+> > Leaf page 2 = [5,6,8]
+> > However, our scan is still pointing to leaf page 1. For non-skip scans this is not a problem, as we already read all matching elements in our local buffer and we'll return those. But the skip scan currently:
+> > a) checks the lo-key of the page to see if the next prefix can be found on the leaf page 1
+> > b) finds out that this is actually true
+> > c) does a search on the page and returns value=4 (while it should have returned value=6)
+> >
+> > Peter, is my understanding about the btree internals correct so far?
+>
+> This is a good summary. This is the kind of scenario I had in mind
+> when I expressed a general concern about "stopping between pages".
+> Processing a whole page at a time is a crucial part of how
+> _bt_readpage() currently deals with concurrent page splits.
+
+I want to be clear about what it means that the page doesn't have a
+"low key". Let us once again start with a very simple one leaf-page
+btree containing four elements: leaf page 1 = [2,4,6,8] -- just like
+in Floris' original page split scenario.
+
+Let us also say that page 1 has a left sibling page -- page 0. Page 0
+happens to have a high key with the integer value 0. So you could
+*kind of* claim that the "low key" of page 1 is the integer value 0
+(page 1 values must be > 0) -- *not* the integer value 2 (the
+so-called "low key" here is neither > 2, nor >= 2). More formally, an
+invariant exists that says that all values on page 1 must be
+*strictly* greater than the integer value 0. However, this formal
+invariant thing is hard or impossible to rely on when we actually
+reach page 1 and want to know about its lower bound -- since there is
+no "low key" pivot tuple on page 1 (we can only speak of a "low key"
+as an abstract concept, or something that works transitively from the
+parent -- there is only a physical high key pivot tuple on page 1
+itself).
+
+Suppose further that Page 0 is now empty, apart from its "all values
+on page are <= 0" high key (page 0 must have had a few negative
+integer values in its tuples at some point, but not anymore). VACUUM
+will delete the page, *changing the effective low key* of Page 0 in
+the process. The lower bound from the shared parent page will move
+lower/left as a consequence of the deletion of page 0. nbtree page
+deletion makes the "keyspace move right, not left". So the "conceptual
+low key" of page 1 just went down from 0 to -5 (say), without there
+being any practical way of a skip scan reading page 1 noticing the
+change (the left sibling of page 0, page -1, has a high key of <= -5,
+say).
+
+Not only is it possible for somebody to insert the value 1 in page 1
+-- now they can insert the value -3 or -4!
+
+More concretely, the pivot tuple in the parent that originally pointed
+to page 0 is still there -- all that page deletion changed about this
+tuple is its downlink, which now points to page 1 instead or page 0.
+Confusingly, page deletion removes the pivot tuple of the right
+sibling page from the parent -- *not* the pivot tuple of the empty
+page that gets deleted (in this case page 0) itself.
+
+Note: this example ignores things like negative infinity values in
+truncated pivot tuples, and the heap TID tiebreaker column -- in
+reality this would look a bit different because of those factors.
+
+See also: amcheck's bt_right_page_check_scankey() function, which has
+a huge comment that reasons about a race involving page deletion. In
+general, page deletion is by far the biggest source of complexity when
+reasoning about the key space.
+--
+Peter Geoghegan
+<!-- horizontal-rule -->
+
+From: Floris Van Nee <florisvannee(at)Optiver(dot)com>
+Subject: RE: Index Skip Scan
+Date: 2020-01-27 14:00:39
+Message-ID: <e198edfa18804c13b6b383b62fbfd94a@opammb0561.comp.optiver.com>
+
+Hi Dmitry,
+
+Thanks for the new patch! I tested it and managed to find a case that causes some issues. Here's how to reproduce:
+
+drop table if exists t;
+create table t as select a,b,b%2 as c,10 as d from generate_series(1,5) a, generate_series(1,1000) b;
+create index on t (a,b,c,d);
+
+-- correct
+postgres=# begin; declare c scroll cursor for select distinct on (a) a,b,c,d from t order by a desc, b desc; fetch forward all from c; fetch backward all from c; commit;
+BEGIN
+DECLARE CURSOR
+ a |  b   | c | d
+---+------+---+----
+ 5 | 1000 | 0 | 10
+ 4 | 1000 | 0 | 10
+ 3 | 1000 | 0 | 10
+ 2 | 1000 | 0 | 10
+ 1 | 1000 | 0 | 10
+(5 rows)
+
+ a |  b   | c | d
+---+------+---+----
+ 1 | 1000 | 0 | 10
+ 2 | 1000 | 0 | 10
+ 3 | 1000 | 0 | 10
+ 4 | 1000 | 0 | 10
+ 5 | 1000 | 0 | 10
+(5 rows)
+
+-- now delete some rows
+postgres=# delete from t where a=3;
+DELETE 1000
+
+-- and rerun: error is thrown
+postgres=# begin; declare c scroll cursor for select distinct on (a) a,b,c,d from t order by a desc, b desc; fetch forward all from c; fetch backward all from c; commit;
+BEGIN
+DECLARE CURSOR
+ a |  b   | c | d
+---+------+---+----
+ 5 | 1000 | 0 | 10
+ 4 | 1000 | 0 | 10
+ 2 | 1000 | 0 | 10
+ 1 | 1000 | 0 | 10
+(4 rows)
+
+ERROR:  lock buffer_content is not held
+ROLLBACK
+
+A slightly different situation arises when executing the cursor with an ORDER BY a, b instead of the ORDER BY a DESC, b DESC:
+-- recreate table again and execute the delete as above
+
+postgres=# begin; declare c scroll cursor for select distinct on (a) a,b,c,d from t order by a, b; fetch forward all from c; fetch backward all from c; commit;
+BEGIN
+DECLARE CURSOR
+ a | b | c | d
+---+---+---+----
+ 1 | 1 | 1 | 10
+ 2 | 1 | 1 | 10
+ 4 | 1 | 1 | 10
+ 5 | 1 | 1 | 10
+(4 rows)
+
+ a |  b  | c | d
+---+-----+---+----
+ 5 |   1 | 1 | 10
+ 4 |   1 | 1 | 10
+ 2 | 827 | 1 | 10
+ 1 |   1 | 1 | 10
+(4 rows)
+
+COMMIT
+
+And lastly, you'll also get incorrect results if you do the delete slightly differently:
+-- leave one row where a=3 and b=1000
+postgres=# delete from t where a=3 and b<=999;
+-- the cursor query above won't show any of the a=3 rows even though they should
+
+-Floris
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-02-04 20:02:05
+Message-ID: <20200204200205.ip5c2mzy3i2okqey@localhost>
+
+> On Mon, Jan 27, 2020 at 02:00:39PM +0000, Floris Van Nee wrote:
+>
+> Thanks for the new patch! I tested it and managed to find a case that causes
+> some issues. Here's how to reproduce:
+
+So, after a bit of investigation I found out the issue (it was actually there
+even in the previous version). In this only case of moving forward and reading
+backward, exactly scenarious you've described above, current implementation was
+not ignoring deleted tuples.
+
+My first idea to fix this was to use _bt_readpage when necessary and put
+couple of _bt_killitems when we leave a page while jumping before, so that
+deleted tuples will be ignored. To demonstrate it visually, let's say we
+want to go backward on a cursor over an ORDER BY a DESC, b DESC query,
+i.e. return:
+
+    (1,100), (2, 100), (3, 100) etc.
+
+To achieve that we jump from (1,1) to (1,100), from (2,1) to (2,100) and so on.
+If some values are deleted, we need to read backward. E.g. if (3,100) is
+deleted, we need to return (3,99).
+
+   +---------------+---------------+---------------+---------------+
+   |               |               |               |               |
+   | 1,1 ... 1,100 | 2,1 ... 2,100 | 3,1 ... 3,100 | 4,1 ... 4,100 |
+   |               |               |               |               |
+   +---------------+---------------+---------------+---------------+
+
+   |             ^ |             ^ |             ^ |             ^
+   |             | |             | |             | |             |
+   +-------------+ +-------------+ +-------------+ +-------------+
+
+If it happened that a whole value series is deleted, we return to the
+previous value and need to detect such situation. E.g. if all the values
+from (3,1) to (3,100) were deleted, we will return to (2,100).
+
+   +---------------+---------------+               +---------------+
+   |               |               |               |               |
+   | 1,1 ... 1,100 | 2,1 ... 2,100 |<--------------+ 4,1 ... 4,100 |
+   |               |               |               |               |
+   +---------------+---------------+               +---------------+
+                                                                 ^
+   |             ^ |             ^ |             ^               |
+   |             | |             | |             |               |
+   +-------------+ +-------------+ +-------------+               |
+                                   +-----------------------------+
+
+This all is implemented inside _bt_skip. Unfortunately as I see it now the idea
+of relying on ability to skip dead index tuples without checking a heap tuple
+is not reliable, since an index tuple will be added into killedItems and can be
+marked as dead only when not a single transaction can see it anymore.
+
+Potentially there are two possible solutions:
+
+* Adjust the code in nodeIndexOnlyscan to perform a proper visibility check and
+  understand if we returned back. Obviously it will make the patch more invasive.
+
+* Reduce scope of the patch, and simply do not apply jumping in this case. This
+  means less functionality but hopefully still brings some value.
+
+At this point me and Jesper inclined to go with the second option. But maybe
+I'm missing something, are there any other suggestions?
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-02-05 16:37:30
+Message-ID: <20200205163730.eqvoxh6eb3do52r5@localhost>
+
+> On Tue, Feb 04, 2020 at 08:34:09PM +0000, Floris Van Nee wrote:
+>
+> > this point me and Jesper inclined to go with the second option. But maybe
+> > I'm missing something, are there any other suggestions?
+>
+> Unfortunately I figured this would need a more invasive fix. I tend to agree that it'd be better to not skip in situations like this. I think it'd make most sense to make any plan for these 'prepare/fetch' queries would not use skip, but rather a materialize node, right?
+
+Yes, sort of, without a skip scan it would be just an index only scan
+with unique on top. Actually it's not immediately clean how to achieve
+this, since at the moment, when planner is deciding to consider index
+skip scan, there is no information about neither direction nor whether
+we're dealing with a cursor. Maybe we can somehow signal to the decision
+logic that the root was a DeclareCursorStmt by e.g. introducing a new
+field to the query structure (or abusing an existing one, since
+DeclareCursorStmt is being processed by standard_ProcessUtility, just
+for a test I've tried to use utilityStmt of a nested statement hoping
+that it's unused and it didn't break tests yet).
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-02-08 14:22:17
+Message-ID: <20200208142217.fhsiymg3szfnniih@development>
+
+Hi,
+
+I've done some testing and benchmarking of the v31 patch, looking for
+regressions, costing issues etc. Essentially, I've ran a bunch of SELECT
+DISTINCT queries on data sets of various size, number of distinct values
+etc. The results are fairly large, so I've uploaded them to github
+
+     https://github.com/tvondra/skip-scan-test
+
+There are four benchmark groups, depending on how the data are generated
+and availability of extended stats and if the columns are independent:
+
+1) skipscan - just indexes, columns are independent
+
+2) skipscan-with-stats - indexes and extended stats, independent columns
+
+3) skipscan-correlated - just indexes, correlated columns
+
+4) skipscan-correlated-with-stats - indexes and extended stats,
+correlated columns
+
+The github repository contains *.ods spreadsheet comparing duration with
+the regular query plan (no skip scan) and skip scan. In general, there
+are pretty massive speedups, often by about two orders of magnitude.
+
+There are a couple of regressions, where the plan with skipscan enables
+is ~10x slower. But this seems to happen only in high-cardinality cases
+where we misestimate the number of groups. Consider a table with two
+independent columns
+
+   CREATE TABLE t (a text, b text);
+   INSERT INTO t SELECT
+     md5((10000*random())::int::text),
+     md5((10000*random())::int::text)
+   FROM generate_series(1,1000000) s(i);
+
+   CREATE INDEX ON t(a,b);
+
+   ANALYZE;
+
+which then behaves like this:
+
+   test=# select * from (select distinct a,b from t) foo offset 10000000;
+   Time: 3138.222 ms (00:03.138)
+   test=# set enable_indexskipscan = off;
+   Time: 0.312 ms
+   test=# select * from (select distinct a,b from t) foo offset 10000000;
+   Time: 199.749 ms
+
+So in this case the skip scan is ~15x slower than the usual plan (index
+only scan + unique). The reason why this happens is pretty simple - to
+estimate the number of groups we multiply the ndistinct estimates for
+the two columns (which both have n_distinct = 10000), but then we cap
+the estimate to 10% of the table. But when the columns are independent
+with high cardinalities that under-estimates the actual value, making
+the cost for skip scan much lower than it should be.
+
+I don't think this is an issue the skipscan patch needs to fix, though.
+Firstly, the regressed cases are a tiny minority. Secondly, we already
+have a way to improve the root cause - creating extended stats with
+ndistinct coefficients generally makes the problem go away.
+
+One interesting observation however is that this regression only
+happened with text columns but not with int or bigint. My assumption is
+that this is due to text comparisons being much more expensive. Not sure
+if there is something we could do to deal with this - reduce the number
+of comparisons or something?
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-02-08 14:56:35
+Message-ID: <20200208145635.5cgmvgz2gsyvqpgj@development>
+
+OK,
+
+A couple more comments based on quick review of the patch, particularly
+the part related to planning:
+
+1) create_skipscan_unique_path has one assert commented out. Either it's
+something we want to enforce, or we should remove it.
+
+   /*Assert(distinctPrefixKeys <= list_length(pathnode->path.pathkeys));*/
+
+2) I wonder if the current costing model is overly optimistic. We simply
+copy the startup cost from the IndexPath, which seems fine. But for
+total cost we do this:
+
+   pathnode->path.total_cost = basepath->startup_cost * numGroups;
+
+which seems a bit too simplistic. The startup cost is pretty much just
+the cost to find the first item in the index, but surely we need to do
+more to find the next group - we need to do comparisons to skip some of
+the items, etc. If we think that's unnecessary, we need to explain it in
+a comment or somthing.
+
+3) I don't think we should make planning dependent on hasDeclareCursor.
+
+4) I'm not quite sure how sensible it's to create a new IndexPath in
+create_skipscan_unique_path. On the one hand it works, but I don't think
+any other path is constructed like this so I wonder if we're missing
+something. Perhaps it'd be better to just add a new path node on top of
+the IndexPath, and then handle this in create_plan. We already do
+something similar for Bitmap Index Scans, where we create a different
+executor node from IndexPath depending on the parent node.
+
+regards
+
+--
+Tomas Vondra                  http://www.2ndQuadrant.com
+PostgreSQL Development, 24x7 Support, Remote DBA, Training & Services
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-02-08 15:24:40
+Message-ID: <20200208152440.l2sllrla7utvgexr@localhost>
+
+> On Sat, Feb 08, 2020 at 03:22:17PM +0100, Tomas Vondra wrote:
+>
+> I've done some testing and benchmarking of the v31 patch, looking for
+> regressions, costing issues etc. Essentially, I've ran a bunch of SELECT
+> DISTINCT queries on data sets of various size, number of distinct values
+> etc. The results are fairly large, so I've uploaded them to github
+>
+>     https://github.com/tvondra/skip-scan-test
+
+Thanks a lot for testing!
+
+> There are a couple of regressions, where the plan with skipscan enables
+> is ~10x slower. But this seems to happen only in high-cardinality cases
+> where we misestimate the number of groups. Consider a table with two
+> independent columns
+>
+>   CREATE TABLE t (a text, b text);
+>   INSERT INTO t SELECT
+>     md5((10000*random())::int::text),
+>     md5((10000*random())::int::text)
+>   FROM generate_series(1,1000000) s(i);
+>
+>   CREATE INDEX ON t(a,b);
+>
+>   ANALYZE;
+>
+> which then behaves like this:
+>
+>   test=# select * from (select distinct a,b from t) foo offset 10000000;
+>   Time: 3138.222 ms (00:03.138)
+>   test=# set enable_indexskipscan = off;
+>   Time: 0.312 ms
+>   test=# select * from (select distinct a,b from t) foo offset 10000000;
+>   Time: 199.749 ms
+>
+> So in this case the skip scan is ~15x slower than the usual plan (index
+> only scan + unique). The reason why this happens is pretty simple - to
+> estimate the number of groups we multiply the ndistinct estimates for
+> the two columns (which both have n_distinct = 10000), but then we cap
+> the estimate to 10% of the table. But when the columns are independent
+> with high cardinalities that under-estimates the actual value, making
+> the cost for skip scan much lower than it should be.
+
+The current implementation checks if we can find the next value on the
+same page to do a shortcut instead of tree traversal and improve such
+kind of situations, but I can easily imagine that it's still not enough
+in some extreme situations.
+
+> I don't think this is an issue the skipscan patch needs to fix, though.
+> Firstly, the regressed cases are a tiny minority. Secondly, we already
+> have a way to improve the root cause - creating extended stats with
+> ndistinct coefficients generally makes the problem go away.
+
+Yes, I agree.
+
+> One interesting observation however is that this regression only
+> happened with text columns but not with int or bigint. My assumption is
+> that this is due to text comparisons being much more expensive. Not sure
+> if there is something we could do to deal with this - reduce the number
+> of comparisons or something?
+
+Hm, interesting. I need to check that we do not do any unnecessary
+comparisons.
+
+> On Sat, Feb 08, 2020 at 02:11:59PM +0100, Tomas Vondra wrote:
+> > Yes, I've mentioned that already in one of the previous emails :) The
+> > simplest way I see to achieve what we want is to do something like in
+> > attached modified version with a new hasDeclaredCursor field. It's not a
+> > final version though, but posted just for discussion, so feel free to
+> > suggest any improvements or alternatives.
+>
+> IMO the proper fix for this case (moving forward, reading backwards) is
+> simply making it work by properly checking deleted tuples etc. Not sure
+> why that would be so much complex (haven't tried implementing it)?
+
+It's probably not that complex by itself, but requires changing
+responsibilities isolation. At the moment current implementation leaves
+jumping over a tree fully to _bt_skip, and heap visibility checks only
+to IndexOnlyNext. To check deleted tuples properly we need to either
+verify a corresponding heap tuple visibility inside _bt_skip (as I've
+mentioned in one of the previous emails, checking if an index tuple is
+dead is not enough), or teach the code in IndexOnlyNext to understand
+that _bt_skip can lead to returning the same tuple while moving forward
+& reading backward. Do you think it's still makes sense to go this way?
+<!-- horizontal-rule -->
+
+From: Kyotaro Horiguchi <horikyota(dot)ntt(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-02-14 08:23:13
+Message-ID: <20200214.172313.259958375378013155.horikyota.ntt@gmail.com>
+
+Thank you very much for the benchmarking!
+
+A bit different topic from  the latest branch..
+
+At Sat, 8 Feb 2020 14:11:59 +0100, Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com> wrote in
+> >Yes, I've mentioned that already in one of the previous emails :) The
+> >simplest way I see to achieve what we want is to do something like in
+> >attached modified version with a new hasDeclaredCursor field. It's not
+> >a
+> >final version though, but posted just for discussion, so feel free to
+> >suggest any improvements or alternatives.
+>
+> IMO the proper fix for this case (moving forward, reading backwards)
+> is
+> simply making it work by properly checking deleted tuples etc. Not
+> sure
+> why that would be so much complex (haven't tried implementing it)?
+
+I don't think it's not so complex. But I suspect that it might be a
+bit harder starting from the current shpae.
+
+The first attached (renamed to .txt not to confuse the cfbots) is a
+small patch that makes sure if _bt_readpage is called with the proper
+condition as written in its comment, that is, caller must have pinned
+and read-locked so->currPos.buf. This patch reveals many instances of
+breakage of the contract.
+
+The second is a crude fix the breakages, but the result seems far from
+neat.. I think we need rethinking taking modification of support
+functions into consideration.
+
+> I think making this depend on things like declared cursor etc. is
+> going
+> to be tricky, may easily be more complex than checking deleted tuples,
+> and the behavior may be quite surprising.
+
+Sure.
+
+regards.
+
+--
+Kyotaro Horiguchi
+NTT Open Source Software Center
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-03-03 22:32:00
+Message-ID: <CAApHDvo2abVQOiZ6wf9ExhobvvhLGWZQha0uWRAMby1NOD1ccw@mail.gmail.com>
+
+On Tue, 18 Feb 2020 at 05:24, Dmitry Dolgov <9erthalion6(at)gmail(dot)com> wrote:
+> Here is something similar to what I had in mind.
+
+(changing to this email address for future emails)
+
+Hi,
+
+I've been looking over v32 of the patch and have a few comments
+regarding the planner changes.
+
+I think the changes in create_distinct_paths() need more work.  The
+way I think this should work is that create_distinct_paths() gets to
+know exactly nothing about what path types support the elimination of
+duplicate values.  The Path should carry the UniqueKeys so that can be
+determined. In create_distinct_paths() you should just be able to make
+use of those paths, which should already have been created when
+creating index paths for the rel due to PlannerInfo's query_uniquekeys
+having been set.
+
+The reason it must be done this way is that when the RelOptInfo that
+we're performing the DISTINCT on is a joinrel, then we're not going to
+see any IndexPaths in the RelOptInfo's pathlist. We'll have some sort
+of Join path instead.  I understand you're not yet supporting doing
+this optimisation when joins are involved, but it should be coded in
+such a way that it'll work when we do.  (It's probably also a separate
+question as to whether we should have this only work when there are no
+joins. I don't think I personally object to it for stage 1, but
+perhaps someone else might think differently.)
+
+For storing these new paths with UniqueKeys, I'm not sure exactly if
+we can just add_path() such paths into the RelOptInfo's pathlist.
+What we don't want to do is accidentally make use of paths which
+eliminate duplicate values when we don't want that behaviour.  If we
+did store these paths in RelOptInfo->pathlist then we'd need to go and
+modify a bunch of places to ignore such paths. set_cheapest() would
+have to do something special for them too, which makes me think
+pathlist is the incorrect place.  Parallel query added
+partial_pathlist, so perhaps we need unique_pathlist to make this
+work.
+
+Also, should create_grouping_paths() be getting the same code?
+Jesper's UniqueKey patch seems to set query_uniquekeys when there's a
+GROUP BY with no aggregates. So it looks like he has intended that
+something like:
+
+SELECT x FROM t GROUP BY x;
+
+should work the same way as
+
+SELECT DISTINCT x FROM t;
+
+but the 0002 patch does not make this work.  Has that just been overlooked?
+
+There's also some weird looking assumptions that an EquivalenceMember
+can only be a Var in create_distinct_paths(). I think you're only
+saved from crashing there because a ProjectionPath will be created
+atop of the IndexPath to evaluate expressions, in which case you're
+not seeing the IndexPath.  This results in the optimisation not
+working in cases like:
+
+postgres=# create table t (a int); create index on t ((a+1)); explain
+select distinct a+1 from t;
+CREATE TABLE
+CREATE INDEX
+                        QUERY PLAN
+-----------------------------------------------------------
+ HashAggregate  (cost=48.25..50.75 rows=200 width=4)
+   Group Key: (a + 1)
+   ->  Seq Scan on t  (cost=0.00..41.88 rows=2550 width=4)
+
+Using unique paths as I mentioned above should see that fixed.
+
+David
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-03-08 05:23:45
+Message-ID: <CAApHDvoETokg2pJ89PgK0ExryRS=_0p6tYvrQnL1GkEEJTyXBg@mail.gmail.com>
+
+On Sat, 7 Mar 2020 at 03:49, Tomas Vondra <tomas(dot)vondra(at)2ndquadrant(dot)com> wrote:
+>
+> On Wed, Mar 04, 2020 at 11:32:00AM +1300, David Rowley wrote:
+> >The reason it must be done this way is that when the RelOptInfo that
+> >we're performing the DISTINCT on is a joinrel, then we're not going to
+> >see any IndexPaths in the RelOptInfo's pathlist. We'll have some sort
+> >of Join path instead.  I understand you're not yet supporting doing
+> >this optimisation when joins are involved, but it should be coded in
+> >such a way that it'll work when we do.  (It's probably also a separate
+> >question as to whether we should have this only work when there are no
+> >joins. I don't think I personally object to it for stage 1, but
+> >perhaps someone else might think differently.)
+> >
+>
+> I don't follow. Can you elaborate more?
+>
+> AFAICS skip-scan is essentially a capability of an (index) AM. I don't
+> see how we could ever do that for joinrels? We can do that at the scan
+> level, below a join, but that's what this patch already supports, I
+> think. When you say "supporting this optimisation" with joins, do you
+> mean doing skip-scan for join inputs, or on top of the join?
+
+The skip index scan Path would still be created at the base rel level,
+but the join path on the join relation would have one of the sub-paths
+of the join as an index skip scan.
+
+An example query that could make use of this is:
+
+SELECT * FROM some_table WHERE a IN(SELECT
+indexed_col_with_few_distinct_values FROM big_table);
+
+In this case, we might want to create a Skip Scan path on big_table
+using the index on the "indexed_col_with_few_distinct_values", then
+Hash Join to "some_table". That class of query is likely stage 2 or 3
+of this work, but we need to lay foundations that'll support it.
+
+As for not having IndexScan paths in joinrels. Yes, of course, but
+that's exactly why create_distinct_paths() cannot work the way the
+patch currently codes it. The patch does:
+
++ /*
++ * XXX: In case of index scan quals evaluation happens
++ * after ExecScanFetch, which means skip results could be
++ * fitered out. Consider the following query:
++ *
++ * select distinct (a, b) a, b, c from t where  c < 100;
++ *
++ * Skip scan returns one tuple for one distinct set of (a,
++ * b) with arbitrary one of c, so if the choosed c does
++ * not match the qual and there is any c that matches the
++ * qual, we miss that tuple.
++ */
++ if (path->pathtype == T_IndexScan &&
+
+which will never work for join relations since they'll only have paths
+for Loop/Merge/Hash type joins.  The key here is to determine which
+skip scan paths we should create when we're building the normal index
+paths then see if we can make use of those when planning joins.
+Subsequently, we'll then see if we can make use of the resulting join
+paths during create_distinct_paths(). Doing it this way will allow us
+to use skip scans in queries such as:
+
+SELECT DISTINCT t1.z FROM t1 INNER JOIN t2 ON t1.a = t2.unique_col;
+
+We'll first create the skip scan paths on t1, then when creating the
+join paths we'll create additional join paths which use the skipscan
+path. Because t1.unique_col will at most have 1 join partner for each
+t2 row, then the join path will have the same unique_keys as the
+skipscan path.  That'll allow us to use the join path which has the
+skip scan on whichever side of the join the t1 relation ends up.  All
+create_distinct_paths() should be doing is looking for paths that are
+already implicitly unique on the distinct clause and consider using
+those in a cost-based way. It shouldn't be making such paths itself.
+
+> >For storing these new paths with UniqueKeys, I'm not sure exactly if
+> >we can just add_path() such paths into the RelOptInfo's pathlist.
+> >What we don't want to do is accidentally make use of paths which
+> >eliminate duplicate values when we don't want that behaviour.  If we
+> >did store these paths in RelOptInfo->pathlist then we'd need to go and
+> >modify a bunch of places to ignore such paths. set_cheapest() would
+> >have to do something special for them too, which makes me think
+> >pathlist is the incorrect place.  Parallel query added
+> >partial_pathlist, so perhaps we need unique_pathlist to make this
+> >work.
+> >
+>
+> Hmmm, good point. Do we actually produce incorrect plans with the
+> current patch, using skip-scan path when we should not?
+
+I don't think so. The patch is only creating skip scan paths on the
+base rel when we discover it's valid to do so.  That's not the way it
+should work though.  How the patch currently works would be similar to
+initially only creating a SeqScan path for a query such as: SELECT *
+FROM tab ORDER BY a;, but then, during  create_ordered_paths() go and
+create some IndexPath to scan the btree index on tab.a because we
+suddenly realise that it'll be good to use that for the ORDER BY.
+The planner does not work that way.  We always create all the paths
+that we think will be useful during set_base_rel_pathlists(). We then
+make use of only existing paths in the upper planner.  See what
+build_index_paths() in particular:
+
+/* see if we can generate ordering operators for query_pathkeys */
+match_pathkeys_to_index(index, root->query_pathkeys,
+&orderbyclauses,
+&orderbyclausecols);
+
+We'll need something similar to that but for the query_uniquekeys and
+ensure we build the skip scan paths when we think they'll be useful
+and do so during the call to set_base_rel_pathlists().  Later in stage
+2 or 3, we can go build skip scan paths when there are semi/anti joins
+that could make use of them. Making that work will just be some
+plumbing work in build_index_paths() and making use of those paths
+during add_paths_to_joinrel().
+
+David
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-03-09 20:29:32
+Message-ID: <CAApHDvqt22FonTKv6Ek61_kjTro+9KON1G18o9jC6svec2QaDg@mail.gmail.com>
+
+On Tue, 10 Mar 2020 at 08:56, Dmitry Dolgov <9erthalion6(at)gmail(dot)com> wrote:
+> Assuming we'll implement it in a way that we do not know about what kind
+> of path type is that in create_distinct_path, then it can also work for
+> ProjectionPath or anything else (if UniqueKeys are present). But then
+> still EquivalenceMember are used only to figure out correct
+> distinctPrefixKeys and do not affect whether or not skipping is applied.
+> What do I miss?
+
+I'm not sure I fully understand the question correctly, but let me
+explain further.
+
+In the 0001 patch, standard_qp_callback sets the query_uniquekeys
+depending on the DISTINCT / GROUP BY clause.  When building index
+paths in build_index_paths(), the 0002 patch should be looking at the
+root->query_uniquekeys to see if it can build any index paths that
+suit those keys.  Such paths should be tagged with the uniquekeys they
+satisfy, basically, exactly the same as how pathkeys work.  Many
+create_*_path functions will need to be modified to carry forward
+their uniquekeys. For example, create_projection_path(),
+create_limit_path() don't do anything which would cause the created
+path to violate the unique keys.   This way when you get down to
+create_distinct_paths(), paths other than IndexPath may have
+uniquekeys.  You'll be able to check which existing paths satisfy the
+unique keys required by the DISTINCT / GROUP BY and select those paths
+instead of having to create any HashAggregate / Unique paths.
+
+Does that answer the question?
+<!-- horizontal-rule -->
+
+From: Andy Fan <zhihui(dot)fan1213(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-03-11 03:44:23
+Message-ID: <CAKU4AWqqsagFb=J4bu5YfxokZvmqb_hGDZFtimfSzNLBFthUuQ@mail.gmail.com>
+
+>
+>
+> I think the UniqueKeys may need to be changed from using
+> EquivalenceClasses to use Exprs instead.
+>
+
+When I try to understand why UniqueKeys needs EquivalenceClasses,
+see your comments here.  I feel that  FuncExpr can't be
+used to as a UniquePath even we can create unique index on f(a)
+and f->strict == true.  The reason is even we know a is not null,
+ f->strict = true.  it is still be possible that f(a) == null.  unique index
+allows more than 1 null values.  so shall we move further to use varattrno
+instead of Expr?  if so,  we can also use a list of Bitmapset to present
+multi
+unique path of a single RelOptInfo.
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-03-12 02:08:18
+Message-ID: <CAApHDvoJk45vpBs97mAzu_dZqgwpdbP7eavYPrQK=QYHaRJ1zw@mail.gmail.com>
+
+On Wed, 11 Mar 2020 at 16:44, Andy Fan <zhihui(dot)fan1213(at)gmail(dot)com> wrote:
+>>
+>>
+>> I think the UniqueKeys may need to be changed from using
+>> EquivalenceClasses to use Exprs instead.
+>
+>
+> When I try to understand why UniqueKeys needs EquivalenceClasses,
+> see your comments here.  I feel that  FuncExpr can't be
+> used to as a UniquePath even we can create unique index on f(a)
+> and f->strict == true.  The reason is even we know a is not null,
+>  f->strict = true.  it is still be possible that f(a) == null.  unique index
+> allows more than 1 null values.  so shall we move further to use varattrno
+> instead of Expr?  if so,  we can also use a list of Bitmapset to present multi
+> unique path of a single RelOptInfo.
+
+We do need some method to determine if NULL values are possible. At
+the base relation level that can probably be done by checking NOT NULL
+constraints and strict base quals. At higher levels, we can use strict
+join quals as proofs.
+
+As for bit a Bitmapset of varattnos, that would certainly work well at
+the base relation level when there are no unique expression indexes,
+but it's not so simple with join relations when the varattnos only
+mean something when you know which base relation it comes from.  I'm
+not saying that Lists of Exprs is ideal, but I think trying to
+optimise some code that does not yet exist is premature.
+
+There was some other talk in [1] on how we might make checking if a
+List contains a given Node.  That could be advantageous in a few
+places in the query planner, and it might be useful for this too.
+
+[1] https://www.postgresql.org/message-id/CAKJS1f8v-fUG8YpaAGj309ZuALo3aEk7f6cqMHr_AVwz1fKXug%40mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Floris Van Nee <florisvannee(at)Optiver(dot)com>
+Subject: RE: Index Skip Scan
+Date: 2020-03-21 22:00:01
+Message-ID: <c5c5c974714a47f1b226c857699e8680@opammb0561.comp.optiver.com>
+
+Hello hackers,
+
+Recently I've put some effort in extending the functionality of this patch. So far, we've been trying to keep the scope of this patch relatively small to DISTINCT-clauses only. The advantage of this approach was that it keeps impact to the indexam api to a minimum. However, given the problems we've been facing in getting the implementation to work correctly in all cases, I started wondering if this implementation was the right direction to go in. My main worry is that the current indexam api for skipping is not suited to other future use cases of skipping, but also that we're already struggling with it now to get it to work correctly in all edge cases.
+
+In the approach taken so far, the amskip function is defined taking two ScanDirection parameters. The function amgettuple is left unchanged. However, I think we need amgettuple to take two ScanDirection parameters as well (or create a separate function amgetskiptuple). This patch proposes that.
+
+Currently, I've just added 'skip' functions to the indexam api for beginscan and gettuple. Maybe it'd be better to just modify the existing functions to take an extra parameter instead. Any thoughts on this?
+
+The result is a patch that can apply skipping in many more cases than previous patches. For example, filtering on columns that are not part of the index, properly handling visibility checks without moving these into the nbtree code, skipping not only on prefix but also on extra conditions that become available (eg. prefix a=1 and we happen to have a WHERE clause with b=200, which we can now use to skip all the way to a=1 AND b=200). There's a fair amount of changes in the nbtree code to support this.
+
+Patch 0001 is Jesper's unique keys patch.
+Patch 0002 modifies executor-level code to support skip scans and enables it for DISTINCT queries.
+Patch 0003 just provides a very basic planner hack that enables the skip scan for practically all index scans (index, index only and bitmap index). This is not what we would normally want, but this way I could easily test the skip scan code. It's so large because I modify all the test cases expected results that now include an extra line 'Skip scan: All'. The actual code changed is only a few lines in this patch.
+
+The planner part of the code still needs work. The planner code in this patch is similar to the previous patch. David's comments about projection paths haven't been addressed yet. Also, there's no proper way of hooking up the index scan for regular (non-DISTINCT) queries yet. That's why I hacked up patch 0003 just to test stuff.
+
+I'd welcome any help on these patches. If someone with more planner knowledge than me is willing to do part of the planner code, please feel free to do so. I believe supporting this will speed up a large number of queries for all kinds of users. It can be a really powerful feature.
+
+Tomas, would you be willing to repeat the performance tests you did earlier? I believe this version will perform better than the previous patch for the cases where you noticed the 10-20x slow-down. There will obviously still be a performance penalty for cases where the planner picks a skip scan that are not well suited, but I think it'll be smaller.
+
+-Floris
+
+-----
+To give a few simple examples:
+
+Initialization:
+-- table t1 has 100 unique values for a
+-- and 10000 b values for each a
+-- very suitable for skip scan
+create table t1 as select a,b,b%5 as c, random() as d from generate_series(1, 100) a, generate_series(1,10000) b;
+create index on t1 (a,b,c);
+
+-- table t2 has 10000 unique values for a
+-- and 100 b values for each a
+-- this is not very suitable for skip scan
+-- because the next matching value is always either
+-- on the current page or on the next page
+create table t2 as select a,b,b%5 as c, random() as d from generate_series(1, 10000) a, generate_series(1,100) b;
+create index on t2 (a,b,c);
+
+analyze t1;
+analyze t2;
+
+-- First 'Execution Time' line is this patched version (0001+0002+0003) (without including 0003, the non-DISTINCT queries would be equal to master)
+-- Second 'Execution Time' line is master
+-- Third 'Execution Time' is previous skip scan patch version
+-- Just ran a couple of times to give an indication
+-- on order of magnitude, not a full benchmark.
+select distinct on (a) * from t1;
+ Execution Time: 1.407 ms (current patch)
+ Execution Time: 480.704 ms (master)
+ Execution Time: 1.711 ms (previous patch)
+
+select distinct on (a) * from t1 where b > 50;
+ Execution Time: 1.432 ms
+ Execution Time: 481.530 ms
+ Execution Time: 481.206 ms
+
+select distinct on (a) * from t1 where b > 9990;
+ Execution Time: 1.074 ms
+ Execution Time: 33.937 ms
+ Execution Time: 33.115 ms
+
+select distinct on (a) * from t1 where d > 0.5;
+ Execution Time: 0.811 ms
+ Execution Time: 446.549 ms
+ Execution Time: 436.091 ms
+
+select * from t1 where b=50;
+ Execution Time: 1.111 ms
+ Execution Time: 33.242 ms
+ Execution Time: 36.555 ms
+
+select * from t1 where b between 50 and 75 and d > 0.5;
+ Execution Time: 2.370 ms
+ Execution Time: 60.744 ms
+ Execution Time: 62.820 ms
+
+select * from t1 where b in (100, 200);
+ Execution Time: 2.464 ms
+ Execution Time: 252.224 ms
+ Execution Time: 244.872 ms
+
+select * from t1 where b in (select distinct a from t1);
+ Execution Time: 91.000 ms
+ Execution Time: 842.969 ms
+ Execution Time: 386.871 ms
+
+select distinct on (a) * from t2;
+ Execution Time: 47.155 ms
+ Execution Time: 714.102 ms
+ Execution Time: 56.327 ms
+
+select distinct on (a) * from t2 where b > 5;
+ Execution Time: 60.100 ms
+ Execution Time: 709.960 ms
+ Execution Time: 727.949 ms
+
+select distinct on (a) * from t2 where b > 95;
+ Execution Time: 55.420 ms
+ Execution Time: 71.007 ms
+ Execution Time: 69.229 ms
+
+select distinct on (a) * from t2 where d > 0.5;
+ Execution Time: 49.254 ms
+ Execution Time: 719.820 ms
+ Execution Time: 705.991 ms
+
+-- slight performance degradation here compared to regular index scan
+-- due to data unfavorable data distribution
+select * from t2 where b=50;
+ Execution Time: 47.603 ms
+ Execution Time: 37.327 ms
+ Execution Time: 40.448 ms
+
+select * from t2 where b between 50 and 75 and d > 0.5;
+ Execution Time: 244.546 ms
+ Execution Time: 228.579 ms
+ Execution Time: 227.541 ms
+
+select * from t2 where b in (100, 200);
+ Execution Time: 64.021 ms
+ Execution Time: 242.905 ms
+ Execution Time: 258.864 ms
+
+select * from t2 where b in (select distinct a from t2);
+ Execution Time: 758.350 ms
+ Execution Time: 1271.230 ms
+ Execution Time: 761.311 ms
+
+I wrote a few things here about the method as well:
+https://github.com/fvannee/postgres/wiki/Index-Skip-Scan
+Code can be found there on Github as well in branch 'skip-scan'
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-03-24 16:39:19
+Message-ID: <20200324163919.7nwqe72xzfatix4y@localhost>
+
+> On Wed, Mar 11, 2020 at 11:17:51AM +1300, David Rowley wrote:
+>
+> Yes, I was complaining that a ProjectionPath breaks the optimisation
+> and I don't believe there's any reason that it should.
+>
+> I believe the way to make that work correctly requires paying
+> attention to the Path's uniquekeys rather than what type of path it
+> is.
+
+Thanks for the suggestion. As a result of the discussion I've modified
+the patch, does it look similar to what you had in mind?
+
+In this version if all conditions are met and there are corresponding
+unique keys, a new index skip scan path will be added to
+unique_pathlists. In case if requested distinct clauses match with
+unique keys, create_distinct_paths can choose this path without needen
+to know what kind of path is it. Also unique_keys are passed through
+ProjectionPath, so optimization for the example mentioned in this thread
+before now should work (I've added one test for that).
+
+I haven't changed anything about UniqueKey structure itself (one of the
+suggestions was about Expr instead of EquivalenceClass), but I believe
+we need anyway to figure out how two existing imlementation (in this
+patch and from [1]) of this idea can be connected.
+
+[1]: https://www.postgresql.org/message-id/flat/CAKU4AWrwZMAL%3DuaFUDMf4WGOVkEL3ONbatqju9nSXTUucpp_pw%40mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Dilip Kumar <dilipbalaut(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-04-05 11:00:51
+Message-ID: <CAFiTN-sgsxS7cXi0sd9UWmbSwjPc6+78rGa4SFfAxGfs5zj7Aw@mail.gmail.com>
+
+On Wed, Mar 25, 2020 at 2:19 PM Dmitry Dolgov <9erthalion6(at)gmail(dot)com> wrote:
+>
+> > On Wed, Mar 25, 2020 at 11:31:56AM +0530, Dilip Kumar wrote:
+> >
+> > Seems like you forgot to add the uniquekey.c file in the
+> > v33-0001-Unique-key.patch.
+>
+> Oh, you're right, thanks. Here is the corrected patch.
+
+I was just wondering how the distinct will work with the "skip scan"
+if we have some filter? I mean every time we select the unique row
+based on the prefix key and that might get rejected by an external
+filter right?  So I tried an example to check this.
+
+postgres[50006]=# \d t
+                 Table "public.t"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ a      | integer |           |          |
+ b      | integer |           |          |
+Indexes:
+    "idx" btree (a, b)
+
+postgres[50006]=# insert into t select 2, i from generate_series(1, 200)i;
+INSERT 0 200
+postgres[50006]=# insert into t select 1, i from generate_series(1, 200)i;
+INSERT 0 200
+
+postgres[50006]=# set enable_indexskipscan =off;
+SET
+postgres[50006]=# select distinct(a) from t where b%100=0;
+ a
+---
+ 1
+ 2
+(2 rows)
+
+postgres[50006]=# set enable_indexskipscan =on;
+SET
+postgres[50006]=# select distinct(a) from t where b%100=0;
+ a
+---
+(0 rows)
+
+postgres[50006]=# explain select distinct(a) from t where b%100=0;
+                            QUERY PLAN
+-------------------------------------------------------------------
+ Index Only Scan using idx on t  (cost=0.15..1.55 rows=10 width=4)
+   Skip scan: true
+   Filter: ((b % 100) = 0)
+(3 rows)
+
+I think in such cases we should not select the skip scan.  This should
+behave like we have a filter on the non-index field.
+
+--
+Regards,
+Dilip Kumar
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-04-05 16:10:29
+Message-ID: <20200405161029.fpqqll7xbgfqy5na@localhost>
+
+> On Sun, Apr 05, 2020 at 04:30:51PM +0530, Dilip Kumar wrote:
+>
+> I was just wondering how the distinct will work with the "skip scan"
+> if we have some filter? I mean every time we select the unique row
+> based on the prefix key and that might get rejected by an external
+> filter right?
+
+Not exactly. In the case of index-only scan, we skipping to the first
+unique position, and then use already existing functionality
+(_bt_readpage with stepping to the next pages) to filter out those
+records that do not pass the condition. There are even couple of tests
+in the patch for this. In case of index scan, when there are some
+conditions, current implementation do not consider skipping.
+
+> So I tried an example to check this.
+
+Can you tell on which version of the patch you were testing?
+<!-- horizontal-rule -->
+
+From: Dilip Kumar <dilipbalaut(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-04-06 04:26:02
+Message-ID: <CAFiTN-sRnYp7MkctzYakyjWRPQQHFzEAwKV8vwf+sUgA+8JtQw@mail.gmail.com>
+
+On Sun, Apr 5, 2020 at 9:39 PM Dmitry Dolgov <9erthalion6(at)gmail(dot)com> wrote:
+>
+> > On Sun, Apr 05, 2020 at 04:30:51PM +0530, Dilip Kumar wrote:
+> >
+> > I was just wondering how the distinct will work with the "skip scan"
+> > if we have some filter? I mean every time we select the unique row
+> > based on the prefix key and that might get rejected by an external
+> > filter right?
+>
+> Not exactly. In the case of index-only scan, we skipping to the first
+> unique position, and then use already existing functionality
+> (_bt_readpage with stepping to the next pages) to filter out those
+> records that do not pass the condition.
+
+I agree but that will work if we have a valid index clause, but
+"b%100=0" condition will not create an index clause, right?  However,
+if we change the query to
+select distinct(a) from t where b=100 then it works fine because this
+condition will create an index clause.
+
+ There are even couple of tests
+> in the patch for this. In case of index scan, when there are some
+> conditions, current implementation do not consider skipping.
+>
+> > So I tried an example to check this.
+>
+> Can you tell on which version of the patch you were testing?
+
+I have tested on v33.
+
+--
+Regards,
+Dilip Kumar
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Floris Van Nee <florisvannee(at)Optiver(dot)com>
+Subject: RE: Index Skip Scan
+Date: 2020-04-06 07:44:00
+Message-ID: <80ef5f0744f542b18e508fb589a6425a@opammb0562.comp.optiver.com>
+
+> > > On Sun, Apr 05, 2020 at 04:30:51PM +0530, Dilip Kumar wrote:
+> > >
+> > > I was just wondering how the distinct will work with the "skip scan"
+> > > if we have some filter? I mean every time we select the unique row
+> > > based on the prefix key and that might get rejected by an external
+> > > filter right?
+> >
+
+Yeah, you're correct. This patch only handles the index conditions and doesn't handle any filters correctly. There's a check in the planner for the IndexScan for example that only columns that exist in the index are used. However, this check is not sufficient as your example shows. There's a number of ways we can force a 'filter' rather than an 'index condition' and still choose a skip scan (WHERE b!=0 is another one I think). This leads to incorrect query results.
+
+This patch would need some logic in the planner to never choose the skip scan in these cases. Better long-term solution is to adapt the rest of the executor to work correctly in the cases of external filters (this ties in with the previous visibility discussion as well, as that's basically also an external filter, although a special case).
+In the patch I posted a week ago these cases are all handled correctly, as it introduces this extra logic in the Executor.
+
+-Floris
+<!-- horizontal-rule -->
+
+From: Floris Van Nee <florisvannee(at)Optiver(dot)com>
+Subject: RE: Index Skip Scan
+Date: 2020-04-07 20:19:08
+Message-ID: <8e4710f8d4004905af454a43d72c41a5@opammb0562.comp.optiver.com>
+
+>
+> * Suspicious performance difference between different type of workload,
+>   mentioned by Tomas (unfortunately I had no chance yet to investigate).
+>
+
+His benchmark results indeed most likely point to multiple comparisons being done. Since the most likely place where these occur is _bt_readpage, I suspect this is called multiple times. Looking at your patch, I think that's indeed the case. For example, suppose a page contains [1,2,3,4,5] and the planner makes a complete misestimation and chooses a skip scan here. First call to _bt_readpage will compare every tuple on the page already and store everything in the workspace, which will now contain [1,2,3,4,5]. However, when a skip is done the elements on the page (not the workspace) are compared to find the next one. Then, another _bt_readpage is done, starting at the new offnum. So we'll compare every tuple (except 1) on the page again. Workspace now contains [2,3,4,5]. Next tuple we'll end up with [3,4,5] etc. So tuple 5 actually gets compared 5 times in _bt_readpage alone.
+
+-Floris
+<!-- horizontal-rule -->
+
+From: David Rowley <dgrowleyml(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-04-14 09:19:22
+Message-ID: <CAApHDvquG6ZxcYO5s+qqVFnTYCC7Anm2YM9Ob2gw_pogBvw9bA@mail.gmail.com>
+
+On Wed, 8 Apr 2020 at 07:40, Dmitry Dolgov <9erthalion6(at)gmail(dot)com> wrote:
+> Other than that to summarize current open points for future readers
+> (this thread somehow became quite big):
+>
+> * Making UniqueKeys usage more generic to allow using skip scan for more
+>   use cases (hopefully it was covered by the v33, but I still need a
+>   confirmation from David, like blinking twice or something).
+
+I've not yet looked at the latest patch, but I did put some thoughts
+into an email on the other thread that's been discussing UniqueKeys
+[1].
+
+I'm keen to hear thoughts on the plan I mentioned over there.  Likely
+it would be best to discuss the specifics of what additional features
+we need to add to UniqueKeys for skip scans over here, but discuss any
+chances which affect both patches over there.  We certainly can't have
+two separate implementations of UniqueKeys, so I believe the skip
+scans UniqueKeys patch should most likely be based on the one in [1]
+or some descendant of it.
+
+[1] https://www.postgresql.org/message-id/CAApHDvpx1qED1uLqubcKJ=oHatCMd7pTUKkdq0B72_08nbR3Hw@mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-05-11 11:26:55
+Message-ID: <20200511112655.ijz2sjltzdpif3cn@localhost>
+
+> On Mon, May 11, 2020 at 04:04:00PM +0530, Dilip Kumar wrote:
+>
+> > > +static inline bool
+> > > +_bt_scankey_within_page(IndexScanDesc scan, BTScanInsert key,
+> > > + Buffer buf, ScanDirection dir)
+> > > +{
+> > > + OffsetNumber low, high;
+> > > + Page page = BufferGetPage(buf);
+> > > + BTPageOpaque opaque = (BTPageOpaque) PageGetSpecialPointer(page);
+> > > +
+> > > + low = P_FIRSTDATAKEY(opaque);
+> > > + high = PageGetMaxOffsetNumber(page);
+> > > +
+> > > + if (unlikely(high < low))
+> > > + return false;
+> > > +
+> > > + return (_bt_compare(scan->indexRelation, key, page, low) > 0 &&
+> > > + _bt_compare(scan->indexRelation, key, page, high) < 1);
+> > > +}
+> > >
+> > > I think the high key condition should be changed to
+> > > _bt_compare(scan->indexRelation, key, page, high) < 0 ?  Because if
+> > > prefix qual is equal to the high key then also there is no point in
+> > > searching on the current page so we can directly skip.
+> >
+> > From nbtree/README and comments to functions like _bt_split I've got an
+> > impression that the high key could be equal to the last item on the leaf
+> > page, so there is a point in searching. Is that incorrect?
+>
+> But IIUC,  here we want to decide whether we will get the next key in
+> the current page or not?
+
+In general this function does what it says, it checks wether or not the
+provided scankey could be found within the page. All the logic about
+finding a proper next key to fetch is implemented on the call site, and
+within this function we want to test whatever was passed in. Does it
+answer the question?
+<!-- horizontal-rule -->
+
+From: Dilip Kumar <dilipbalaut(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-05-13 09:07:21
+Message-ID: <CAFiTN-u-=aMJLQJg=kdiKoQkKtiLBpOHH=0gtJ2FhqPZgx_6Rg@mail.gmail.com>
+
+On Mon, May 11, 2020 at 4:55 PM Dmitry Dolgov <9erthalion6(at)gmail(dot)com> wrote:
+>
+> > On Mon, May 11, 2020 at 04:04:00PM +0530, Dilip Kumar wrote:
+> >
+> > > > +static inline bool
+> > > > +_bt_scankey_within_page(IndexScanDesc scan, BTScanInsert key,
+> > > > + Buffer buf, ScanDirection dir)
+> > > > +{
+> > > > + OffsetNumber low, high;
+> > > > + Page page = BufferGetPage(buf);
+> > > > + BTPageOpaque opaque = (BTPageOpaque) PageGetSpecialPointer(page);
+> > > > +
+> > > > + low = P_FIRSTDATAKEY(opaque);
+> > > > + high = PageGetMaxOffsetNumber(page);
+> > > > +
+> > > > + if (unlikely(high < low))
+> > > > + return false;
+> > > > +
+> > > > + return (_bt_compare(scan->indexRelation, key, page, low) > 0 &&
+> > > > + _bt_compare(scan->indexRelation, key, page, high) < 1);
+> > > > +}
+> > > >
+> > > > I think the high key condition should be changed to
+> > > > _bt_compare(scan->indexRelation, key, page, high) < 0 ?  Because if
+> > > > prefix qual is equal to the high key then also there is no point in
+> > > > searching on the current page so we can directly skip.
+> > >
+> > > From nbtree/README and comments to functions like _bt_split I've got an
+> > > impression that the high key could be equal to the last item on the leaf
+> > > page, so there is a point in searching. Is that incorrect?
+> >
+> > But IIUC,  here we want to decide whether we will get the next key in
+> > the current page or not?
+>
+> In general this function does what it says, it checks wether or not the
+> provided scankey could be found within the page. All the logic about
+> finding a proper next key to fetch is implemented on the call site, and
+> within this function we want to test whatever was passed in. Does it
+> answer the question?
+
+Ok, I agree that the function is doing what it is expected to do.
+But, then I have a problem with this call site.
+
++ /* Check if the next unique key can be found within the current page.
++ * Since we do not lock the current page between jumps, it's possible
++ * that it was splitted since the last time we saw it. This is fine in
++ * case of scanning forward, since page split to the right and we are
++ * still on the left most page. In case of scanning backwards it's
++ * possible to loose some pages and we need to remember the previous
++ * page, and then follow the right link from the current page until we
++ * find the original one.
++ *
++ * Since the whole idea of checking the current page is to protect
++ * ourselves and make more performant statistic mismatch case when
++ * there are too many distinct values for jumping, it's not clear if
++ * the complexity of this solution in case of backward scan is
++ * justified, so for now just avoid it.
++ */
++ if (BufferIsValid(so->currPos.buf) && ScanDirectionIsForward(dir))
++ {
++ LockBuffer(so->currPos.buf, BT_READ);
++
++ if (_bt_scankey_within_page(scan, so->skipScanKey, so->currPos.buf, dir))
++ {
+
+Here we expect whether the "next" unique key can be found on this page
+or not, but we are using the function which suggested whether the
+"current" key can be found on this page or not.  I think in boundary
+cases where the high key is equal to the current key, this function
+will return true (which is expected from this function), and based on
+that we will simply scan the current page and IMHO that cost could be
+avoided no?
+
+--
+Regards,
+Dilip Kumar
+EnterpriseDB: http://www.enterprisedb.com
+<!-- horizontal-rule -->
+
+From: Dmitry Dolgov <9erthalion6(at)gmail(dot)com>
+Subject: Re: Index Skip Scan
+Date: 2020-05-15 12:38:02
+Message-ID: <20200515123802.xhppukhcqemmnbqe@localhost>
+
+> On Wed, May 13, 2020 at 02:37:21PM +0530, Dilip Kumar wrote:
+>
+> + if (_bt_scankey_within_page(scan, so->skipScanKey, so->currPos.buf, dir))
+> + {
+>
+> Here we expect whether the "next" unique key can be found on this page
+> or not, but we are using the function which suggested whether the
+> "current" key can be found on this page or not.  I think in boundary
+> cases where the high key is equal to the current key, this function
+> will return true (which is expected from this function), and based on
+> that we will simply scan the current page and IMHO that cost could be
+> avoided no?
+
+Yes, looks like you're right, there is indeed an unecessary extra scan
+happening. To avoid that we can see the key->nextkey and adjust higher
+boundary correspondingly. Will also add this into the next rebased
+patch, thanks!

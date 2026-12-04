@@ -1,0 +1,1158 @@
+---
+title: 'PostgreSQL SQL Functions: Custom Plans, Revalidation, and Execution Semantics'
+topic: Database systems
+author: 5 participants
+origin: pgsql-hackers
+source: https://www.postgresql.org/message-id/8216639.NyiUUSuA9g@aivenlaptop/
+---
+From: Ronan Dunklau <ronan(dot)dunklau(at)aiven(dot)io>
+Subject: SQLFunctionCache and generic plans
+Date: 2023-02-07 14:55:34
+Message-ID: <8216639.NyiUUSuA9g@aivenlaptop>
+
+Hello,
+
+It has been brought to my attention that SQL functions always use generic
+plans.
+
+Take this function for example:
+
+create or replace function test_plpgsql(p1 oid) returns text as $$
+BEGIN
+   RETURN (SELECT relname FROM pg_class WHERE oid = p1 OR p1 IS NULL LIMIT 1);
+END;
+$$ language plpgsql;
+
+As expected, the PlanCache takes care of generating parameter specific plans,
+and correctly prunes the redundant OR depending on wether we call the function
+with a NULL value or not:
+
+ro=# select test_plpgsql(NULL);
+LOG:  duration: 0.030 ms  plan:
+Query Text: (SELECT relname FROM pg_class WHERE oid = p1 OR p1 IS NULL LIMIT
+1)
+Result  (cost=0.04..0.05 rows=1 width=64)
+  InitPlan 1 (returns $0)
+    ->  Limit  (cost=0.00..0.04 rows=1 width=64)
+          ->  Seq Scan on pg_class  (cost=0.00..18.12 rows=412 width=64)
+LOG:  duration: 0.662 ms  plan:
+Query Text: select test_plpgsql(NULL);
+Result  (cost=0.00..0.26 rows=1 width=32)
+
+ro=# select test_plpgsql(1);
+LOG:  duration: 0.075 ms  plan:
+Query Text: (SELECT relname FROM pg_class WHERE oid = p1 OR p1 IS NULL LIMIT
+1)
+Result  (cost=8.29..8.30 rows=1 width=64)
+  InitPlan 1 (returns $0)
+    ->  Limit  (cost=0.27..8.29 rows=1 width=64)
+          ->  Index Scan using pg_class_oid_index on pg_class
+(cost=0.27..8.29 rows=1 width=64)
+                Index Cond: (oid = '1'::oid)
+LOG:  duration: 0.675 ms  plan:
+Query Text: select test_plpgsql(1);
+Result  (cost=0.00..0.26 rows=1 width=32)
+
+But writing the same function in SQL:
+create or replace function test_sql(p1 oid) returns text as $$
+SELECT relname FROM pg_class WHERE oid = p1 OR p1 IS NULL LIMIT 1
+$$ language sql;
+
+we end up with a generic plan:
+
+ro=# select test_sql(1);
+LOG:  duration: 0.287 ms  plan:
+Query Text:  SELECT relname FROM pg_class WHERE oid = p1 OR p1 IS NULL LIMIT 1
+Query Parameters: $1 = '1'
+Limit  (cost=0.00..6.39 rows=1 width=32)
+  ->  Seq Scan on pg_class  (cost=0.00..19.16 rows=3 width=32)
+        Filter: ((oid = $1) OR ($1 IS NULL))
+
+This is due to the fact that SQL functions are planned once for the whole
+query using a specific SQLFunctionCache instead of using the whole PlanCache
+machinery.
+
+The following comment can be found in functions.c, about the SQLFunctionCache:
+
+ * Note that currently this has only the lifespan of the calling query.
+ * Someday we should rewrite this code to use plancache.c to save parse/plan
+ * results for longer than that.
+
+I would be interested in working on this, primarily to avoid this problem of
+having generic query plans for SQL functions but maybe having a longer lived
+cache as well would be nice to have.
+
+Is there any reason not too, or pitfalls we would like to avoid ?
+
+Best regards,
+
+--
+Ronan Dunklau
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2023-02-07 15:29:57
+Message-ID: <3084885.1675783797@sss.pgh.pa.us>
+
+Ronan Dunklau <ronan(dot)dunklau(at)aiven(dot)io> writes:
+> The following comment can be found in functions.c, about the SQLFunctionCache:
+
+>  * Note that currently this has only the lifespan of the calling query.
+>  * Someday we should rewrite this code to use plancache.c to save parse/plan
+>  * results for longer than that.
+
+> I would be interested in working on this, primarily to avoid this problem of
+> having generic query plans for SQL functions but maybe having a longer lived
+> cache as well would be nice to have.
+> Is there any reason not too, or pitfalls we would like to avoid ?
+
+AFAIR it's just lack of round tuits.  There would probably be some
+semantic side-effects, though if you pay attention you could likely
+make things better while you are at it.  The existing behavior of
+parsing and planning all the statements at once is not very desirable
+--- for instance, it doesn't work to do
+	CREATE TABLE foo AS ...;
+	SELECT * FROM foo;
+I think if we're going to nuke this code and start over, we should
+try to make that sort of case work.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-01-17 18:27:36
+Message-ID: <2275997.1737138456@sss.pgh.pa.us>
+
+Alexander Pyhalov <a(dot)pyhalov(at)postgrespro(dot)ru> writes:
+> I've rebased patch on master. Tests pass here.
+
+The cfbot still doesn't like it; my guess is that you built without
+--with-libxml and so didn't notice the effects on xml.out.
+
+I've looked through the patch briefly and have a few thoughts:
+
+* You cannot use plancache.c like this:
+
+                plansource = CreateCachedPlan(NULL, fcache->src, CreateCommandTag((Node *)parsetree));
+
+CreateCachedPlan supposes that raw_parse_tree == NULL means an empty
+query.  Now aside from the fact that you didn't update the comment
+documenting that, this won't work, because RevalidateCachedQuery
+also knows that raw_parse_tree == NULL means an empty query.  If an
+invalidation happens while the function is running, revalidation
+will produce an empty plan list, causing failure.  (It seems like
+a regression test case exercising such invalidation is called for.)
+
+I think the only way you can really make this work is to have two
+kinds of cached plans: the current kind where the starting point
+is a RawStmt, and a new kind where the starting point is an
+analyzed-but-not-rewritten Query tree (or maybe a list of those,
+but if you can hold it to one tree things will be simpler).
+I'd be inclined to mechanize that by adding a field named something
+like "Query *analyzed_parse_tree" to CachedPlanSource and inventing a
+new creation function that parallels CreateCachedPlan but takes an
+analyzed Query instead of a RawStmt.  Then you'll need to fix
+RevalidateCachedQuery so that if analyzed_parse_tree isn't NULL then
+it ignores raw_parse_tree and proceeds straight to rewriting the
+already-analyzed Query.  You'll need to check all the other places
+that touch CachedPlanSource.raw_parse_tree, but I think all the other
+required updates are pretty obvious.  (Do not omit updating the
+comments in plancache.h and plancache.c that describe all this.)
+
+* I'm not very convinced by the new logic in
+StmtPlanRequiresRevalidation.  Is it really the case that "check for
+CMD_UTILITY" is sufficient?  Even if the coding is okay, the comment
+needs work to provide a better explanation why it's okay.
+
+* I'd say lose the enable_sql_func_custom_plans GUC.  We don't have
+anything comparable for plpgsql and there's been (relatively) little
+complaint about that.  Aside from adding clutter to the patch, it
+contorts the logic in functions.c because it forces you to support
+two code paths.
+
+* The regression output changes like
+
+-CONTEXT:  SQL function "regexp_match" statement 1
++CONTEXT:  SQL function "regexp_match" during startup
+
+seem fairly unfortunate.  Aside from making maintenance of the patch
+painful, the changed messages provide strictly less information to the
+user.  I would try hard to eliminate that behavioral change.  I think
+you could do so, or at least greatly reduce the number of diffs, by
+having init_sql_fcache perform only raw parsing (producing a list of
+RawStmts, or extracting a list of Queries from prosqlbody) and
+delaying creation of a plan for a particular statement until you first
+reach execution of that statement.  This would be a better way all
+around because it'd also fix the anomalies I mentioned upthread for
+cases where a DDL statement earlier in the function should affect
+parse analysis of a later statement.
+
+* release_plans seems kind of wrong: isn't it giving up most of
+the benefit of doing this?  plpgsql doesn't seem to release plans
+unless it's forced to revalidate.  Why should SQL functions
+behave differently?  Also, I'm pretty sure it's wrong that
+you have
++		ReleaseCachedPlan(cplan, NULL);
+with no ResourceOwner tracking the reference.  That probably
+means that the code leaks cached plans on error.  For the
+current patch iteration with the function's data structure only
+meant to live as long as the query, it should be sufficient to
+use CurrentResourceOwner to manage these cplan references.
+
+* The patch is hard to read in functions.c because there's a mix of
+code-motion and actual logic changes that are touching the same
+places.  Perhaps it'd be worth splitting it into a series of two
+patches: the first one just does code motion such as pushing existing
+logic into a new subroutine, and then the second one has the logic
+changes.  Or maybe that wouldn't help much, but consider giving it a
+try.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-03 16:00:48
+Message-ID: <401652.1738598448@sss.pgh.pa.us>
+
+Pavel Stehule <pavel(dot)stehule(at)gmail(dot)com> writes:
+> Did you do some performance checks?
+
+This is a good question to ask ...
+
+> I tried some worst case
+
+> CREATE OR REPLACE FUNCTION fx(int)
+> RETURNS int AS $$
+> SELECT $1 + $1
+> $$ LANGUAGE SQL IMMUTABLE;
+
+... but I don't think tests like this will give helpful answers.
+That function is simple enough to be inlined:
+
+regression=# explain verbose select fx(f1) from int4_tbl;
+                          QUERY PLAN
+---------------------------------------------------------------
+ Seq Scan on public.int4_tbl  (cost=0.00..1.06 rows=5 width=4)
+   Output: (f1 + f1)
+(2 rows)
+
+So functions.c shouldn't have any involvement at all in the
+actually-executed PERFORM expression, and whatever difference
+you measured must have been noise.  (If the effect *is* real,
+we'd better find out why.)
+
+You need to test with a non-inline-able function.  Looking
+at the inlining conditions in inline_function(), one simple
+hack is to make the function return SETOF.  That'll only
+exercise the returns-set path in functions.c though, so it'd
+be advisable to check other inline-blocking conditions too.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Pavel Stehule <pavel(dot)stehule(at)gmail(dot)com>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-03 17:55:48
+Message-ID: <CAFj8pRA7MFTfUPwDDWtghaUvAjbrMHFUPbHyLSX3h8+FDw4WFg@mail.gmail.com>
+
+Hi
+
+I did multiple benchmarking, and still looks so the proposed patch doesn't
+help and has significant overhead
+
+testcase:
+
+create or replace function fx(int) returns int as $$ select $1 + $1; $$
+language sql immutable;
+create or replace function fx2(int) returns int as $$ select 2 * $1; $$
+language sql immutable;
+
+I tested
+
+do $$
+begin
+  for i in 1..1000000 loop
+    perform fx((random()*100)::int); -- or fx2
+  end loop;
+end;
+$$;
+
+Results (master, patched):
+fx: 17067 ms, 22165 ms
+fx2: 2234 ms, 2311 ms
+
+the execution of dynamic sql
+
+2025-02-03 18:47:33) postgres=# do $$
+begin
+  for i in 1..1000000 loop
+    execute 'select $1 + $1' using (random()*100)::int;
+  end loop;
+end;
+$$;
+DO
+Time: 13412.990 ms (00:13.413)
+
+In the profiler I see a significant overhead of the parser, so it looks
+like there is some more (overhead), but plan cache is not used.
+
+Please, can somebody recheck my tests?
+
+Regards
+
+Pavel
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-03 19:58:07
+Message-ID: <445556.1738612687@sss.pgh.pa.us>
+
+Pavel Stehule <pavel(dot)stehule(at)gmail(dot)com> writes:
+> I did multiple benchmarking, and still looks so the proposed patch doesn't
+> help and has significant overhead
+
+Yeah, your fx() test case is clearly worse.  For me,
+
+HEAD:
+
+regression=# do $$
+begin
+  for i in 1..1000000 loop
+    perform fx((random()*100)::int); -- or fx2
+  end loop;
+end;
+$$;
+DO
+Time: 5229.184 ms (00:05.229)
+
+PATCH:
+
+regression=# do $$
+begin
+  for i in 1..1000000 loop
+    perform fx((random()*100)::int); -- or fx2
+  end loop;
+end;
+$$;
+DO
+Time: 6934.413 ms (00:06.934)
+
+Adding some debug printout shows me that BuildCachedPlan is called to
+construct a custom plan on every single execution, which is presumably
+because the patch doesn't make any attempt to carry plancache state
+across successive executions of the same query.  If we were saving that
+state it would have soon switched to a generic plan and then won big.
+
+So, even though I thought we could leave that for later, it seems like
+maybe we have to have it before we'll have a committable patch.
+
+There might be some residual inefficiency in there though.  In the
+unpatched code we'd be calling pg_parse_query and pg_plan_query once
+per execution.  You'd think that would cost more than BuildCachedPlan,
+which can skip the raw-parsing part.  Even more interesting, the
+patch gets slower yet if we use a new-style SQL function:
+
+regression=# create or replace function fx3 (int) returns int immutable
+regression-# begin atomic select $1 + $1; end;
+CREATE FUNCTION
+Time: 0.813 ms
+regression=# do $$
+begin
+  for i in 1..1000000 loop
+    perform fx3((random()*100)::int); -- or fx2
+  end loop;
+end;
+$$;
+DO
+Time: 8007.062 ms (00:08.007)
+
+That makes no sense either, because with a new-style SQL
+function we should be skipping parse analysis as well.
+
+But wait: HEAD takes
+Time: 6632.709 ms (00:06.633)
+to do the same thing.  So somehow the new-style SQL function
+stuff is very materially slower in this use-case, with or
+without this patch.  I do not understand why.
+
+Definitely some performance investigation needs to be done here.
+Even without cross-query plan caching, I don't see why the
+patch isn't better than it is.  It ought to be at least
+competitive with the unpatched code.
+
+(I've not read the v5 patch yet, so I have no theories.)
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-03 22:08:45
+Message-ID: <464677.1738620525@sss.pgh.pa.us>
+
+I wrote:
+> But wait: HEAD takes
+> Time: 6632.709 ms (00:06.633)
+> to do the same thing.  So somehow the new-style SQL function
+> stuff is very materially slower in this use-case, with or
+> without this patch.  I do not understand why.
+
+"perf" tells me that in the fx3 test, a full third of the runtime
+is spent inside stringToNode(), with about three-quarters of that
+going into pg_strtok().  This makes no sense to me: we'll be reading
+the prosqlbody of fx3(), sure, but that's not enormously long (about
+1200 bytes).  And pg_strtok() doesn't look remarkably slow.  There's
+no way this should be taking more time than raw parsing + parse
+analysis, even for such a trivial query as "select $1 + $1".
+
+There's been some talk of getting rid of our existing nodetree
+storage format in favor of something more efficient.  Maybe we
+should put a higher priority on getting that done.  But anyway,
+that seems orthogonal to the current patch.
+
+> Even without cross-query plan caching, I don't see why the
+> patch isn't better than it is.  It ought to be at least
+> competitive with the unpatched code.
+
+This remains true.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Alexander Pyhalov <a(dot)pyhalov(at)postgrespro(dot)ru>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-14 15:11:47
+Message-ID: <1fc18af56d5fb27bf3e153ffaa2ed70d@postgrespro.ru>
+
+Hi, folks.
+
+I've looked through performance and found that most performance issues
+was caused by CachedPlanSource machinery itself. At least, a lot of it.
+And so decided to go along and implement plan cache for sql functions.
+I'm not sure that it's clean enough, but at least it seems to be
+working. While working at it I've found issues in
+RevalidateCachedQuery() and fixed them. What have changed:
+- now plans are released after execution;
+- revalidation now takes locks on analyzed_tree;
+- query tree is copied prior to analyzing in RevalidateCachedQuery();
+- queryTree_list in SQLFunctionCache is no necessary and so has gone.
+
+Now sql functions plans are actually saved. The most of it is a
+simplified version of plpgsql plan cache. Perhaps, I've missed
+something.
+We have some cases when we don't save CachedPlanSource for future use.
+One case is for trigger functions (pl_comp.c has some logic to handle
+them specially, and I didn't want to introduce it so far). Another (more
+interesting) issue is invalidation. SQL functions have a feature of
+rewriting query when targetlist doesn't match function call context. I
+haven't thought this through carefully during last patch version, but
+luckily got some tests, which showed this behavior. When compiled with
+RANDOMIZE_ALLOCATED_MEMORY, the following test case dumped core (because
+after invalidation executor got "name" fields, but expected text):
+
+create table t (nspname text, tname  text);
+
+CREATE OR REPLACE FUNCTION get_basic_attributes_from_pg_tables(
+_schemaname name, _tablename name)
+  RETURNS TABLE(tname text, tablespace text, owner text)
+  LANGUAGE sql
+AS $function$
+     SELECT
+         schemaname || '.' || tablename AS "full name",
+         tablespace                     AS "tablespace",
+         tableowner                     AS "tableowner"
+     FROM pg_tables
+     WHERE pg_tables.schemaname = _schemaname AND pg_tables.tablename =
+_tablename
+     ORDER BY 1;
+$function$;
+
+create or replace function trg_func() RETURNS TRIGGER
+AS
+$$
+declare
+     t record;
+begin
+   FOR t IN (SELECT * FROM
+get_basic_attributes_from_pg_tables(new.nspname, new.tname)) LOOP
+     RAISE WARNING '"% % %"', t.owner, t.tablespace, t.tname;
+   END LOOP;
+   RETURN NEW;
+END
+$$ LANGUAGE PLPGSQL;
+
+create trigger t_ins_t AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION
+trg_func();
+
+set debug_discard_caches to 1;
+insert into t values('pg_catalog', 'pg_class');
+
+It's harder to achieve this without permanent cache (harder to trigger
+revalidation), but it's still possible.
+
+What happened here is that during revalidation query plan was rebuilt,
+but modifications to query tree, made  by check_sql_fn_retval() , were
+lost.
+
+To fix this issue:
+1) We avoid caching modified plans (and check_sql_fn_retval() now
+reports if it touched a query tree);
+2) For non-cached plans we still need a hack (callback) into
+CachedPlanSource to rebuild query tree if invalidation happens. This
+callback rebuilds query tree, using check_sql_fn_retval(). We sure that
+callback parameters, specifying actual function return type, should not
+be recalculated, as such plans can appear only during one function
+execution and are not reused.
+3) To prove that result type was not changed between plans execution, we
+build plans with fixed_result = true.
+4) When we get saved plan, prior to using it, we check that result tlist
+matches the one built while planning function execution. Otherwise, we
+recreate CachedPlanSource.
+
+Well, it appeared more complicated than I've expected, but now it seems
+simple SQL functions have much better performance.
+
+create or replace function fx(int) returns int as $$ select $1 + $1; $$
+language sql immutable;
+create or replace function fx2(int) returns int as $$ select 2 * $1; $$
+language sql immutable;
+create or replace function fx3 (int) returns int immutable begin atomic
+select $1 + $1; end;
+create or replace function fx4(int) returns numeric as $$ select $1 +
+$1; $$ language sql immutable;
+
+-- sql function
+do $$
+begin
+   for i in 1..1000000 loop
+     perform fx((random()*100)::int);
+   end loop;
+end;
+$$;
+Time: 3008.869 ms (00:03.009)
+
+-- dynamic SQL
+do
+$$ begin
+   for i in 1..1000000 loop
+     execute 'select $1 + $1' using (random()*100)::int;
+   end loop;
+end;
+$$;
+Time: 4915.295 ms (00:04.915)do $$
+
+-- pre-parsed function
+begin
+   for i in 1..1000000 loop
+     perform fx3((random()*100)::int);
+   end loop;
+end;
+$$;
+Time: 2992.166 ms (00:02.992)
+
+-- no plan caching due to need in fixing target list:
+do $$
+begin
+   for i in 1..1000000 loop
+     perform fx4((random()*100)::int);
+   end loop;
+end;
+$$;
+Time: 11020.820 ms (00:11.021)
+
+--
+Best regards,
+Alexander Pyhalov,
+Postgres Professional
+<!-- horizontal-rule -->
+
+From: Pavel Stehule <pavel(dot)stehule(at)gmail(dot)com>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-26 19:34:42
+Message-ID: <CAFj8pRD-JcaGCktoWqGTt7TEb1zgENajVQwuhbHFfSMRH7+XPw@mail.gmail.com>
+
+hI
+
+I can confirm 60% speedup for execution of function fx and fx3 - both
+functions are very primitive, so for real code the benefit can be higher
+
+Unfortunately, there is about 5% slowdown for inlined code, and for just
+plpgsql code too.
+
+I tested fx4
+
+create or replace function fx4(int) returns int immutable as $$ begin
+return $1 + $1; end $$ language plpgsql;
+
+and fx2
+
+create or replace function fx2(int) returns int as $$ select 2 * $1; $$
+language sql immutable;
+
+and execution of patched code is about 5% slower. It is strange so this
+patch has a negative impact on plpgsql execution.
+
+Regards
+
+Pavel
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-27 19:52:40
+Message-ID: <2610566.1740685960@sss.pgh.pa.us>
+
+Pavel Stehule <pavel(dot)stehule(at)gmail(dot)com> writes:
+> čt 27. 2. 2025 v 13:25 odesílatel Alexander Pyhalov <
+> a(dot)pyhalov(at)postgrespro(dot)ru> napsal:
+>>> Unfortunately, there is about 5% slowdown for inlined code, and for
+>>> just plpgsql code too.
+
+>> Hi. I've tried to reproduce slowdown and couldn't.
+
+> I'll try to get profiles.
+
+I tried to reproduce this too.  What I got on my usual development
+workstation (RHEL8/gcc 8.5.0 on x86_64) was:
+
+fx2 example: v6 patch about 2.4% slower than HEAD
+fx4 example: v6 patch about 7.3% slower than HEAD
+
+I was quite concerned after that result, but then I tried it on
+another machine (macOS/clang 16.0.0 on Apple M1) and got:
+
+fx2 example: v6 patch about 0.2% slower than HEAD
+fx4 example: v6 patch about 0.7% faster than HEAD
+
+(These are average-of-three-runs tests on --disable-cassert
+builds; I trust you guys were not doing performance tests on
+assert-enabled builds?)
+
+So taken together, our results are all over the map, anywhere
+from 7% speedup to 7% slowdown.  My usual rule of thumb is that
+you can see up to 2% variation in this kind of microbenchmark even
+when "nothing has changed", just due to random build details like
+whether critical loops cross a cacheline or not.  7% is pretty
+well above that threshold, but maybe it's just random build
+variation anyway.
+
+Furthermore, since neither example involves functions.c at all
+(fx2 would be inlined, and fx4 isn't SQL-language), it's hard
+to see how the patch would directly affect either example unless
+it were adding overhead to plancache.c.  And I don't see any
+changes there that would amount to meaningful overhead for the
+existing use-case with a raw parse tree.
+
+So right at the moment I'm inclined to write this off as
+measurement noise.  Perhaps it'd be worth checking a few
+more platforms, though.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Pavel Stehule <pavel(dot)stehule(at)gmail(dot)com>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-27 20:01:50
+Message-ID: <CAFj8pRCGGsEhomePYc_xQTw-kRBqVxgAA0EkQPePFaBOH6AOFw@mail.gmail.com>
+
+čt 27. 2. 2025 v 20:52 odesílatel Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us> napsal:
+
+> Pavel Stehule <pavel(dot)stehule(at)gmail(dot)com> writes:
+> > čt 27. 2. 2025 v 13:25 odesílatel Alexander Pyhalov <
+> > a(dot)pyhalov(at)postgrespro(dot)ru> napsal:
+> >>> Unfortunately, there is about 5% slowdown for inlined code, and for
+> >>> just plpgsql code too.
+>
+> >> Hi. I've tried to reproduce slowdown and couldn't.
+>
+> > I'll try to get profiles.
+>
+> I tried to reproduce this too.  What I got on my usual development
+> workstation (RHEL8/gcc 8.5.0 on x86_64) was:
+>
+> fx2 example: v6 patch about 2.4% slower than HEAD
+> fx4 example: v6 patch about 7.3% slower than HEAD
+>
+> I was quite concerned after that result, but then I tried it on
+> another machine (macOS/clang 16.0.0 on Apple M1) and got:
+>
+> fx2 example: v6 patch about 0.2% slower than HEAD
+> fx4 example: v6 patch about 0.7% faster than HEAD
+>
+> (These are average-of-three-runs tests on --disable-cassert
+> builds; I trust you guys were not doing performance tests on
+> assert-enabled builds?)
+>
+> So taken together, our results are all over the map, anywhere
+> from 7% speedup to 7% slowdown.  My usual rule of thumb is that
+>
+
+Where do you see 7% speedup? Few lines up you wrote 0.7% faster.
+
+you can see up to 2% variation in this kind of microbenchmark even
+> when "nothing has changed", just due to random build details like
+> whether critical loops cross a cacheline or not.  7% is pretty
+> well above that threshold, but maybe it's just random build
+> variation anyway.
+>
+> Furthermore, since neither example involves functions.c at all
+> (fx2 would be inlined, and fx4 isn't SQL-language), it's hard
+> to see how the patch would directly affect either example unless
+> it were adding overhead to plancache.c.  And I don't see any
+> changes there that would amount to meaningful overhead for the
+> existing use-case with a raw parse tree.
+>
+> So right at the moment I'm inclined to write this off as
+> measurement noise.  Perhaps it'd be worth checking a few
+> more platforms, though.
+>
+>                         regards, tom lane
+>
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-02-27 20:40:57
+Message-ID: <2615770.1740688857@sss.pgh.pa.us>
+
+Alexander Pyhalov <a(dot)pyhalov(at)postgrespro(dot)ru> writes:
+> Now sql functions plans are actually saved. The most of it is a
+> simplified version of plpgsql plan cache. Perhaps, I've missed
+> something.
+
+A couple of thoughts about v6:
+
+* I don't think it's okay to just summarily do this:
+
+			/* It's stale; unlink and delete */
+			fcinfo->flinfo->fn_extra = NULL;
+			MemoryContextDelete(fcache->fcontext);
+			fcache = NULL;
+
+when fmgr_sql sees that the cache is stale.  If we're
+doing a nested call of a recursive SQL function, this'd be
+cutting the legs out from under the outer recursion level.
+plpgsql goes to some lengths to do reference-counting of
+function cache entries, and I think you need the same here.
+
+* I don't like much of anything about 0004.  It's messy and it
+gives up all the benefit of plan caching in some pretty-common
+cases (anywhere where the user was sloppy about what data type
+is being returned).  I wonder if we couldn't solve that with
+more finesse by applying check_sql_fn_retval() to the query tree
+after parse analysis, but before we hand it to plancache.c?
+This is different from what happens now because we'd be applying
+it before not after query rewrite, but I don't think that
+query rewrite ever changes the targetlist results.  Another
+point is that the resultTargetList output might change subtly,
+but I don't think we care there either: I believe we only examine
+that output for its result data types and resjunk markers.
+(This is nonobvious and inadequately documented, but for sure we
+couldn't try to execute that tlist --- it's never passed through
+the planner.)
+
+* One diff that caught my eye was
+
+-	if (!ActiveSnapshotSet() &&
+-		plansource->raw_parse_tree &&
+-		analyze_requires_snapshot(plansource->raw_parse_tree))
++	if (!ActiveSnapshotSet() && StmtPlanRequiresRevalidation(plansource))
+
+Because StmtPlanRequiresRevalidation uses
+stmt_requires_parse_analysis, this is basically throwing away the
+distinction between stmt_requires_parse_analysis and
+analyze_requires_snapshot.  I do not think that's okay, for the
+reasons explained in analyze_requires_snapshot.  We should expend the
+additional notational overhead to keep those things separate.
+
+* I'm also not thrilled by teaching StmtPlanRequiresRevalidation
+how to do something equivalent to stmt_requires_parse_analysis for
+Query trees.  The entire point of the current division of labor is
+for it *not* to know that, but keep the knowledge of the properties
+of different statement types in parser/analyze.c.  So it looks to me
+like we need to add a function to parser/analyze.c that does this.
+Not quite sure what to call it though.
+querytree_requires_parse_analysis() would be a weird name, because
+if it's a Query tree then it's already been through parse analysis.
+Maybe querytree_requires_revalidation()?
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-03-29 14:08:49
+Message-ID: <2691107.1743257329@sss.pgh.pa.us>
+
+Alexander Pyhalov <a(dot)pyhalov(at)postgrespro(dot)ru> writes:
+> After writing some comments, looking at it once again, I've found that
+> one assumption is wrong - function can be discarded from cache during
+> its execution.
+
+Yeah.  You really need a use-count on the shared cache object.
+
+I've been working on pulling out plpgsql's code that manages its
+function cache into a new module that can be shared with functions.c.
+That code is quite battle-tested and I don't see a good argument
+for reinventing the logic.  It's not fit to share yet, but I hope
+to have something in a day or so.
+
+> Also one interesting note is as we don't use raw_parse_tree, it seems we
+> don't need plansource->parserSetup and plansource->parserSetupArg. It
+> seems we can avoid caching complete parse info.
+
+Well, you do need those when dealing with an old-style function (raw
+parse trees).
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-03-30 16:10:17
+Message-ID: <3605427.1743351017@sss.pgh.pa.us>
+
+I spent some time reading and reworking this code, and have
+arrived at a patch set that I'm pretty happy with.  I'm not
+sure it's quite committable but it's close:
+
+0001: Same as in v8, extend plancache.c to allow caching
+starting from a Query.
+
+0002: Add a post-rewrite callback hook in plancache.c.  There
+is no chance of getting check_sql_fn_retval to work correctly
+without that in the raw-parsetree case: we can't apply the
+transformation on what goes into the plancache, and we have
+to be able to re-apply it if plancache regenerates the plan
+from the raw parse trees.
+
+0003: As I mentioned yesterday, I think we should use the same
+cache management logic that plpgsql does, and the best way for
+that to happen is to share code.  So this invents a new module
+"funccache" that extracts the logic plpgsql was using.  I did
+have to add one feature that plpgsql doesn't have, to allow
+part of the cache key to be the output rowtype.  Otherwise
+cases like this one from rangefuncs.sql won't work:
+
+select * from array_to_set(array['one', 'two']) as t(f1 int,f2 text);
+select * from array_to_set(array['one', 'two']) as t(f1 numeric(4,2),f2 text);
+
+These have to have separate cached plans because check_sql_fn_retval
+will modify the plans differently.
+
+0004: Restructure check_sql_fn_retval so that we can use it in the
+callback hook envisioned in 0002.  There's an edge-case semantics
+change as explained in the commit message; perhaps that will be
+controversial?
+
+0005: This extracts the RLS test case you had and commits it
+with the old non-failing behavior, just so that we can see that
+the new code does it differently.  (I didn't adopt your test
+from rules.sql, because AFAICS it works the same with or without
+this patch set.  What was the point of that one again?)
+
+0006: The guts of the patch.  I couldn't break this down any
+further.
+
+One big difference from what you had is that there is only one path
+of control: we always use the plan cache.  The hack you had to not
+use it for triggers was only needed because you didn't include the
+right cache key items to distinguish different trigger usages, but
+the code coming from plpgsql has that right.
+
+Also, the memory management is done a bit differently.  The
+"fcontext" memory context holding the SQLFunctionCache struct is
+now discarded at the end of each execution of the SQL function,
+which considerably alleviates worries about leaking memory there.
+I invented a small "SQLFunctionLink" struct that is what fn_extra
+points at, and it survives as long as the FmgrInfo does, so that's
+what saves us from redoing hash key computations in most cases.
+
+I also moved some code around -- notably, init_execution_state now
+builds plans for only one CachedPlanState at a time, and we don't
+try to construct the output JunkFilter until we plan the last
+CachedPlanState.  Because of this change, there's no longer a List
+of execution_state sublists, but only a sublist matching the
+current CachedPlan.  We track where we are in the function using
+an integer counter of the CachedPlanStates instead.
+
+There's more stuff that could be done, but I feel that all of this
+could be left for later:
+
+* I really wanted to do what I mentioned upthread and change things
+so we don't even parse the later queries until we've executed the
+ones before that.  However that seems to be a bit of a mess to
+make happen, and the patch is large/complex enough already.
+
+* The execution_state sublist business seems quite vestigial now:
+we could probably drop it in favor of one set of those fields and
+a counter.  But that would involve a lot of notational churn,
+much of it in code that doesn't need changes otherwise, and in
+the end it would not buy much except removing a tiny amount of
+transient space usage.  Maybe some other day.
+
+* There's some duplication of effort between cache key computation
+and the callers, particularly that for SQL functions we end up
+doing get_call_result_type() twice during the initial call.
+This could probably be fixed with more refactoring, but it's not
+really expensive enough to get too excited about.
+
+I redid Pavel's tests from [1], and got these results in
+non-assert builds:
+
+	master		v10 patch
+fx:	50077.251 ms	21221.104 ms
+fx2:	8578.874 ms	8576.935 ms
+fx3:	66331.186 ms	21173.215 ms
+fx4:	56233.003 ms	22757.320 ms
+fx5:	13248.177 ms	12370.693 ms
+fx6:	13103.840 ms	12245.266 ms
+
+We get substantial wins on all of fx, fx3, fx4.  fx2 is the
+case that gets inlined and never reaches functions.c, so the
+lack of change there is expected.  What I found odd is that
+I saw a small speedup (~6%) on fx5 and fx6; those functions
+are in plpgsql so they really shouldn't change either.
+The only thing I can think of is that I made the hash key
+computation a tiny bit faster by omitting unused argtypes[]
+entries.  That does avoid hashing several hundred bytes
+typically, but it's hard to believe it'd amount to any
+visible savings overall.
+
+Anyway, PFA v10.
+
+			regards, tom lane
+
+[1] https://www.postgresql.org/message-id/CAFj8pRDWDeF2cC%2BpCjLHJno7KnK5kdtjYN-f933RHS7UneArFw%40mail.gmail.com
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-03-31 23:29:05
+Message-ID: <248291.1743463745@sss.pgh.pa.us>
+
+I wrote:
+> There's more stuff that could be done, but I feel that all of this
+> could be left for later:
+> * I really wanted to do what I mentioned upthread and change things
+> so we don't even parse the later queries until we've executed the
+> ones before that.  However that seems to be a bit of a mess to
+> make happen, and the patch is large/complex enough already.
+
+I felt more regret about that decision after reading the discussion
+at [1] and realizing that we already moved those goalposts part way.
+For example, historically this fails:
+
+set check_function_bodies to off;
+
+create or replace function create_and_insert() returns void
+language sql as $$
+create table t1 (f1 int);
+insert into t1 values (1.2);
+$$;
+
+select create_and_insert();
+
+You get "ERROR: relation "t1" does not exist" because we try to
+parse-analyze the INSERT before the CREATE has been executed.
+That's still true with patch v10.  However, consider this:
+
+create table t1 (f1 int);
+
+create or replace function alter_and_insert() returns void
+language sql as $$
+alter table t1 alter column f1 type numeric;
+insert into t1 values (1.2);
+$$;
+
+select alter_and_insert();
+
+Historically that fails with
+
+ERROR:  table row type and query-specified row type do not match
+DETAIL:  Table has type numeric at ordinal position 1, but query expects integer.
+CONTEXT:  SQL function "alter_and_insert" statement 2
+
+because we built a plan for the INSERT before executing the ALTER.
+However, with v10 it works!  The INSERT is parse-analyzed against the
+old table definition, but that's close enough that we can successfully
+make a CachedPlanSource.  Then when we come to execute the INSERT,
+the plancache notices that what it has is already invalidated,
+so it re-does everything and the correct data type is used.
+
+So that left me quite unsatisfied.  It's not great to modify edge-case
+semantics a little bit and then come back and modify them some more in
+the next release; better for it to all happen at once.  Besides which,
+it'd be quite difficult to document v10's behavior in a fashion that
+makes any sense to users.  I'd abandoned the idea of delaying parse
+analysis over the weekend because time was running out and I had
+enough things to worry about, but I resolved to take another look.
+And it turns out not to be very hard at all to get there from where
+we were in v10: we already did 90% of the restructuring needed to
+do the processing incrementally.  The main missing thing is we need
+someplace to stash the raw parse trees or Queries we got from pg_proc
+until we are ready to do the analyze-rewrite-and-make-a-cached-plan
+business for them.  I had already had the idea of making a second
+context inside the SQLFunctionHashEntry to keep those trees in
+until we don't need them anymore (which we don't once the last
+CachedPlanSource is made).  So that part wasn't hard.  I then
+discovered that the error reporting needed some tweaking, which
+wasn't hard either.
+
+So attached is v11.  0001-0006 are identical to v10, and then
+0007 is the delta.  (I'd plan to squash that in final commit,
+but I thought it'd be easier to review this way.)
+
+Compared to v10, this means that parse analysis work as well as
+planning work is done in fcontext, so there's a little bit more
+temporary leakage during the first run of a lazy-evaluation SRF.
+I still think that this is not going to amount to anything worth
+worrying about, but maybe it slightly raises the interest level
+of not doing everything in fcontext.
+
+Another point is that the order of the subroutines in functions.c
+is starting to feel rather random.  I left them like this to
+minimize the amount of pure code motion involved in 0007, but
+I'm tempted to rearrange them into something closer to
+order-of-execution before final commit.
+
+Anyway, I feel pretty good about this patch now and am quite content
+to stop here for PG 18.
+
+			regards, tom lane
+
+[1] https://www.postgresql.org/message-id/flat/4115257.1743441667%40sss.pgh.pa.us#ae47bbce3b234245c530ad06eb819d8c
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-04-02 18:09:16
+Message-ID: <1101294.1743617356@sss.pgh.pa.us>
+
+I wrote:
+> Anyway, I feel pretty good about this patch now and am quite content
+> to stop here for PG 18.
+
+Since feature freeze is fast approaching, I did a tiny bit more
+cosmetic work on this patchset and then pushed it.  (There's still
+plenty of time for adjustments if you have further comments.)
+
+Thanks for working on this!  This is something I've wanted to see
+done ever since we invented plancache.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Alexander Lakhin <exclusion(at)gmail(dot)com>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-04-03 19:00:00
+Message-ID: <0fde377a-3870-4d18-946a-ce008ee5bb88@gmail.com>
+
+Hello Tom,
+
+02.04.2025 21:09, Tom Lane wrote:
+> Since feature freeze is fast approaching, I did a tiny bit more
+> cosmetic work on this patchset and then pushed it.  (There's still
+> plenty of time for adjustments if you have further comments.)
+
+I've discovered that starting from 0dca5d68d, the following query:
+CREATE FUNCTION f(x anyelement) RETURNS anyarray AS '' LANGUAGE SQL;
+SELECT f(0);
+
+triggers:
+TRAP: failed Assert("fcache->func->rettype == VOIDOID"), File: "functions.c", Line: 1737, PID: 3784779
+
+On 0dca5d68d~1, it raises:
+ERROR:  return type mismatch in function declared to return integer[]
+DETAIL:  Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.
+CONTEXT:  SQL function "f" during startup
+
+Best regards,
+Alexander Lakhin
+Neon (https://neon.tech)
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-04-03 19:13:50
+Message-ID: <1454289.1743707630@sss.pgh.pa.us>
+
+Alexander Lakhin <exclusion(at)gmail(dot)com> writes:
+> I've discovered that starting from 0dca5d68d, the following query:
+> CREATE FUNCTION f(x anyelement) RETURNS anyarray AS '' LANGUAGE SQL;
+> SELECT f(0);
+
+> triggers:
+> TRAP: failed Assert("fcache->func->rettype == VOIDOID"), File: "functions.c", Line: 1737, PID: 3784779
+
+Drat.  I thought I'd tested the empty-function-body case, but
+evidently that was a few changes too far back.  Will fix,
+thanks for catching it.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-04-09 06:19:22
+Message-ID: <136163.1744179562@sss.pgh.pa.us>
+
+In the department of no-good-deed-goes-unpunished ...
+
+I noticed that avocet and trilobite (two of our CLOBBER_CACHE_ALWAYS
+animals) have started to fail on the deadlock-parallel isolation
+test, with symptoms that look like they're timing out.  Poking at
+it here with a somewhat faster machine (a Mac M4), I see that under
+debug_discard_caches=1 that test went from
+
+ok 27        - deadlock-parallel                       26362 ms
+
+immediately before commit 0dca5d68d to
+
+ok 27        - deadlock-parallel                      267869 ms
+
+immediately after.  This is evidently because the test involves a lot
+of evaluations of an intentionally-not-inline-able SQL function.
+Previously we cached the plans for that function for the life of the
+outer query, but now they're getting clobbered and rebuilt each time.
+
+This is not wrong; the wrong behavior was hanging onto a
+potentially-obsolete plan.  But it's pretty unfortunate for the
+runtime of this test under debug_discard_caches=1.
+
+The simplest fix is to force that test to use debug_discard_caches=0,
+but I don't love that answer.  Anybody have a better idea?
+
+It looks like the runtime of the infinite_recurse test on these
+animals has taken a hit too for the same reason, and there may be
+other places.
+
+			regards, tom lane
+<!-- horizontal-rule -->
+
+From: Tom Lane <tgl(at)sss(dot)pgh(dot)pa(dot)us>
+Subject: Re: SQLFunctionCache and generic plans
+Date: 2025-04-09 21:01:56
+Message-ID: <327807.1744232516@sss.pgh.pa.us>
+
+I wrote:
+> I noticed that avocet and trilobite (two of our CLOBBER_CACHE_ALWAYS
+> animals) have started to fail on the deadlock-parallel isolation
+> test, with symptoms that look like they're timing out.
+> ...
+> The simplest fix is to force that test to use debug_discard_caches=0,
+> but I don't love that answer.  Anybody have a better idea?
+
+I thought of a better way: we can bypass the need to use a non-inlined
+SQL function by declaring internal-language aliases for the
+auxiliary-lock functions that are falsely marked parallel-safe.
+It's a little bit ugly (see [1]) but I think it beats not running
+this test under debug_discard_caches at all.
+
+			regards, tom lane
+
+[1] https://git.postgresql.org/gitweb/?p=postgresql.git;a=commitdiff;h=837cc73af29cd9c63515a6f2a36f54dd703a3a3f
