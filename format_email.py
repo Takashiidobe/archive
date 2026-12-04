@@ -34,14 +34,33 @@ DIFFSTAT_RE = re.compile(
 MULTI_COL_RE = re.compile(r"[^\s.?!,):] {3,}\S")
 HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{6,}")
 DMESG_RE = re.compile(r"^\[\s*\d+\.\d+\]")
-PSQL_PROMPT_RE = re.compile(r"^\s*[\w.-]+=[#>]\s+\S")
+PSQL_PROMPT_RE = re.compile(r"^\s*[\w.-]+(?:=[#>]|[-('\"$]#)\s+\S")
+PSQL_TABLE_SEP_RE = re.compile(r"^\s*(?:-\[\s*RECORD\s+\d+\s*\]-*)?-{2,}(?:\+-{2,})+\s*$")
+PSQL_ONE_COL_SEP_RE = re.compile(r"^\s*-{3,}\s*$")
+PSQL_ROW_COUNT_RE = re.compile(r"^\(\d+\s+rows?\)$")
 EXPLAIN_LINE_RE = re.compile(
     r"(?:\(cost=\d+\.\d+\.\.\d+\.\d+|rows=\d+\s+width=\d+\)|\(actual time=\d+\.\d+|^\s*->\s+\S|^\s*(?:Planning|Execution)\s+[Tt]ime:\s+\d+|^\(\d+\s+rows?\)$|^\s+(?:Sort Key|Presorted Key|Group Key|Grouping Sets|Output|Filter|Join Filter|One-Time Filter|Hash Cond|Merge Cond|Index Cond|Recheck Cond|TID Cond|Order By|Function Call|Disabled(?: Nodes?)?|Buffers|I/O Timings|Buckets|Batches|Heap Fetches|Rows Removed by [\w ]+|Workers(?: Planned| Launched)?|InitPlan|SubPlan|CTE)\b|^(?:Disabled Planner Settings|Disabled Node Violations|Settings):)"
 )
 SQL_LINE_RE = re.compile(
-    r"^\s*(?:SELECT\s+(?:\*|[\w.\"'`]+\s*(?:,|FROM\b))|INSERT\s+INTO\s+|UPDATE\s+[\w.\"]+\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|INDEX|UNIQUE\s+INDEX|VIEW|MATERIALIZED\s+VIEW|FUNCTION|TRIGGER|TYPE|SCHEMA|EXTENSION)\b|ALTER\s+(?:TABLE|INDEX|SYSTEM|DATABASE)\b|DROP\s+(?:TABLE|INDEX|VIEW|FUNCTION|TYPE)\b|EXPLAIN\s+(?:ANALYZE|VERBOSE|\(|SELECT|INSERT|UPDATE|DELETE|WITH)\b|WITH\s+(?:RECURSIVE\s+)?\w+\s+(?:AS\b|\()|VALUES\s*\(|\(\s*SELECT\s+|(?:UNION|INTERSECT|EXCEPT)(?:\s+ALL)?\s*$)",
+    r"^\s*(?:SELECT\s+(?:\*|[\w.\"'`]+\s*(?:,|FROM\b)|[a-z_]\w*\s*\([^)]*\)(?:\s*(?:,|FROM\b|;|\s+AS\b)))|INSERT\s+INTO\s+|UPDATE\s+[\w.\"]+\s+SET\s+|DELETE\s+FROM\s+|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|INDEX|UNIQUE\s+INDEX|VIEW|MATERIALIZED\s+VIEW|FUNCTION|PROCEDURE|TRIGGER|TYPE|SCHEMA|EXTENSION|DOMAIN|SEQUENCE|AGGREGATE|OPERATOR|ROLE|USER|POLICY|RULE|STATISTICS|PUBLICATION|SUBSCRIPTION)\b|ALTER\s+(?:TABLE|INDEX|SYSTEM|DATABASE|FUNCTION|VIEW|TYPE|SCHEMA|SEQUENCE|ROLE|USER)\b|DROP\s+(?:TABLE|INDEX|VIEW|MATERIALIZED\s+VIEW|FUNCTION|PROCEDURE|TRIGGER|TYPE|SCHEMA|EXTENSION)\b|EXPLAIN\s+(?:ANALYZE|VERBOSE|\(|SELECT|INSERT|UPDATE|DELETE|WITH)\b|WITH\s+(?:RECURSIVE\s+)?\w+\s+(?:AS\b|\()|VALUES\s*\(|\(\s*SELECT\s+|(?:UNION|INTERSECT|EXCEPT)(?:\s+ALL)?\s*$|DO\s+\$[A-Za-z_]*\$|SET\s+(?:LOCAL\s+|SESSION\s+)?[\w.]+\s*(?:=|TO)\s*\S|(?:BEGIN|COMMIT|ROLLBACK)(?:\s+(?:TRANSACTION|WORK))?\s*;)",
     re.IGNORECASE,
 )
+_DOLLAR_QUOTE_RE = re.compile(r"\$[A-Za-z_]*\$")
+_SQL_UPPER_KW_RE = re.compile(
+    r"^\s*(?:FROM|WHERE|AND|OR|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|FETCH|FOR\s+(?:UPDATE|SHARE|NO\s+KEY|KEY)|WINDOW|(?:(?:INNER|LEFT|RIGHT|FULL|CROSS|NATURAL)\s+)?(?:OUTER\s+)?JOIN|ON|USING|UNION|INTERSECT|EXCEPT|RETURNING|INTO|VALUES|SET|AS|WHEN|THEN|ELSE|ELSIF|CASE|END(?:\s+(?:IF|LOOP|CASE))?|RETURNS|LANGUAGE\s+\w+|IMMUTABLE|STABLE|VOLATILE|STRICT|SECURITY\s+(?:DEFINER|INVOKER)|PARALLEL\s+(?:SAFE|UNSAFE|RESTRICTED)|COST\s+\d+|ROWS\s+\d+|DECLARE|BEGIN|PERFORM|RETURN|RAISE|IF|LOOP|WHILE|FOR|FOREACH|EXIT|CONTINUE|EXCEPTION|EXECUTE|OPEN|CLOSE|GET\s+DIAGNOSTICS|NULL\s*;)\b"
+)
+_SQL_LOWER_KW_RE = re.compile(
+    r"^\s+(?:from|where|and|or|group\s+by|order\s+by|having|limit|offset|fetch|for\s+(?:update|share|no\s+key|key)|window|(?:(?:inner|left|right|full|cross|natural)\s+)?(?:outer\s+)?join|on|using|union|intersect|except|returning|into|values|set|as|when|then|else|elsif|case|end(?:\s+(?:if|loop|case))?|returns|language\s+\w+|immutable|stable|volatile|strict|security\s+(?:definer|invoker)|parallel\s+(?:safe|unsafe|restricted)|cost\s+\d+|rows\s+\d+|declare|begin|perform|return|raise|if|loop|while|for|foreach|exit|continue|exception|execute|open|close|get\s+diagnostics|null\s*;)\b",
+    re.IGNORECASE,
+)
+_SQL_UNAMBIGUOUS_KW_RE = re.compile(
+    r"^\s*(?:RETURNS\s+\w+|LANGUAGE\s+\w+|DECLARE\b|PERFORM\b|ELSIF\b|FOREACH\b|RETURNING\b|GROUP\s+BY\b|ORDER\s+BY\b|(?:INNER|LEFT|RIGHT|FULL|CROSS)\s+JOIN\b|\$[A-Za-z_]*\$)",
+    re.IGNORECASE,
+)
+_PSQL_TAG_RE = re.compile(
+    r"^(?:SET|RESET|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|CREATE \w+(?: \w+)?|DROP \w+(?: \w+)?|ALTER \w+(?: \w+)?|INSERT \d+ \d+|UPDATE \d+|DELETE \d+|SELECT \d+|COPY \d+|MOVE \d+|FETCH \d+|VACUUM|ANALYZE|EXPLAIN|GRANT|REVOKE|TRUNCATE|COMMENT|DO)$"
+)
+_PG_MSG_RE = re.compile(r"^(?:DEBUG|INFO|NOTICE|WARNING|ERROR|FATAL|PANIC|DETAIL|HINT|CONTEXT|STATEMENT|QUERY|LINE \d+):\s+")
 LOG_OR_DIAG_RE = re.compile(
     r"(?:^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?\b|^[\w./-]+:\d+(?::\d+)?:\s+(?:runtime error|fatal error|error|warning|note):|^[\w./-]+:\s*line\s+\d+:|^SUMMARY:\s+\w+Sanitizer:|^[a-z_]\w*\([^)]*\)\s*=\s*-?\d+\b|^\+\+\+\s+exited\s+with\s+\d+\s+\+\+\+|^GPL Ghostscript \d)"
 )
@@ -273,6 +292,7 @@ def _has_strong_pre_signal(line):
         MULTI_COL_RE.search(line)
         or DMESG_RE.match(line)
         or EXPLAIN_LINE_RE.search(line)
+        or PSQL_PROMPT_RE.match(line)
         or SQL_LINE_RE.match(line)
         or LOG_OR_DIAG_RE.match(line)
         or SHELL_LINE_RE.match(line)
@@ -435,6 +455,30 @@ def _is_wrap_continuation(prev, cur, lenient=False):
         return False
     width = 68 if lenient else 78
     return len(prev.rstrip()) + 1 + len(cur.split()[0]) >= width
+
+
+def _unclosed_dollar_quote(lines):
+    """Return the active PostgreSQL dollar-quote delimiter (e.g. '$$'), or None."""
+    active = None
+    for line in lines:
+        for m in _DOLLAR_QUOTE_RE.finditer(line):
+            tag = m.group(0)
+            if active is None:
+                active = tag
+            elif tag == active:
+                active = None
+    return active
+
+
+def _is_sql_continuation(cur):
+    """Return True if cur looks like a continuation line of a SQL/PLpgSQL statement."""
+    if _SQL_UPPER_KW_RE.match(cur) or _SQL_UNAMBIGUOUS_KW_RE.match(cur):
+        return True
+    if _SQL_LOWER_KW_RE.match(cur) and not cur.rstrip().endswith((".", "?", "!")):
+        return True
+    if re.match(r"^\s*--\s+\S", cur):
+        return True
+    return False
 
 
 def _split_signature(lines):
@@ -677,6 +721,17 @@ class EmailParser:
                 nb = self.peek(nb_off)
                 if nb.startswith(("    ", "\t")) or re.match(r"^\s*\};?\s*$", nb):
                     return True
+        # Lookahead: psql multi-column table header (e.g. ' col1 | col2') before '---+---' separator
+        if nxt is not None and "|" in line and PSQL_TABLE_SEP_RE.match(nxt):
+            return True
+        # Lookahead: psql 1-column table header (e.g. ' pg_typeof') before '---' separator and '(N rows)'
+        if nxt is not None and line.startswith(" ") and PSQL_ONE_COL_SEP_RE.match(nxt):
+            for k in range(offset + 2, min(offset + 25, self.n - self.pos)):
+                peek_k = self.peek(k)
+                if not peek_k.strip():
+                    break
+                if PSQL_ROW_COUNT_RE.match(peek_k.strip()):
+                    return True
         # Lookahead: COSTS-OFF EXPLAIN root node (e.g. ' Sort' / ' Append') before EXPLAIN child lines
         if nxt is not None and line.startswith(" ") and EXPLAIN_LINE_RE.search(nxt):
             return True
@@ -704,6 +759,28 @@ class EmailParser:
         # Lookahead: standalone filename label (e.g. 'fabrics.c:') directly before a code block
         if _FILENAME_LABEL_RE.match(line) and self._is_pre_start(offset + 1):
             return True
+        return False
+
+    def _has_closing_dollar_quote(self, offset, tag):
+        """Return True if dollar-quote tag closes within the current message section."""
+        limit = min(self.pos + offset + 100, self.n)
+        for idx in range(self.pos + offset, limit):
+            line = self.lines[idx]
+            if _strip_quote_prefix(line) is not None or HEADER_RE.match(line) or DIFF_START_RE.match(line):
+                return False
+            if tag in line:
+                return True
+        return False
+
+    def _has_upcoming_row_count(self):
+        """Return True if '(N rows)' follows within the next non-blank lines."""
+        limit = min(self.pos + 25, self.n)
+        for idx in range(self.pos, limit):
+            line = self.lines[idx].strip()
+            if not line:
+                return False
+            if PSQL_ROW_COUNT_RE.match(line):
+                return True
         return False
 
     # --- Grammar Rules ---
@@ -1023,12 +1100,17 @@ class EmailParser:
         raw_lines = []
         while not self.eof():
             cur = self.peek()
+            has_sql = any(SQL_LINE_RE.match(l) or PSQL_PROMPT_RE.match(l) for l in raw_lines)
+            dollar_tag = _unclosed_dollar_quote(raw_lines) if has_sql else None
             if not cur.strip():
                 nb_off = self._next_nonblank_offset()
                 if (
                     nb_off is not None
                     and _strip_quote_prefix(self.peek(nb_off)) is None
-                    and self._is_pre_start(nb_off)
+                    and (
+                        self._is_pre_start(nb_off)
+                        or (dollar_tag and self._has_closing_dollar_quote(nb_off, dollar_tag))
+                    )
                 ):
                     raw_lines.append("")
                     self.advance()
@@ -1037,18 +1119,27 @@ class EmailParser:
             if _strip_quote_prefix(cur) is not None:
                 break
             open_parens = sum(l.count("(") - l.count(")") for l in raw_lines)
+            has_psql_table = any(PSQL_TABLE_SEP_RE.match(l) for l in raw_lines)
+            has_one_col_table = (
+                any(PSQL_ONE_COL_SEP_RE.match(l) for l in raw_lines)
+                and not any(PSQL_ROW_COUNT_RE.match(l.strip()) for l in raw_lines)
+                and self._has_upcoming_row_count()
+            )
             if (
                 self._is_pre_start()
                 or HR_LINE_RE.match(cur)
                 or open_parens > 0
+                or (dollar_tag is not None and not HEADER_RE.match(cur) and not DIFF_START_RE.match(cur))
                 or (cur.strip() == "..." and self._is_pre_start(1))
                 or (raw_lines and raw_lines[-1].strip() == "$")
                 or (raw_lines and raw_lines[-1].rstrip().endswith(","))
                 or (raw_lines and self._is_dmesg_continuation(raw_lines[-1], cur))
                 or (any(POSTSCRIPT_LINE_RE.match(l) for l in raw_lines) and not cur.strip().endswith("."))
                 or (any(l.startswith("GPL Ghostscript ") for l in raw_lines) and ":" in cur)
-                or (any(SQL_LINE_RE.match(l) for l in raw_lines) and re.match(r"^\s*--\s+\S", cur))
-                or (any(PSQL_PROMPT_RE.match(l) for l in raw_lines) and re.match(r"^(?:SET|RESET|BEGIN|COMMIT|ROLLBACK|INSERT \d+ \d+|UPDATE \d+|DELETE \d+)$", cur.strip()))
+                or (has_sql and _is_sql_continuation(cur))
+                or (any(PSQL_PROMPT_RE.match(l) for l in raw_lines) and (_PSQL_TAG_RE.match(cur.strip()) or _PG_MSG_RE.match(cur.strip())))
+                or (has_psql_table and ("|" in cur or PSQL_ROW_COUNT_RE.match(cur.strip()) or PSQL_TABLE_SEP_RE.match(cur)))
+                or has_one_col_table
             ):
                 raw_lines.append(self.advance())
             else:
@@ -1159,7 +1250,7 @@ _C_HINT_RE = re.compile(
     r"(?:^\s*#(?:include|define|ifdef|ifndef|endif)\b|\b(?:struct|typedef|static|extern|inline|const|volatile|unsigned|signed|float|double|void|int|char|long|short|size_t|uint\d+_t|int\d+_t|return|sizeof)\b)"
 )
 _NON_C_RE = re.compile(
-    r"(?:^\s*(?:[$%]\s+|SELECT\b|INSERT\b|UPDATE\b|DELETE\b|CREATE\b|EXPLAIN\b|def\s+\w+|import\s+\w+|from\s+\w+\s+import|fn\s+\w+|let\s+(?:mut\s+)?\w+|func\s+\w+|package\s+\w+|diff\s+--git|@@\s+[-+]))",
+    r"(?:^\s*(?:[$%]\s+|[\w.-]+(?:=[#>]|[-('\"$]#)\s+|SELECT\b|INSERT\b|UPDATE\b|DELETE\b|CREATE\b|EXPLAIN\b|DO\s+\$|def\s+\w+|import\s+\w+|from\s+\w+\s+import|fn\s+\w+|let\s+(?:mut\s+)?\w+|func\s+\w+|package\s+\w+|diff\s+--git|@@\s+[-+]))",
     re.IGNORECASE,
 )
 

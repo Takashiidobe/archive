@@ -189,3 +189,69 @@ class CodePassageTests(unittest.TestCase):
             with self.subTest(first=listing[0]):
                 blocks = EmailParser(["Consider:", "", *listing, "", "Implementation"]).parse_blocks()
                 self.assertEqual([b.lines for b in blocks], [["Consider:"], listing, ["Implementation"]])
+
+    def test_psql_repl_plpgsql_and_tables(self):
+        session = [
+            "postgres=# SET track_functions = 'all';",
+            "",
+            "postgres=#   CREATE FUNCTION force_flush_wrapper()",
+            "  RETURNS void",
+            "  LANGUAGE plpgsql",
+            "  AS $$",
+            "  BEGIN",
+            "      PERFORM pg_stat_force_next_flush();",
+            "  END",
+            "  $$;",
+            "",
+            "postgres=# SELECT force_flush_wrapper();",
+            "postgres=#  SELECT funcname, calls",
+            "  FROM pg_stat_user_functions",
+            "  WHERE funcid = 'force_flush_wrapper()'::regprocedure;",
+            "      funcname       | calls",
+            "---------------------+-------",
+            " force_flush_wrapper |     0",
+            "(1 row)",
+        ]
+        blocks = EmailParser(["Example:", "", *session, "", "We got 0 instead of 2."]).parse_blocks()
+        self.assertEqual(blocks, [
+            ParagraphBlock(["Example:"]),
+            PreBlock(session),
+            ParagraphBlock(["We got 0 instead of 2."]),
+        ])
+
+        query_and_table = [
+            "SELECT seq_scan, seq_tup_read",
+            "FROM pg_stat_xact_user_tables",
+            "WHERE relname = 'xact_flush_rel';",
+            "",
+            " seq_scan | seq_tup_read",
+            "----------+--------------",
+            "        0 |            0",
+        ]
+        blocks = EmailParser([*query_and_table, "", "Back to prose."]).parse_blocks()
+        self.assertEqual(blocks, [PreBlock(query_and_table), ParagraphBlock(["Back to prose."])])
+
+        one_col = [
+            " pg_typeof",
+            "-----------",
+            " matrix",
+            "(1 row)",
+        ]
+        blocks = EmailParser(["Output:", *one_col, "Done."]).parse_blocks()
+        self.assertEqual(blocks, [ParagraphBlock(["Output:"]), PreBlock(one_col), ParagraphBlock(["Done."])])
+
+        do_block = [
+            "DO $$",
+            "DECLARE",
+            "  x int;",
+            "",
+            "BEGIN",
+            "  PERFORM 1;",
+            "END",
+            "$$;",
+        ]
+        blocks = EmailParser([*do_block, "", "Select the option from the menu."]).parse_blocks()
+        self.assertEqual(blocks, [
+            PreBlock(do_block),
+            ParagraphBlock(["Select the option from the menu."]),
+        ])
