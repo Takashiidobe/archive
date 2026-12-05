@@ -22,30 +22,168 @@ function formatSnippet(rawSnippet) {
     .replaceAll(SNIPPET_END, "</mark>");
 }
 
+const MIN_AUTO_PREFIX_LEN = 3;
+const MIN_FUZZY_LEN = 4;
+const MAX_SUGGESTIONS = 3;
+const MAX_FUZZY_CANDIDATES = 200;
+
 /**
- * Convert a free-text query into a safe FTS5 MATCH expression.
- * Preserves quoted phrases and trailing '*' prefix wildcards while quoting
- * individual tokens so punctuation like '-', '+', ':', '#' cannot trigger FTS5 syntax errors.
+ * Split a free-text query into quoted phrases and word tokens. Punctuation inside
+ * words becomes a token boundary so '-', '+', ':', '#' cannot trigger FTS5 syntax errors.
+ * The final word is treated as a prefix so search-as-you-type matches partial words.
  */
-function buildFtsQuery(raw) {
+function parseQuery(raw) {
   const tokens = [];
   const pattern = /"([^"]+)"|(\S+)/g;
   for (const match of raw.matchAll(pattern)) {
     if (match[1]) {
-      const phrase = match[1].trim().replace(/"/g, '""');
-      if (phrase) tokens.push(`"${phrase}"`);
+      const phrase = match[1].trim();
+      if (phrase) tokens.push({ phrase });
       continue;
     }
     const word = match[2];
-    const hasPrefix = word.endsWith("*") && word.length > 1;
-    const core = (hasPrefix ? word.slice(0, -1) : word).replace(/[^\p{L}\p{N}_]+/gu, " ").trim();
+    const explicitPrefix = word.endsWith("*") && word.length > 1;
+    const core = (explicitPrefix ? word.slice(0, -1) : word).replace(/[^\p{L}\p{N}_]+/gu, " ").trim();
     if (!core) continue;
     for (const part of core.split(/\s+/)) {
-      const quoted = `"${part.replace(/"/g, '""')}"`;
-      tokens.push(hasPrefix ? `${quoted}*` : quoted);
+      tokens.push({ word: part, prefix: explicitPrefix });
     }
   }
-  return tokens.join(" ");
+  const last = tokens.at(-1);
+  if (last?.word && [...last.word].length >= MIN_AUTO_PREFIX_LEN) last.prefix = true;
+  return tokens;
+}
+
+function quoteFts(text) {
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function renderFtsQuery(tokens) {
+  return tokens
+    .map((token) => {
+      if (token.phrase) return quoteFts(token.phrase);
+      const star = token.prefix ? "*" : "";
+      const alternatives = [token.word, ...(token.suggestions || [])].map((w) => quoteFts(w) + star);
+      return alternatives.length === 1 ? alternatives[0] : `(${alternatives.join(" OR ")})`;
+    })
+    .join(" AND ");
+}
+
+function normalizeTerm(word) {
+  return word.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+function maxEditDistance(length) {
+  return length >= 8 ? 2 : 1;
+}
+
+/** Optimal string alignment distance (Levenshtein plus adjacent transpositions). */
+function editDistance(a, b, limit) {
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+  let prevPrev = null;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let d = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        d = Math.min(d, prevPrev[j - 2] + 1);
+      }
+      row.push(d);
+      rowMin = Math.min(rowMin, d);
+    }
+    if (rowMin > limit) return limit + 1;
+    prevPrev = prev;
+    prev = row;
+  }
+  return prev[b.length];
+}
+
+function prefixDistance(prefix, term, limit) {
+  let best = limit + 1;
+  for (let len = prefix.length - limit; len <= prefix.length + limit; len++) {
+    if (len < 1 || len > term.length) continue;
+    best = Math.min(best, editDistance(prefix, term.slice(0, len), limit));
+  }
+  return best;
+}
+
+function trigrams(word) {
+  const chars = [...word];
+  const grams = new Set();
+  for (let i = 0; i + 3 <= chars.length; i++) grams.add(chars.slice(i, i + 3).join(""));
+  return [...grams];
+}
+
+/**
+ * For each word that is not in the vocabulary (or, for a prefix, starts no word in it),
+ * attach up to MAX_SUGGESTIONS close vocabulary words found via the trigram index.
+ */
+async function addSpellingSuggestions(db, tokens) {
+  const candidates = tokens.filter(
+    (t) => t.word && [...t.word].length >= MIN_FUZZY_LEN && /^[\p{L}\p{N}]+$/u.test(t.word) && /\p{L}/u.test(t.word),
+  );
+  if (candidates.length === 0) return [];
+
+  const known = await db.batch(
+    candidates.map((t) => {
+      const term = normalizeTerm(t.word);
+      return t.prefix
+        ? db.prepare("SELECT EXISTS(SELECT 1 FROM terms WHERE term >= ?1 AND term < ?1 || char(1114111)) AS hit").bind(term)
+        : db.prepare("SELECT EXISTS(SELECT 1 FROM terms WHERE term = ?) AS hit").bind(term);
+    }),
+  );
+  const misses = candidates.filter((_, i) => !known[i].results[0].hit);
+  if (misses.length === 0) return [];
+
+  const lookups = await db.batch(
+    misses.map((t) => {
+      const term = normalizeTerm(t.word);
+      const len = [...term].length;
+      const limit = maxEditDistance(len);
+      const match = trigrams(term).map(quoteFts).join(" OR ");
+      return db
+        .prepare(`
+          SELECT t.term, t.doc_count
+          FROM terms_fts
+          JOIN terms t ON t.id = terms_fts.rowid
+          WHERE terms_fts MATCH ?
+            AND length(t.term) BETWEEN ? AND ?
+          ORDER BY bm25(terms_fts)
+          LIMIT ?
+        `)
+        .bind(match, len - limit, t.prefix ? 1000 : len + limit, MAX_FUZZY_CANDIDATES);
+    }),
+  );
+
+  const corrections = [];
+  misses.forEach((token, i) => {
+    const term = normalizeTerm(token.word);
+    const limit = maxEditDistance([...term].length);
+    const scored = lookups[i].results
+      .map((row) => {
+        const wholeWord = editDistance(term, row.term, limit);
+        return {
+          term: row.term,
+          docCount: row.doc_count,
+          wholeWord: wholeWord <= limit,
+          distance: token.prefix ? Math.min(wholeWord, prefixDistance(term, row.term, limit)) : wholeWord,
+        };
+      })
+      .filter((c) => c.distance <= limit);
+    if (scored.length === 0) return;
+    const pool = scored.some((c) => c.wholeWord) ? scored.filter((c) => c.wholeWord) : scored;
+    const best = Math.min(...pool.map((c) => c.distance));
+    token.suggestions = pool
+      .filter((c) => c.distance === best)
+      .sort((a, b) => b.docCount - a.docCount)
+      .slice(0, MAX_SUGGESTIONS)
+      .map((c) => c.term);
+    corrections.push({ term: token.word, suggestions: token.suggestions });
+  });
+  return corrections;
 }
 
 function normalizeQuery(q) {
@@ -108,8 +246,8 @@ async function handleSearch(request, env, ctx) {
     }
   }
 
-  const ftsQuery = buildFtsQuery(normalizedQuery);
-  if (!ftsQuery) {
+  const tokens = parseQuery(normalizedQuery);
+  if (tokens.length === 0) {
     return jsonResponse({
       query: normalizedQuery,
       total: 0,
@@ -118,6 +256,8 @@ async function handleSearch(request, env, ctx) {
     });
   }
 
+  const corrections = await addSpellingSuggestions(env.DB, tokens);
+  const ftsQuery = renderFtsQuery(tokens);
   const fetchLimit = Math.min(limit * 3, 100);
   const sql = `
     SELECT
@@ -180,6 +320,7 @@ async function handleSearch(request, env, ctx) {
       query: normalizedQuery,
       total: results.length,
       results,
+      corrections,
       tookMs: Date.now() - startMs,
     },
     200,

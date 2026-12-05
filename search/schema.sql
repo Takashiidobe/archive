@@ -1,3 +1,5 @@
+DROP TABLE IF EXISTS terms_fts;
+DROP TABLE IF EXISTS terms;
 DROP TABLE IF EXISTS messages_fts;
 DROP TABLE IF EXISTS messages;
 
@@ -45,4 +47,25 @@ CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
     VALUES ('delete', old.id, old.title, old.topic, old.author, old.origin, old.msg_author, old.body);
     INSERT INTO messages_fts(rowid, title, topic, author, origin, msg_author, body)
     VALUES (new.id, new.title, new.topic, new.author, new.origin, new.msg_author, new.body);
+END;
+
+CREATE TABLE terms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    term TEXT NOT NULL UNIQUE,
+    doc_count INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE terms_fts USING fts5(
+    term,
+    content='terms',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER terms_ai AFTER INSERT ON terms BEGIN
+    INSERT INTO terms_fts(rowid, term) VALUES (new.id, new.term);
+END;
+
+CREATE TRIGGER terms_ad AFTER DELETE ON terms BEGIN
+    INSERT INTO terms_fts(terms_fts, rowid, term) VALUES ('delete', old.id, old.term);
 END;

@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "search" / "messages.json"
+TERMS_PATH = ROOT / "search" / "terms.json"
 DIFF_SQL_PATH = ROOT / "search" / "diff.sql"
 MAX_STMT_BYTES = 32_000
 MAX_DELETE_CLAUSES = 40
@@ -32,34 +33,33 @@ def wrangler_env():
     return env
 
 
-def fetch_remote_hashes(db_name, target_flag, env):
-    """Query D1 for (slug, msg_num, content_hash) of all currently stored messages."""
-    cmd = [
-        "wrangler",
-        "d1",
-        "execute",
-        db_name,
-        target_flag,
-        "--json",
-        "--command",
-        "SELECT slug, msg_num, content_hash FROM messages",
-    ]
+def query_remote(db_name, target_flag, env, sql):
+    cmd = ["wrangler", "d1", "execute", db_name, target_flag, "--json", "--command", sql]
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
-        if "no such column: content_hash" in err or "no such table: messages" in err:
+        if "no such column: content_hash" in err or "no such table:" in err:
             init_target = "init-db-remote" if target_flag == "--remote" else "init-db"
             print(
-                f"D1 schema is missing content_hash or messages table. Run `make {init_target}` once first.",
+                f"D1 schema is out of date (missing content_hash, messages or terms). "
+                f"Run `make {init_target}` once first.",
                 file=sys.stderr,
             )
         else:
             print(err, file=sys.stderr)
         sys.exit(proc.returncode)
+    return json.loads(proc.stdout)[0]["results"]
 
-    payload = json.loads(proc.stdout)
-    rows = payload[0]["results"]
+
+def fetch_remote_hashes(db_name, target_flag, env):
+    """Query D1 for (slug, msg_num, content_hash) of all currently stored messages."""
+    rows = query_remote(db_name, target_flag, env, "SELECT slug, msg_num, content_hash FROM messages")
     return {(row["slug"], int(row["msg_num"])): row["content_hash"] for row in rows}
+
+
+def fetch_remote_terms(db_name, target_flag, env):
+    rows = query_remote(db_name, target_flag, env, "SELECT term, doc_count FROM terms")
+    return {row["term"]: int(row["doc_count"]) for row in rows}
 
 
 def chunk_sql_text(text, max_quoted_bytes):
@@ -85,7 +85,45 @@ def chunk_sql_text(text, max_quoted_bytes):
     return chunks
 
 
-def build_diff_sql(to_delete, to_upsert):
+def build_terms_diff_sql(to_delete, to_upsert):
+    """Build batched DELETE and UPSERT statements for the fuzzy-match vocabulary."""
+    lines = []
+
+    def flush(template, items):
+        if items:
+            lines.append(template.format(", ".join(items)))
+            items.clear()
+
+    deletes = []
+    delete_bytes = 0
+    for term in to_delete:
+        quoted = sql_quote(term)
+        if deletes and delete_bytes + len(quoted) + 64 > MAX_STMT_BYTES:
+            flush("DELETE FROM terms WHERE term IN ({});", deletes)
+            delete_bytes = 0
+        deletes.append(quoted)
+        delete_bytes += len(quoted.encode("utf-8")) + 2
+    flush("DELETE FROM terms WHERE term IN ({});", deletes)
+
+    upsert = (
+        "INSERT INTO terms (term, doc_count) VALUES {} "
+        "ON CONFLICT(term) DO UPDATE SET doc_count=excluded.doc_count;"
+    )
+    rows = []
+    row_bytes = 0
+    for term, count in to_upsert:
+        row = f"({sql_quote(term)}, {count})"
+        if rows and row_bytes + len(row) + 128 > MAX_STMT_BYTES:
+            flush(upsert, rows)
+            row_bytes = 0
+        rows.append(row)
+        row_bytes += len(row.encode("utf-8")) + 2
+    flush(upsert, rows)
+
+    return lines
+
+
+def build_diff_sql(to_delete, to_upsert, terms_to_delete=(), terms_to_upsert=()):
     """Build batched DELETE and UPSERT SQL statements for D1."""
     lines = []
 
@@ -191,6 +229,7 @@ def build_diff_sql(to_delete, to_upsert):
             batch_bytes += row_bytes
         flush_upserts()
 
+    lines.extend(build_terms_diff_sql(terms_to_delete, terms_to_upsert))
     return "\n".join(lines) + "\n"
 
 
@@ -215,16 +254,28 @@ def main():
         if existing.get((m["slug"], int(m["msg_num"]))) != m["content_hash"]
     ]
 
-    if not to_delete and not to_upsert:
+    local_terms = json.loads(TERMS_PATH.read_text(encoding="utf-8"))
+    existing_terms = fetch_remote_terms(args.db, target_flag, env)
+    terms_to_delete = sorted(term for term in existing_terms if term not in local_terms)
+    terms_to_upsert = [
+        (term, count) for term, count in local_terms.items()
+        if existing_terms.get(term) != count
+    ]
+
+    if not (to_delete or to_upsert or terms_to_delete or terms_to_upsert):
         print(f"D1 is up to date (0 changes across {len(local_messages)} messages).")
         return
 
     print(
         f"Syncing D1 ({target_flag.lstrip('-')}): "
         f"{len(to_upsert)} upserted, {len(to_delete)} deleted, "
-        f"{len(local_messages) - len(to_upsert)} unchanged."
+        f"{len(local_messages) - len(to_upsert)} unchanged; "
+        f"terms: {len(terms_to_upsert)} upserted, {len(terms_to_delete)} deleted."
     )
-    DIFF_SQL_PATH.write_text(build_diff_sql(to_delete, to_upsert), encoding="utf-8")
+    DIFF_SQL_PATH.write_text(
+        build_diff_sql(to_delete, to_upsert, terms_to_delete, terms_to_upsert),
+        encoding="utf-8",
+    )
 
     cmd = ["wrangler", "d1", "execute", args.db, target_flag, f"--file={DIFF_SQL_PATH}", "-y"]
     proc = subprocess.run(cmd, cwd=ROOT, env=env)

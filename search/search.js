@@ -29,7 +29,9 @@ function renderResults(data) {
 
   const count = data.total;
   const noun = count === 1 ? "result" : "results";
-  statusEl.textContent = `${count} ${noun} for "${data.query}" (${data.tookMs} ms)`;
+  const suggestions = (data.corrections || []).flatMap((c) => c.suggestions);
+  const alsoMatching = suggestions.length > 0 ? `, also matching ${suggestions.join(", ")}` : "";
+  statusEl.textContent = `${count} ${noun} for "${data.query}"${alsoMatching} (${data.tookMs} ms)`;
 
   if (count === 0) {
     resultsEl.innerHTML = "";

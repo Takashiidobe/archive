@@ -2,8 +2,9 @@ import hashlib
 import json
 import re
 import shutil
+import unicodedata
 import xml.etree.ElementTree as etree
-from collections import defaultdict
+from collections import Counter, defaultdict
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -281,9 +282,36 @@ def chunk_sql_text(text, max_quoted_bytes):
     return chunks
 
 
+SEARCH_FIELDS = ("title", "topic", "author", "origin", "msg_author", "body")
+TERM_PATTERN = re.compile(r"[^\W_]+")
+MIN_TERM_DOCS = 2
+MIN_TERM_LEN = 3
+MAX_TERM_LEN = 32
+
+
+def normalize_term_text(text):
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def search_terms(messages):
+    """Return {term: doc_count} of unstemmed words that fuzzy matching may suggest."""
+    doc_counts = Counter()
+    for msg in messages:
+        text = normalize_term_text(" ".join(msg[k] for k in SEARCH_FIELDS))
+        doc_counts.update(set(TERM_PATTERN.findall(text)))
+    return {
+        term: count
+        for term, count in sorted(doc_counts.items())
+        if count >= MIN_TERM_DOCS
+        and MIN_TERM_LEN <= len(term) <= MAX_TERM_LEN
+        and any(ch.isalpha() for ch in term)
+    }
+
+
 def write_search_seed(output, messages):
     """Write an idempotent SQL seed file and JSON manifest for Cloudflare D1."""
-    lines = ["DELETE FROM messages;"]
+    lines = ["DELETE FROM messages;", "DELETE FROM terms;"]
     cols = "(slug, msg_num, title, topic, author, origin, msg_author, msg_date, body, content_hash)"
     max_stmt_bytes = 32_000
     batch = []
@@ -338,11 +366,21 @@ def write_search_seed(output, messages):
         batch_bytes += row_bytes
 
     flush_batch()
+
+    terms = search_terms(messages)
+    term_rows = [f"({sql_quote(term)}, {count})" for term, count in terms.items()]
+    for start in range(0, len(term_rows), 500):
+        lines.append("INSERT INTO terms (term, doc_count) VALUES\n" + ",\n".join(term_rows[start:start + 500]) + ";")
+
     seed_path = ROOT / "search" / "seed.sql"
     seed_path.parent.mkdir(parents=True, exist_ok=True)
     seed_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     (ROOT / "search" / "messages.json").write_text(
         json.dumps(manifest, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (ROOT / "search" / "terms.json").write_text(
+        json.dumps(terms, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
 
